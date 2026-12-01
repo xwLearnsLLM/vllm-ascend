@@ -129,7 +129,6 @@ stages:
             uses: checkout
             with:
               ref: refs/merge-requests/${{ env.pr_id }}/merge
-              allow-unsafe-pr-checkout: true
           - name: setup-python311
             run: |
               set -eu
@@ -145,7 +144,7 @@ stages:
               chmod +x gitleaks
               cd -
           - name: pre-commit
-            uses: openlibing/pre-commit-action@v1.0.0
+            uses: openlibing/pre-commit-action@v1.1.0
 
       sca-pr:
         if: ${{ jobs.Detect_file_changes.outputs.need_build_ut == 'yes' }}
