@@ -118,9 +118,9 @@ stages:
     name: CodeCheck
     select: selected_by_default
     jobs:
-      CodeCheck_pre_commit:
+      pre_commit:
         if: ${{ jobs.Detect_file_changes.outputs.need_build_ut == 'yes' }}
-        name: Pre-commit checks
+        name: pre-commit
         runs-on: [ self-hosted, common, x86, cpu=2 ]
         container:
           image: swr.cn-north-4.myhuaweicloud.com/atlas-ci/common:latest
@@ -128,21 +128,18 @@ stages:
           - name: checkout
             uses: checkout
             with:
-              ref: refs/merge-requests/${{ env.pr_id }}/merge
+              ref: ${{ atomgit.event.pull_request.merge_commit_sha || '' }}
+              fetch-depth: 0
           - name: setup-python311
             run: |
-              set -eu
-              PYTHON311_BIN=$(dirname "$(command -v python3.11)")
-              ln -sf "$(command -v python3.11)" "$PYTHON311_BIN/python"
-              echo "$PYTHON311_BIN" >> "$ATOMGIT_PATH"
-              "$PYTHON311_BIN/python" --version
-          - name: install gitleaks
+              ln -sf /usr/local/bin/python3.11 /usr/bin/python
+              python --version
+          - name: gitleaks install
             run: |
-              set -eu
-              cd "${ATOMGIT_WORKSPACE}"
-              wget --no-host-directories -c --no-check-certificate https://pytorch-package.obs.cn-north-4.myhuaweicloud.com/pta-codecheck/gitleaks
+              wget -q --no-host-directories -c --no-check-certificate https://pytorch-package.obs.cn-north-4.myhuaweicloud.com/pta-codecheck/gitleaks
               chmod +x gitleaks
-              cd -
+              cp gitleaks /usr/local/bin/
+              gitleaks version
           - name: pre-commit
             uses: openlibing/pre-commit-action@v1.1.0
 
