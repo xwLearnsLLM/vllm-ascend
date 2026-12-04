@@ -121,7 +121,7 @@ stages:
       pre_commit:
         if: ${{ jobs.Detect_file_changes.outputs.need_build_ut == 'yes' }}
         name: pre-commit
-        runs-on: [ self-hosted, common, x86, cpu=2 ]
+        runs-on: [ self-hosted, common, x86, cpu=8 ]
         container:
           image: swr.cn-north-4.myhuaweicloud.com/atlas-ci/common:latest
         steps:
