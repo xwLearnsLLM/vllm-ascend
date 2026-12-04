@@ -1,0 +1,111 @@
+# 编译、产物与交付
+
+面向算子开发者和发布维护者：本页说明声明如何成为可校验产物，以及 AOT、JIT、原生桥和 wheel 的边界。
+
+## 声明与构建身份
+
+作者维护 `OperatorDefinition` 与后端实现声明；Ascend C 使用 `Support`、`NativeBinding`、`BuildConfig`。生成器计算本地源码闭包、CMake 和适配代码摘要，输出 recipe/Descriptor/索引，freeze 再绑定源码、依赖、能力、ABI 和构建环境形成 `JitSpec`。
+
+| 对象 | 回答的问题 | 维护方式 |
+| --- | --- | --- |
+| OperatorDefinition | 公共调用计算什么、输出是什么 | 作者维护公共语义 |
+| Descriptor | 哪个实现支持哪些输入、如何交给 runner | 后端声明派生 |
+| v2 recipe | 怎样构建、原生 Tensor/属性顺序是什么 | BuildConfig/NativeBinding 派生 |
+| JitSpec | 这次编译单元的完整身份是什么 | 框架冻结 |
+| artifact / manifest | 实际交付哪些字节、怎样验证和加载 | 构建与导出生成 |
+
+recipe 和 spec 不替代 capability；编译通过不扩大硬件支持。修改源码、头文件、CMake、能力或 ABI 后重新生成、冻结并构建，不手填 SHA 或改 manifest 消除失配。
+
+设备源码直接声明算子自己的具名入口，例如 `fi_matmul`、`fi_flash_attention`。v2 构建核对 `device_entry` 与 OpDef 生成的 `opInterface.value`，保留源码函数名进行编译；不注入 `FI_DEVICE_ENTRY` 重命名宏。
+
+## 源码与包内资源
+
+```text
+flashinfer/operators/<domain>/<op>/       公共定义、数值 cases
+flashinfer/<backend>/<domain>/<op>/       实现声明、runner；Triton 还包含 kernel
+csrc/kernels/<domain>/<op>/               Ascend C host/device/tiling
+build/generated/csrc/recipes/             生成 recipe
+build/generated/flashinfer/data/          生成索引、Descriptor 和冻结 spec
+安装包 flashinfer/data/                    只读交付资源、构建输入和可选二进制
+```
+
+源码模式发现 Python 声明；安装模式校验随包索引和源码身份，资源损坏不会静默切换到旁边的源码 checkout。缓存和 scratch 位于可写运行/构建目录，不向 site-packages 写产物。
+
+## 生成、冻结和构建
+
+在依赖齐全的源码环境中：
+
+```bash
+python -B -m flashinfer.operators generate
+python -B -m flashinfer.operators check
+python -B -m flashinfer.operators build --kernel-id ascendc/attention/sparse_flash_attention/native/Ascend910B --output-dir build/sfa-aot
+```
+
+`generate/check` 不调用设备编译器。`build` 在新 checkout 中冻结完整原生元数据目录，然后只编译并导出所选实现；因此仍需准备目录中声明的外部依赖，包括已有 CATLASS 项。它不把未选项目的二进制一起编译。
+
+批量发布也可使用已有 AOT 入口：
+
+```bash
+python -B -m flashinfer.aot --freeze --all
+python -B -m flashinfer.aot --all --cache-dir build/aot-cache --output-dir build/aot-release
+```
+
+全包构建默认每两个可用 CPU 分配一个包编译任务，最多同时编译 8 个包，每个包内 CMake 使用 `-j2`。`--jobs N` 可指定并行包数，`--jobs 1` 可串行构建。发布清单保持登记顺序。
+
+冻结与构建核验依赖根、固定 revision、头文件及环境身份。CATLASS 根通过 `FLASHINFER_CATLASS_ROOT` 或 AOT 的 `--dependency-root catlass=...` 指定；wheel 不携带完整 CATLASS 头树。通用动态依赖根为 `FLASHINFER_<NAME>_ROOT`。
+
+CATLASS 固定为 [v2.2.0](https://gitcode.com/cann/catlass/tree/v2.2.0)，commit `6c0a3242b2effd861ac91aab1999f2226b643614`。A2/A3 共用 arch22，与 A5/arch35 使用独立设备实现、Descriptor 和产物，公共 prefill 接口和 runner 相同；A3 真机数值未验证。编译与数值测试定义见 [多目标验收](../tests/packaging/test_catlass_targets_real.py)。交叉编译不等于目标设备运行通过。
+
+## 原生产物与执行
+
+公开原生构建采用 `schema_version=2`、`op_package`。包包含 ACLNN host API、推形/tiling 库、设备二进制和元数据。公开配置和发布入口拒绝旧 v1/raw/host_shared 格式。
+
+构建时，框架将 `NativeBinding` 与 OpDef 生成的 ACLNN 头逐参数核对，参数名、顺序或类型失配会终止构建。`fi_aclnn_adapter.cpp` 在 vendor 库中导出 recipe 指纹。框架另行生成 `fi_aclnn_submit.cpp`，通过公共头 `csrc/aclnn_torch_adapter/aclnn_adapter.h` 调用 `EXEC_NPU_CMD`，将编译产物 `fi_aclnn_submit.so` 随算子包交付。首次调用校验并绑定这两个库，算子作者只需维护原有声明。
+
+`AotKernelRunner` 优先搜索并验证匹配 AOT，再通过 runner 工厂绑定 Tensor 调用。只有 missing 且实现允许回落、全局策略也允许时才 JIT；corrupt、加载失败和身份冲突不触发重编。所有候选不兼容可能汇总为 missing，之后仍遵守该策略。
+
+原生 runner 通过 `torch.ops.flashinfer_aclnn._execute` 进入 C++。调用线程按签名转换 Tensor、列表与属性，执行 `GetWorkspaceSize` 取得 executor，再分配工作区。第二阶段由 TorchNPU 的 `OpCommand` 提交到调用时的当前 NPU 流。回调持有下发所需的参数和工作区，调用方可以继续使用自己的 `out`。
+
+首次激活前可准备互不冲突的可信包集合并同进程使用。若进程已设置 `ASCEND_CUSTOM_OPP_PATH`，应在第一个原生 Torch 运算前将所需 vendor 一起加入。CANN 会缓存该集合，之后追加的 vendor 可能在 `GetWorkspaceSize` 报 561002、找不到 tiling。同名 generation 热替换或激活后追加 vendor 需要新进程。缓存字节替换不会改变已经绑定的 runner。
+
+## Triton 与 CANN
+
+Triton 的设备源码位于其后端算子目录。runner 负责特化、模块和 grid，复用适用的编译缓存/验证设施或自身 launcher。`compile_mode=JIT` 的候选过滤与实际编译许可分别检查。
+
+CANN 适配调用已安装的厂商 API 或组合，本仓不重编厂商内置 kernel。`compile_mode=NONE` 仅表示本仓没有构建步骤，不推断第三方 API 内部是否使用编译或缓存。
+
+## 原生桥与 wheel
+
+源码开发可显式构建原生桥：
+
+```bash
+python -B -m flashinfer.aclnn.build --output-dir build/aclnn
+export FLASHINFER_ACLNN_ADAPTER_PATH="$PWD/build/aclnn"
+```
+
+桥需要匹配的 Torch/TorchNPU/CANN 头与库以及 C++17 编译器。它与设备编译是不同构建单元；设备参数不应直接冒充 host 编译选项。
+
+| 构建模式 | 实际行为 |
+| --- | --- |
+| 默认或 `FLASHINFER_AOT_ALL=1` | 探测本地芯片，构建所属交付分组的完整生产 AOT 集合；A2/A3 共用 910B 包 |
+| `FLASHINFER_AOT_CONFIG` | 按 recipe/implementation 选择分组内全部已声明目标；不重定向冻结 spec 的 target_soc |
+| `FLASHINFER_AOT_PREBUILT` | 按交付分组筛选、校验已有包与桥，并恢复匹配的冻结 spec，不调用编译器；同 recipe 已声明的 A2/A3 变体必须齐全 |
+| `FLASHINFER_AOT_ALL=0` | 源码模式，不提供生产 AOT 二进制 |
+
+ALL、CONFIG、PREBUILT 互斥。`FLASHINFER_AOT_SOCS` 接受 Ascend910B、Ascend910C、Ascend950 或分组 a2a3、ascend950；显式选择时不探测设备。Ascend910B 与 Ascend910C 合并选择属于同一分组，重复目标或跨 910B/950 分组拒绝。省略时 PREBUILT 从产物分组推导，其他模式探测本地芯片，未知芯片报错。构建机不必有目标 NPU，但工具链与依赖必须齐全，运行必须按 SoC 分别验证。
+
+```bash
+python -B setup.py bdist_wheel
+```
+
+线上发布按显式矩阵分别出包：
+
+```bash
+python -B -m flashinfer.aot.wheels --soc Ascend910B --soc Ascend910C --soc Ascend950 --output-dir dist
+```
+
+包名为 `flashinfer_ascend910b`、`flashinfer_ascend950`，版本与平台 tag 仍由项目版本和构建主机决定，例如 `flashinfer_ascend910b-0.1.0.dev0-py3-none-linux_aarch64.whl`。两包导入名均为 `flashinfer`，同一环境只安装一个。原生 Descriptor、冻结 spec、recipe 与包内二进制保持精确一致。910B 包按 A2/A3 分别收集目标条目，950 包收集 A5 条目。发布 CLI 将 B/C 去重为一个 910B wheel，最终生成两个文件。包内 `data/wheel.json` 记录分组、物理 SoC 列表及精确 ID 集合；每个 Descriptor/recipe/spec/产物仍只绑定一个 SoC。
+
+完整发布包含源码资源、Python 适配、索引及所选二进制。PREBUILT 子集不能当作全量算子包；默认 selftest 仅执行实际本机 SoC 的随包条目，打印本机项数/总项数；其他 SoC 不计为 PASS，需在对应设备另验。也可使用明确 ID 的 selftest，规则见 [开始使用](getting-started.md) 与 [测试规范](development/testing.md)。
+
+代码入口：[作者生成](../flashinfer/operators/authoring.py)、[冻结](../flashinfer/aot/declarations.py)、[共享构建](../flashinfer/jit/build.py)、[延迟绑定](../flashinfer/jit/runtime.py)、[包验证](../flashinfer/jit/op_package.py)、[Torch 适配](../flashinfer/jit/tensor_adapter.py)、[打包](../setup.py)。

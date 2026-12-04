@@ -40,6 +40,7 @@ DepthWiseSeperableConv1d = "DepthWiseSeperableConv1d"
 depthwise_seperable_CNN = "depthwise_seperable_CNN"
 
 [default.extend-words]
+nd = "nd"
 iy = "iy"
 tendencias = "tendencias"
 # intel cpu features

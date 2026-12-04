@@ -1,0 +1,13 @@
+recursive-include csrc CMakeLists.txt *.cmake *.json *.h *.inc *.cpp *.py
+include LICENSES/*.txt THIRD_PARTY_NOTICES.md
+recursive-include tools/metadata *.json
+recursive-include csrc/kernels *
+recursive-include examples ascendc*.py ascendc*.json
+include docs/ascendc_aot.md
+global-exclude *.o *.so *.so.* *.a *.run *.log *.pyc *.pyo
+prune csrc/kernels/*/__pycache__
+prune csrc/kernels/*/.pytest_cache
+prune 3rdparty
+prune packages
+prune flashinfer/data/op_packages
+prune flashinfer/data/aclnn
