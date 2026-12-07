@@ -7,6 +7,7 @@ from flashinfer.operators.attention.quant_flash_attn_metadata.operator import OP
 from flashinfer.operators.author_api import Support
 from flashinfer.runtime import GraphCapability
 from flashinfer.runtime.schema import GraphReplaySpec
+from ._int8 import IMPLEMENTATIONS as INT8_IMPLEMENTATIONS
 
 KERNEL_ID = "ascendc/attention/quant_flash_attn_metadata/native/Ascend950"
 SHARED_HEADER_DIR = "csrc/kernels/attention/common/op_kernel"
@@ -68,3 +69,5 @@ IMPLEMENTATION = AscendCImplementation(
         strategy="none",
     ),
 )
+
+IMPLEMENTATIONS = (IMPLEMENTATION, *INT8_IMPLEMENTATIONS)

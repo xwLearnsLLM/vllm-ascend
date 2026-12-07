@@ -108,7 +108,7 @@ def golden(torch, data, p, metadata):
     return round_bf16_away(output).to(torch.bfloat16), statistics
 
 
-def sample(
+def _sample_c4a4(
     torch,
     torch_npu,
     *,
@@ -624,3 +624,28 @@ CASE_PARAMETERS = (
     ),
 )
 TOLERANCES = ((0.0001, 0.0078125), (0.000025, 0.005))
+
+
+def parameters_for(kernel_id):
+    from flashinfer.runtime.targets import ARCH22_SOCS
+    from . import _int8_cases
+
+    if kernel_id.rsplit("/", 1)[-1] in ARCH22_SOCS:
+        return tuple(dict(case, quant_mode=12) for case in _int8_cases.CASE_PARAMETERS)
+    return CASE_PARAMETERS
+
+
+def sample(torch, torch_npu, *, quant_mode=5, **configuration):
+    if quant_mode == 12:
+        from ._int8_cases import sample as sample_int8
+
+        return sample_int8(torch, torch_npu, **configuration)
+    return _sample_c4a4(torch, torch_npu, **configuration)
+
+
+def tolerances(configuration):
+    if configuration.get("quant_mode") == 12:
+        from ._int8_cases import TOLERANCES as INT8_TOLERANCES
+
+        return INT8_TOLERANCES
+    return TOLERANCES

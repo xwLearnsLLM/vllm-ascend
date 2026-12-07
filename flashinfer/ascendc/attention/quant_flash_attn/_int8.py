@@ -1,0 +1,88 @@
+"""Native ACLNN ABI and build for A2/A3 INT8 paged QFA."""
+
+from flashinfer.ascendc.definition import AscendCImplementation, BuildConfig, NativeBinding
+from flashinfer.ascendc.attention.quant_flash_attn.runner import admission, make_runner
+from flashinfer.jit.aclnn_contract import AttributeParameter
+from flashinfer.jit.recipe import ShapeConstraint, TensorParameter
+from flashinfer.operators.attention.quant_flash_attn.operator import OPERATOR
+from flashinfer.operators.author_api import Support
+from flashinfer.runtime.targets import ARCH22_SOCS
+
+
+def tensor(name, dtype, shape, *, optional=False, alternatives=()):
+    return TensorParameter(name, "input", dtype, shape, optional=optional, shape_alternatives=alternatives)
+
+
+PAGED = ("Pages", "PageAxis1", "PageAxis2", "D")
+NZ = ("Pages", "KvHeads", "D32", "PageSize", 32)
+TENSORS = (
+    tensor("q", "int8", ("Tokens", "Heads", "D")),
+    tensor("k", "int8", PAGED, alternatives=(NZ,)),
+    tensor("v", "int8", PAGED, alternatives=(NZ,)),
+    tensor("q_descale", "float32", ("Heads", "Tokens")),
+    tensor("k_descale", "float32", ("Pages", "KvHeads", "PageSize")),
+    tensor("v_descale", "float32", ("KvHeads",)),
+    tensor("block_table", "int32", ("Batch", "PageSlots")),
+    tensor("p_scale", "float32", (1,)),
+    tensor("cu_seqlens_q", "int32", ("BatchPlusOne",)),
+    tensor("seqused_q", "int32", ("Batch",), optional=True),
+    tensor("seqused_kv", "int32", ("Batch",)),
+    tensor("metadata", "int32", (2, 4096)),
+    TensorParameter("attn_out", "output", "bfloat16", ("Tokens", "Heads", "D")),
+    TensorParameter("softmax_lse", "output", "float32", (1,), shape_alternatives=(("Heads", "Tokens"),)),
+)
+ATTRIBUTES = (
+    AttributeParameter("layout_kv", "string", "PA_NZ"),
+    AttributeParameter("softmax_scale", "float64", 1.0, 0.0, 3.4028234663852886e38),
+    AttributeParameter("mask_mode", "int64", 0, 0, 3),
+    AttributeParameter("max_seqlen_q", "int64", -1, -1, 2**31 - 1),
+    AttributeParameter("max_seqlen_kv", "int64", -1, -1, 2**31 - 1),
+    AttributeParameter("return_softmax_lse", "bool", False),
+)
+DIMENSIONS = sorted(
+    {
+        axis
+        for tensor_param in TENSORS
+        for shape in (tensor_param.shape,) + tensor_param.shape_alternatives
+        for axis in shape
+        if isinstance(axis, str)
+    }
+)
+UPSTREAM = "op_kernel/upstream"
+
+IMPLEMENTATIONS = AscendCImplementation.for_targets(
+    operator=OPERATOR,
+    source_dir="csrc/kernels/attention/quant_flash_attn_int8",
+    support=Support(soc_models=ARCH22_SOCS, dtypes=("int8", "float32", "int32", "bfloat16", "none")),
+    binding=NativeBinding(
+        tensors=TENSORS,
+        attributes=ATTRIBUTES,
+        dimensions=tuple(ShapeConstraint(name, 1, 2**31 - 1) for name in DIMENSIONS),
+    ),
+    build=BuildConfig(
+        recipe_id="quant_flash_attn_int8",
+        device="op_kernel/quant_flash_attn_int8.cpp",
+        host=("op_host/quant_flash_attn_int8_def.cpp",),
+        op_type="FiQuantFlashAttnInt8",
+        tiling="FiQuantFlashAttnInt8Tiling",
+        device_entry="fi_quant_flash_attn_int8",
+        cmake="CMakeLists.txt",
+        includes=(
+            "op_kernel",
+            "op_host",
+            UPSTREAM,
+            f"{UPSTREAM}/attention/fused_infer_attention_score/op_kernel/arch22",
+        ),
+        shared_headers=(
+            "csrc/kernels/attention/common/op_kernel/const_def.h",
+            "csrc/kernels/attention/common/op_kernel/memcopy/fa_gm_tensor.h",
+            "csrc/kernels/attention/common/op_kernel/memcopy/gm_layout.h",
+            "csrc/kernels/attention/common/op_kernel/memcopy/offset_calculator_v2.h",
+            "csrc/kernels/attention/common/op_kernel/memcopy/parser.h",
+            "csrc/kernels/attention/common/op_kernel/vector_common.h",
+        ),
+    ),
+    workspace_bound=512 * 1024 * 1024,
+    admission=admission,
+    runner_factory=make_runner,
+)

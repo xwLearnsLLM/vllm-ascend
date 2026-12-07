@@ -1,8 +1,9 @@
-"""Public contract for Ascend950 MXFP4 GQA with FP32 softmax."""
+"""Public contract for paged C4A4 and INT8 quantized attention."""
 
 import math
 
 from flashinfer.operators import Invocation, OperatorDefinition, OutputSpec
+from ._int8 import infer as infer_int8
 
 OP = "attention.quant_flash_attn"
 FP4 = "float4_e2m1fn_x2"
@@ -69,12 +70,19 @@ def check_tensor(tensor, name, expected_dtype, expected_shape):
 
 
 def infer(arguments, layouts):
+    if arguments["quant_mode"] == 12:
+        return infer_int8(arguments, layouts)
+    if arguments["p_scale"] is not None:
+        raise ValueError("p_scale is supported only with quant_mode=12")
+
     q, k, v, qs, ks, vs = (arguments[name] for name in INPUTS[:6])
     table, cu_q, used_q, used_kv, mask, metadata = (
         arguments[name] for name in ("block_table", "cu_seqlens_q", "seqused_q", "seqused_kv", "attn_mask", "metadata")
     )
     layout = arguments["layout_kv"]
     qscale_layout = arguments["layout_q_descale"]
+    if qscale_layout is None:
+        qscale_layout = "TND"
     mask_mode = arguments["mask_mode"]
     check_layouts(arguments["layout_q"], qscale_layout, layout, arguments["layout_out"], mask_mode)
     if (
@@ -150,6 +158,7 @@ def infer(arguments, layouts):
         raise ValueError("C4A4 requires physical ND and contiguous inputs except at KV page/head axes")
     attrs = {name: arguments[name] for name in ATTRIBUTES[1:]}
     attrs["quant_compute_mode"] = arguments["quant_mode"]
+    attrs["layout_q_descale"] = qscale_layout
     return Invocation(
         tensors,
         (
@@ -171,9 +180,9 @@ OPERATOR = OperatorDefinition(
         "*, Tensor block_table, Tensor cu_seqlens_q, Tensor seqused_kv, Tensor metadata, "
         "int quant_mode=5, Tensor? seqused_q=None, Tensor? attn_mask=None, float softmax_scale=1., int mask_mode=0, "
         "int win_left=-1, int win_right=-1, int max_seqlen_q=-1, int max_seqlen_kv=-1, "
-        "str layout_q='TND', str layout_q_descale='TND', str layout_kv='PA_BBND', str layout_out='TND', "
-        "bool return_softmax_lse=False, int quant_schema=2) -> (Tensor, Tensor)"
+        "str layout_q='TND', str? layout_q_descale=None, str layout_kv='PA_BBND', str layout_out='TND', "
+        "bool return_softmax_lse=False, int quant_schema=2, Tensor? p_scale=None) -> (Tensor, Tensor)"
     ),
     output_names=("attn_out", "softmax_lse"),
-    description="Ascend950 MXFP4 paged GQA with FP32 softmax and AICPU-generated metadata.",
+    description="Paged quantized attention with C4A4 (quant_mode=5) or INT8 (quant_mode=12) metadata.",
 )

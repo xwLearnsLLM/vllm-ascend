@@ -24,6 +24,7 @@ distributions.
 | `csrc/kernels/attention/mla_prolog/` | cann/ops-transformer, `attention/mla_prolog/` | Source reference `ffe97f6b7b08e4a8e7d8d2abee6f39cbe3a0c490`; exact imported revision not recorded |
 | `csrc/kernels/attention/quant_flash_attn/` | cann/ops-transformer, `experimental/attention/quant_flash_attn/` | Source reference `ffe97f6b7b08e4a8e7d8d2abee6f39cbe3a0c490`; exact imported revision not recorded |
 | `csrc/kernels/attention/quant_flash_attn_metadata/` | cann/ops-transformer, `experimental/attention/quant_flash_attn_metadata/` | Source reference `ffe97f6b7b08e4a8e7d8d2abee6f39cbe3a0c490`; exact imported revision not recorded |
+| `csrc/kernels/attention/quant_flash_attn_int8/` and `csrc/kernels/attention/quant_flash_attn_int8_metadata/` | cann/ops-transformer, arch22 paged QFA, V6 metadata and the FIA headers they include | `782fe6a1cfb185fa74d0b056a2ab310d3ea5750c` (PR #16917) |
 
 These sources include local adaptations for FlashInfer's operator definitions,
 tiling, workspace, native entry points and supported input envelopes. Original

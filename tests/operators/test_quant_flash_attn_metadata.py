@@ -32,6 +32,51 @@ def test_metadata_fake_uses_fixed_capacity_and_accepts_out():
                 flashinfer.quant_flash_attn_metadata(*args, out=bad_out)
 
 
+def test_int8_uses_existing_functional_and_out_schemas():
+    import torch
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    ensure_registered()
+    with FakeTensorMode(allow_fallback_kernels=False):
+        cu_q = torch.empty(2, dtype=torch.int32)
+        used_kv = torch.empty(1, dtype=torch.int32)
+        sizes = (4, 2, 128, cu_q, used_kv)
+        legacy_metadata = flashinfer.quant_flash_attn_metadata(*sizes)
+        metadata = flashinfer.quant_flash_attn_metadata(*sizes, quant_mode=12)
+        assert legacy_metadata.shape == (1, 8192)
+        assert metadata.shape == (2, 4096)
+        assert flashinfer.quant_flash_attn_metadata(*sizes, quant_mode=12, out=metadata) is metadata
+        assert not hasattr(flashinfer, "quant_flash_attn_int8")
+        assert not hasattr(flashinfer, "quant_flash_attn_int8_metadata")
+
+        k = torch.empty((1, 128, 2, 128), dtype=torch.int8)
+        args = (
+            torch.empty((1, 4, 128), dtype=torch.int8),
+            k,
+            k,
+            torch.empty((4, 1)),
+            torch.empty((1, 2, 128)),
+            torch.empty(2),
+        )
+        options = dict(
+            block_table=torch.empty((1, 1), dtype=torch.int32),
+            cu_seqlens_q=cu_q,
+            seqused_kv=used_kv,
+            quant_mode=12,
+            metadata=metadata,
+            return_softmax_lse=True,
+        )
+        with pytest.raises(ValueError, match="requires p_scale"):
+            flashinfer.quant_flash_attn(*args, **options)
+        options["p_scale"] = torch.empty(1)
+        result = flashinfer.quant_flash_attn(*args, **options)
+        assert tuple(t.shape for t in result) == ((1, 4, 128), (4, 1))
+        assert result[0].dtype == torch.bfloat16 and result[1].dtype == torch.float32
+        assert all(a is b for a, b in zip(flashinfer.quant_flash_attn(*args, **options, out=result), result))
+        with pytest.raises(ValueError, match=r"metadata requires .*\(2, 4096\)"):
+            flashinfer.quant_flash_attn(*args, **{**options, "metadata": legacy_metadata})
+
+
 @pytest.mark.real_compile
 @pytest.mark.requires_soc("Ascend950")
 def test_split_packages_exchange_flash_decode_metadata(npu_runtime, aot_runtime):
