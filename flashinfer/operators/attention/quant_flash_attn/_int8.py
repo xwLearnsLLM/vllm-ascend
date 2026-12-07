@@ -23,6 +23,7 @@ LAYOUTS = ("PA_NZ", "PA_BNBD", "PA_BBND")
 MAX_LENGTH = 2**31 - 1
 METADATA_SHAPE = (2, 4096)
 MAX_BATCH = 256
+STRIDED_INPUTS = frozenset(("k", "v", "k_descale", "v_descale"))
 
 
 def check_options(args):
@@ -41,12 +42,12 @@ def check_tensor(tensor, name, dtype, shape):
         raise ValueError(f"{name} requires {dtype} and shape {shape}")
 
 
-def check_storage(layouts, tensors):
-    if layouts is not None and (
-        any(kind != "ND" for kind in layouts.values())
-        or any(not tensor.is_contiguous() for tensor in tensors if tensor is not None)
-    ):
-        raise ValueError("INT8 QFA requires contiguous tensors with physical ND storage")
+def check_storage(layouts, tensors, *, allowed_strided=()):
+    if layouts is not None and any(kind != "ND" for kind in layouts.values()):
+        raise ValueError("INT8 QFA requires physical ND storage")
+    for name, tensor in zip(INPUTS, tensors):
+        if tensor is not None and not tensor.is_contiguous() and name not in allowed_strided:
+            raise ValueError(f"INT8 QFA requires contiguous storage for {name}")
 
 
 def infer(args, layouts):
@@ -102,7 +103,7 @@ def infer(args, layouts):
     if args["seqused_q"] is not None:
         check_tensor(args["seqused_q"], "seqused_q", "int32", (batch,))
     tensors = tuple(args[name] for name in INPUTS)
-    check_storage(layouts, tensors)
+    check_storage(layouts, tensors, allowed_strided=STRIDED_INPUTS)
     return Invocation(
         tensors,
         (

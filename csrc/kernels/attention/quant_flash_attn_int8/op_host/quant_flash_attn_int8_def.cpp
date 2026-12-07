@@ -143,6 +143,18 @@ ge::graphStatus FiQuantFlashAttnInt8Tiling(gert::TilingContext* context)
     info.qDescaleType = inputs[Q_DESCALE].desc->GetDataType();
     info.kDescaleType = inputs[K_DESCALE].desc->GetDataType();
     info.vDescaleType = inputs[V_DESCALE].desc->GetDataType();
+    if (context->InputIsView(K)) {
+        info.keyStrides = context->GetInputStride(K);
+    }
+    if (context->InputIsView(V)) {
+        info.valueStrides = context->GetInputStride(V);
+    }
+    if (context->InputIsView(K_DESCALE)) {
+        info.kDescaleStrides = context->GetInputStride(K_DESCALE);
+    }
+    if (context->InputIsView(V_DESCALE)) {
+        info.vDescaleStrides = context->GetInputStride(V_DESCALE);
+    }
     info.opParamInfo = {inputs[V],
                         inputs[METADATA_INDEX],
                         inputs[SEQUSED_KV_INDEX],
@@ -162,20 +174,20 @@ class FiQuantFlashAttnInt8 : public OpDef {
 public:
     explicit FiQuantFlashAttnInt8(const char* name) : OpDef(name)
     {
-        Input("q").ParamType(REQUIRED).DataType({ge::DT_INT8}).FormatList({ge::FORMAT_ND});
-        Input("k").ParamType(REQUIRED).DataType({ge::DT_INT8}).FormatList({ge::FORMAT_ND});
-        Input("v").ParamType(REQUIRED).DataType({ge::DT_INT8}).FormatList({ge::FORMAT_ND});
-        Input("q_descale").ParamType(REQUIRED).DataType({ge::DT_FLOAT}).FormatList({ge::FORMAT_ND});
-        Input("k_descale").ParamType(REQUIRED).DataType({ge::DT_FLOAT}).FormatList({ge::FORMAT_ND});
-        Input("v_descale").ParamType(REQUIRED).DataType({ge::DT_FLOAT}).FormatList({ge::FORMAT_ND});
-        Input("block_table").ParamType(REQUIRED).DataType({ge::DT_INT32}).FormatList({ge::FORMAT_ND});
-        Input("p_scale").ParamType(REQUIRED).DataType({ge::DT_FLOAT}).FormatList({ge::FORMAT_ND});
-        Input("cu_seqlens_q").ParamType(REQUIRED).DataType({ge::DT_INT32}).FormatList({ge::FORMAT_ND});
-        Input("seqused_q").ParamType(OPTIONAL).DataType({ge::DT_INT32}).FormatList({ge::FORMAT_ND});
-        Input("seqused_kv").ParamType(REQUIRED).DataType({ge::DT_INT32}).FormatList({ge::FORMAT_ND});
-        Input("metadata").ParamType(REQUIRED).DataType({ge::DT_INT32}).FormatList({ge::FORMAT_ND});
-        Output("attn_out").ParamType(REQUIRED).DataType({ge::DT_BF16}).FormatList({ge::FORMAT_ND});
-        Output("softmax_lse").ParamType(REQUIRED).DataType({ge::DT_FLOAT}).FormatList({ge::FORMAT_ND});
+        Input("q").ParamType(REQUIRED).DataType({ge::DT_INT8}).FormatList({ge::FORMAT_ND}).AutoContiguous();
+        Input("k").ParamType(REQUIRED).DataType({ge::DT_INT8}).FormatList({ge::FORMAT_ND}).IgnoreContiguous();
+        Input("v").ParamType(REQUIRED).DataType({ge::DT_INT8}).FormatList({ge::FORMAT_ND}).IgnoreContiguous();
+        Input("q_descale").ParamType(REQUIRED).DataType({ge::DT_FLOAT}).FormatList({ge::FORMAT_ND}).AutoContiguous();
+        Input("k_descale").ParamType(REQUIRED).DataType({ge::DT_FLOAT}).FormatList({ge::FORMAT_ND}).IgnoreContiguous();
+        Input("v_descale").ParamType(REQUIRED).DataType({ge::DT_FLOAT}).FormatList({ge::FORMAT_ND}).IgnoreContiguous();
+        Input("block_table").ParamType(REQUIRED).DataType({ge::DT_INT32}).FormatList({ge::FORMAT_ND}).AutoContiguous();
+        Input("p_scale").ParamType(REQUIRED).DataType({ge::DT_FLOAT}).FormatList({ge::FORMAT_ND}).AutoContiguous();
+        Input("cu_seqlens_q").ParamType(REQUIRED).DataType({ge::DT_INT32}).FormatList({ge::FORMAT_ND}).AutoContiguous();
+        Input("seqused_q").ParamType(OPTIONAL).DataType({ge::DT_INT32}).FormatList({ge::FORMAT_ND}).AutoContiguous();
+        Input("seqused_kv").ParamType(REQUIRED).DataType({ge::DT_INT32}).FormatList({ge::FORMAT_ND}).AutoContiguous();
+        Input("metadata").ParamType(REQUIRED).DataType({ge::DT_INT32}).FormatList({ge::FORMAT_ND}).AutoContiguous();
+        Output("attn_out").ParamType(REQUIRED).DataType({ge::DT_BF16}).FormatList({ge::FORMAT_ND}).AutoContiguous();
+        Output("softmax_lse").ParamType(REQUIRED).DataType({ge::DT_FLOAT}).FormatList({ge::FORMAT_ND}).AutoContiguous();
         Attr("layout_kv").AttrType(OPTIONAL).String("PA_NZ");
         Attr("softmax_scale").AttrType(OPTIONAL).Float(1.0F);
         Attr("mask_mode").AttrType(OPTIONAL).Int(0);
