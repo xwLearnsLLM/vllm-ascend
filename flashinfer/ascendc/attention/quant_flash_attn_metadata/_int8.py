@@ -1,15 +1,19 @@
 """A2/A3 AICPU build and native ABI for V6 paged INT8 metadata."""
 
+from dataclasses import replace
+
 from flashinfer.ascendc.definition import AscendCImplementation, BuildConfig, NativeBinding
 from flashinfer.jit.aclnn_contract import AttributeParameter
 from flashinfer.jit.recipe import ShapeConstraint, TensorParameter
 from flashinfer.operators.attention.quant_flash_attn_metadata.operator import OPERATOR
 from flashinfer.operators.author_api import Support
+from flashinfer.runtime import GraphCapability
+from flashinfer.runtime.schema import GraphReplaySpec
 from flashinfer.runtime.targets import ARCH22_SOCS
 
 MAIN = "csrc/kernels/attention/quant_flash_attn_int8"
 
-IMPLEMENTATIONS = AscendCImplementation.for_targets(
+_IMPLEMENTATIONS = AscendCImplementation.for_targets(
     operator=OPERATOR,
     source_dir="csrc/kernels/attention/quant_flash_attn_int8_metadata",
     support=Support(soc_models=ARCH22_SOCS, dtypes=("int32", "none")),
@@ -51,3 +55,34 @@ IMPLEMENTATIONS = AscendCImplementation.for_targets(
         ),
     ),
 )
+
+
+def _with_arch22_graph_replay(implementations):
+    """Declare the A2/A3 AICPU metadata kernels graph-safe with bound evidence."""
+    result = []
+    for implementation in implementations:
+        if implementation.native.target_soc in {"Ascend910B", "Ascend910C"}:
+            validated_environment = {
+                "Ascend910B": "Ascend910B, CANN 9.2.0, torch_npu 2.7.1.post4",
+                "Ascend910C": ("Ascend910C, CANN 9.2.0-beta.1, torch_npu 2.10.0.post7"),
+            }[implementation.native.target_soc]
+            metadata = dict(implementation.native.descriptor_metadata or {})
+            metadata.update(
+                graph_capability=GraphCapability.CAPTURE_SAFE,
+                graph_replay=GraphReplaySpec(
+                    validated_kernel_id=implementation.kernel_id,
+                    validation_tests=("tests/operators/test_quant_flash_attn_metadata.py",),
+                    validated_environment=validated_environment,
+                    strategy="none",
+                ),
+            )
+            object.__setattr__(
+                implementation,
+                "native",
+                replace(implementation.native, descriptor_metadata=metadata),
+            )
+        result.append(implementation)
+    return tuple(result)
+
+
+IMPLEMENTATIONS = _with_arch22_graph_replay(_IMPLEMENTATIONS)
