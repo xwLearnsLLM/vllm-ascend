@@ -9,19 +9,27 @@ from flashinfer.operators.author_api import Support
 from flashinfer.runtime.targets import ARCH22_SOCS
 
 
-def tensor(name, dtype, shape, *, optional=False, alternatives=()):
-    return TensorParameter(name, "input", dtype, shape, optional=optional, shape_alternatives=alternatives)
+def tensor(name, dtype, shape, *, optional=False, alternatives=(), allow_strided=False):
+    return TensorParameter(
+        name,
+        "input",
+        dtype,
+        shape,
+        optional=optional,
+        shape_alternatives=alternatives,
+        allow_strided=allow_strided,
+    )
 
 
 PAGED = ("Pages", "PageAxis1", "PageAxis2", "D")
 NZ = ("Pages", "KvHeads", "D32", "PageSize", 32)
 TENSORS = (
     tensor("q", "int8", ("Tokens", "Heads", "D")),
-    tensor("k", "int8", PAGED, alternatives=(NZ,)),
-    tensor("v", "int8", PAGED, alternatives=(NZ,)),
+    tensor("k", "int8", PAGED, alternatives=(NZ,), allow_strided=True),
+    tensor("v", "int8", PAGED, alternatives=(NZ,), allow_strided=True),
     tensor("q_descale", "float32", ("Heads", "Tokens")),
-    tensor("k_descale", "float32", ("Pages", "KvHeads", "PageSize")),
-    tensor("v_descale", "float32", ("KvHeads",)),
+    tensor("k_descale", "float32", ("Pages", "KvHeads", "PageSize"), allow_strided=True),
+    tensor("v_descale", "float32", ("KvHeads",), allow_strided=True),
     tensor("block_table", "int32", ("Batch", "PageSlots")),
     tensor("p_scale", "float32", (1,)),
     tensor("cu_seqlens_q", "int32", ("BatchPlusOne",)),
