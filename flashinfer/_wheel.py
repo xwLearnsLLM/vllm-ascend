@@ -1,4 +1,4 @@
-"""Wheel families group delivery, without aliasing physical compilation targets."""
+"""One delivery family per chip, without aliasing physical compilation targets."""
 
 import json
 import os
@@ -6,11 +6,11 @@ from pathlib import Path
 
 from .runtime.hardware import current_hardware
 from .runtime import SchemaError
-from .runtime.targets import ARCH22_SOCS, canonical_soc_model
+from .runtime.targets import canonical_soc_model
 
 
-FAMILIES = {"a2a3": ARCH22_SOCS, "ascend950": ("Ascend950",)}
-DISTRIBUTIONS = {"a2a3": "flashinfer_ascend910b", "ascend950": "flashinfer_ascend950"}
+FAMILIES = {"a2": ("Ascend910B",), "a3": ("Ascend910C",), "a5": ("Ascend950",)}
+DISTRIBUTIONS = {"a2": "flashinfer_ascend_a2", "a3": "flashinfer_ascend_a3", "a5": "flashinfer_ascend_a5"}
 
 
 def canonical_target(value):
@@ -27,14 +27,11 @@ def family_socs(value):
 
 
 def selected_families(values):
-    """Reject repeated chip selections; coalesce B and C into one release."""
-    identities = tuple(
-        value.strip().lower() if value.strip().lower() in FAMILIES else canonical_soc_model(value.strip())
-        for value in values
-    )
-    if len(set(identities)) != len(identities):
+    """Reject repeated chip selections; every chip is released on its own."""
+    targets = tuple(canonical_target(value) for value in values)
+    if len(set(targets)) != len(targets):
         raise ValueError("duplicate chip targets")
-    return tuple(dict.fromkeys(canonical_target(value) for value in values))
+    return targets
 
 
 def distribution_name(target):
@@ -58,7 +55,7 @@ def wheel_target():
     if requested:
         targets = selected_families(requested.split(","))
         if len(targets) != 1:
-            raise ValueError("one wheel requires one family; build separate 910B and 950 release wheels")
+            raise ValueError("one wheel requires one chip; build separate a2, a3 and a5 release wheels")
         return targets[0]
     prebuilt = os.environ.get("FLASHINFER_AOT_PREBUILT")
     if prebuilt:
@@ -67,7 +64,7 @@ def wheel_target():
             for p in prebuilt_packages(prebuilt)
         }
         if len(targets) != 1:
-            raise ValueError("PREBUILT wheel requires one family; select 910B or 950 explicitly")
+            raise ValueError("PREBUILT wheel requires one chip; select a2, a3 or a5 explicitly")
         return targets.pop()
     hardware = current_hardware()
     try:
@@ -138,8 +135,8 @@ def finalize_resources(package, *, target, kernel_ids):
     if not selected or len(selected) != len(kernel_ids):
         raise ValueError("wheel requires a nonempty, unique kernel inventory")
     data = Path(package) / "data"
-    # A shared wheel must carry every authored counterpart of each selected
-    # recipe. A B-only PREBUILT release cannot advertise the B/C family.
+    # A wheel must carry its own chip's counterpart of every selected recipe
+    # variant, so a release built for one chip cannot be published as another.
     recipe_files = tuple((data / "build/csrc/recipes").glob("*.json"))
     authored = [r for path in recipe_files for r in json.loads(path.read_text())]
 

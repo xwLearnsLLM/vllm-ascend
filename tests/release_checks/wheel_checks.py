@@ -242,8 +242,8 @@ def test_default_wheel_requests_exactly_the_local_chip(wheel_setup, monkeypatch)
     monkeypatch.delenv("FLASHINFER_AOT_SOCS", raising=False)
     monkeypatch.setattr(_wheel, "current_hardware", lambda: SimpleNamespace(soc_model="Ascend910B"))
     assert wheel_setup["aot_mode"]() == "FLASHINFER_AOT_ALL"
-    assert _wheel.wheel_target() == "a2a3"
-    assert _wheel.distribution_name("Ascend910B") == "flashinfer_ascend910b"
+    assert _wheel.wheel_target() == "a2"
+    assert _wheel.distribution_name("Ascend910B") == "flashinfer_ascend_a2"
     assert wheel_setup["AOTDistribution"]().has_ext_modules()
 
 
@@ -279,10 +279,10 @@ def test_config_selects_implementations_within_the_wheel_chip(wheel_setup, monke
         pytest.fail("wheel CONFIG must select exact frozen variants across its family")
 
     native_recipe = None if selector == "all" else (selector, "catlass")
-    expected = sorted(native_kernel_ids("Ascend910B", "Ascend910C", native_recipe=native_recipe))
+    expected = sorted(native_kernel_ids("Ascend910B", native_recipe=native_recipe))
 
     def compile_all(**options):
-        calls.append("a2a3")
+        calls.append("a2")
         assert sorted(options["kernel_ids"]) == expected
         publish(options["kernel_ids"], options["output_dir"])
 
@@ -291,10 +291,10 @@ def test_config_selects_implementations_within_the_wheel_chip(wheel_setup, monke
     command = wheel_setup["BuildPy"](wheel_setup["AOTDistribution"]())
     command.build_lib = str(tmp_path / "build")
     command.run()
-    assert calls == ["a2a3"]
+    assert calls == ["a2"]
     metadata = json.loads((tmp_path / "build/flashinfer/data/wheel.json").read_text())
-    assert metadata["family"] == "a2a3"
-    assert metadata["soc_models"] == ["Ascend910B", "Ascend910C"]
+    assert metadata["family"] == "a2"
+    assert metadata["soc_models"] == ["Ascend910B"]
     assert sorted(metadata["kernel_ids"]) == expected
 
 

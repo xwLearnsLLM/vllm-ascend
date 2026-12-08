@@ -1,4 +1,4 @@
-"""A shared A2/A3 wheel keeps distinct per-SoC build identities."""
+"""One wheel per chip, each carrying only its own strict per-SoC identity."""
 
 import json
 from pathlib import Path
@@ -18,9 +18,9 @@ def clean_selection(monkeypatch):
 @pytest.mark.parametrize(
     "soc,family,name",
     [
-        ("Ascend910B", "a2a3", "flashinfer_ascend910b"),
-        ("Ascend910C", "a2a3", "flashinfer_ascend910b"),
-        ("Ascend950", "ascend950", "flashinfer_ascend950"),
+        ("Ascend910B", "a2", "flashinfer_ascend_a2"),
+        ("Ascend910C", "a3", "flashinfer_ascend_a3"),
+        ("Ascend950", "a5", "flashinfer_ascend_a5"),
     ],
 )
 def test_local_and_explicit_selection_keep_the_family_in_the_distribution(monkeypatch, soc, family, name):
@@ -38,27 +38,37 @@ def test_unknown_local_hardware_needs_an_explicit_release_target(monkeypatch):
         _wheel.wheel_target()
 
 
-@pytest.mark.parametrize("soc", ["Ascend910B,Ascend950", "Ascend910B,Ascend910B", "Ascend310P"])
+@pytest.mark.parametrize(
+    "soc", ["Ascend910B,Ascend950", "Ascend910B,Ascend910C", "Ascend910B,Ascend910B", "Ascend310P"]
+)
 def test_a_single_wheel_rejects_mixed_families_duplicates_and_unknown_chips(monkeypatch, soc):
     monkeypatch.setenv("FLASHINFER_AOT_SOCS", soc)
     with pytest.raises(ValueError):
         _wheel.wheel_target()
 
 
-def test_a2_a3_combined_selection_is_one_shared_family(monkeypatch):
-    monkeypatch.setenv("FLASHINFER_AOT_SOCS", "Ascend910B,Ascend910C")
-    assert _wheel.wheel_target() == "a2a3"
-    assert _wheel.family_socs("a2a3") == ("Ascend910B", "Ascend910C")
+def test_a2_and_a3_are_separate_families_with_their_own_wheels(monkeypatch):
+    """B and C are one source architecture but never one delivery unit.
+
+    The two chips share arch22 sources, which is exactly why a single wheel
+    would look plausible; each still binds its own frozen spec and binary, so
+    the families stay apart and a combined selection is rejected above.
+    """
+    assert _wheel.family_socs("a2") == ("Ascend910B",)
+    assert _wheel.family_socs("a3") == ("Ascend910C",)
+    assert _wheel.distribution_name("a2") != _wheel.distribution_name("a3")
+    monkeypatch.setenv("FLASHINFER_AOT_SOCS", "Ascend910C")
+    assert _wheel.wheel_target() == "a3"
 
 
 def test_prebuilt_target_is_derived_without_probing_a_device(monkeypatch, tmp_path):
     (tmp_path / "manifest.json").write_text(json.dumps({"spec": {"target_soc": "Ascend950"}}))
     monkeypatch.setenv("FLASHINFER_AOT_PREBUILT", str(tmp_path))
     monkeypatch.setattr(_wheel, "current_hardware", lambda: pytest.fail("PREBUILT probed NPU"))
-    assert _wheel.wheel_target() == "ascend950"
+    assert _wheel.wheel_target() == "a5"
 
 
-def test_pruning_retains_both_soc_catalogs_without_faking_binary_compatibility(tmp_path):
+def test_pruning_keeps_only_the_wheel_chip_without_faking_binary_compatibility(tmp_path):
     data = tmp_path / "flashinfer/data"
     (data / "kernels").mkdir(parents=True)
     recipes = data / "build/csrc/recipes"
@@ -84,24 +94,24 @@ def test_pruning_retains_both_soc_catalogs_without_faking_binary_compatibility(t
     )
     for r in entries:
         (recipes / (r["kernel_id"].replace("/", "_") + ".json")).write_text(json.dumps([r]))
-    selected = ("a2/one", "a2/two", "a3/one")
-    _wheel.finalize_resources(tmp_path / "flashinfer", target="a2a3", kernel_ids=selected)
+    selected = ("a2/one", "a2/two")
+    _wheel.finalize_resources(tmp_path / "flashinfer", target="a2", kernel_ids=selected)
     for name in ("registry.json", "ascendc_specs.json"):
         actual = json.loads((data / "kernels" / name).read_text())["kernels"]
         assert {r["kernel_id"] for r in actual} == set(selected)
     actual = json.loads((data / "implementations.json").read_text())["implementations"]
     assert {r["kernel_id"] for r in actual} == {*selected, "cann/one"}
-    assert {p.name for p in recipes.iterdir()} == {"a2_one.json", "a2_two.json", "a3_one.json"}
+    assert {p.name for p in recipes.iterdir()} == {"a2_one.json", "a2_two.json"}
     assert json.loads((data / "wheel.json").read_text()) == dict(
         schema_version=2,
-        family="a2a3",
-        soc_models=["Ascend910B", "Ascend910C"],
-        distribution="flashinfer_ascend910b",
+        family="a2",
+        soc_models=["Ascend910B"],
+        distribution="flashinfer_ascend_a2",
         kernel_ids=sorted(selected),
     )
 
 
-def test_release_cli_deduplicates_a2_a3_into_one_wheel(monkeypatch, tmp_path):
+def test_release_cli_builds_one_wheel_per_requested_chip(monkeypatch, tmp_path):
     from flashinfer.aot import wheels
 
     calls = []
@@ -113,9 +123,11 @@ def test_release_cli_deduplicates_a2_a3_into_one_wheel(monkeypatch, tmp_path):
         wheels.main(["--soc", "Ascend910B", "--soc", "Ascend910C", "--soc", "Ascend950", "--output-dir", str(tmp_path)])
         == 0
     )
-    assert [options["env"]["FLASHINFER_AOT_SOCS"] for _, options in calls] == ["a2a3", "ascend950"]
-    assert [options["env"]["FLASHINFER_AOT_ALL"] for _, options in calls] == ["1", "1"]
-    assert calls[0][0] != calls[1][0]
+    assert [options["env"]["FLASHINFER_AOT_SOCS"] for _, options in calls] == ["a2", "a3", "a5"]
+    assert [options["env"]["FLASHINFER_AOT_ALL"] for _, options in calls] == ["1", "1", "1"]
+    # Separate --bdist-dir per chip: one shared staging tree would let the
+    # previous chip's pruned catalogs leak into the next wheel.
+    assert len({tuple(argv) for argv, _ in calls}) == len(calls)
 
 
 @pytest.fixture(name="prebuilt_binding")
@@ -185,7 +197,7 @@ def test_prebuilt_rejects_changed_capabilities_before_publishing_specs(prebuilt_
     assert not (package / "data/kernels/ascendc_specs.json").exists()
 
 
-def test_shared_prebuilt_cannot_omit_an_authored_a3_counterpart(tmp_path):
+def test_a_per_chip_wheel_cannot_ship_another_chips_kernel(tmp_path):
     data = tmp_path / 'flashinfer/data'
     recipes = data / 'build/csrc/recipes'
     recipes.mkdir(parents=True)
@@ -195,6 +207,6 @@ def test_shared_prebuilt_cannot_omit_an_authored_a3_counterpart(tmp_path):
     ]
     (recipes / 'one.json').write_text(json.dumps(entries))
     before = {p: p.read_bytes() for p in data.rglob('*') if p.is_file()}
-    with pytest.raises(ValueError, match='missing authored recipe variants: a3/one'):
-        _wheel.finalize_resources(tmp_path / 'flashinfer', target='a2a3', kernel_ids=('a2/one',))
+    with pytest.raises(ValueError, match='missing authored recipe variants: a2/one'):
+        _wheel.finalize_resources(tmp_path / 'flashinfer', target='a2', kernel_ids=('a3/one',))
     assert {p: p.read_bytes() for p in data.rglob('*') if p.is_file()} == before

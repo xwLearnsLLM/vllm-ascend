@@ -87,12 +87,12 @@ export FLASHINFER_ACLNN_ADAPTER_PATH="$PWD/build/aclnn"
 
 | 构建模式 | 实际行为 |
 | --- | --- |
-| 默认或 `FLASHINFER_AOT_ALL=1` | 探测本地芯片，构建所属交付分组的完整生产 AOT 集合；A2/A3 共用 910B 包 |
+| 默认或 `FLASHINFER_AOT_ALL=1` | 探测本地芯片，构建该芯片的完整生产 AOT 集合；一个芯片一个包 |
 | `FLASHINFER_AOT_CONFIG` | 按 recipe/implementation 选择分组内全部已声明目标；不重定向冻结 spec 的 target_soc |
-| `FLASHINFER_AOT_PREBUILT` | 按交付分组筛选、校验已有包与桥，并恢复匹配的冻结 spec，不调用编译器；同 recipe 已声明的 A2/A3 变体必须齐全 |
+| `FLASHINFER_AOT_PREBUILT` | 按芯片筛选、校验已有包与桥，并恢复匹配的冻结 spec，不调用编译器；包内目标必须属于本芯片 |
 | `FLASHINFER_AOT_ALL=0` | 源码模式，不提供生产 AOT 二进制 |
 
-ALL、CONFIG、PREBUILT 互斥。`FLASHINFER_AOT_SOCS` 接受 Ascend910B、Ascend910C、Ascend950 或分组 a2a3、ascend950；显式选择时不探测设备。Ascend910B 与 Ascend910C 合并选择属于同一分组，重复目标或跨 910B/950 分组拒绝。省略时 PREBUILT 从产物分组推导，其他模式探测本地芯片，未知芯片报错。构建机不必有目标 NPU，但工具链与依赖必须齐全，运行必须按 SoC 分别验证。
+ALL、CONFIG、PREBUILT 互斥。`FLASHINFER_AOT_SOCS` 接受 Ascend910B、Ascend910C、Ascend950 或分组名 a2、a3、a5；显式选择时不探测设备。一个 wheel 只对应一个芯片，重复目标或一次选中多个芯片都拒绝。省略时 PREBUILT 从产物分组推导，其他模式探测本地芯片，未知芯片报错。构建机不必有目标 NPU，但工具链与依赖必须齐全，运行必须按 SoC 分别验证。
 
 ```bash
 python -B setup.py bdist_wheel
@@ -106,7 +106,7 @@ AOT 构建在写入 wheel 的同时，把 `op_packages/` 与 `aclnn/` 发布到 
 python -B -m flashinfer.aot.wheels --soc Ascend910B --soc Ascend910C --soc Ascend950 --output-dir dist
 ```
 
-包名为 `flashinfer_ascend910b`、`flashinfer_ascend950`，版本与平台 tag 仍由项目版本和构建主机决定，例如 `flashinfer_ascend910b-0.1.0.dev0-py3-none-linux_aarch64.whl`。两包导入名均为 `flashinfer`，同一环境只安装一个。原生 Descriptor、冻结 spec、recipe 与包内二进制保持精确一致。910B 包按 A2/A3 分别收集目标条目，950 包收集 A5 条目。发布 CLI 将 B/C 去重为一个 910B wheel，最终生成两个文件。包内 `data/wheel.json` 记录分组、物理 SoC 列表及精确 ID 集合；每个 Descriptor/recipe/spec/产物仍只绑定一个 SoC。
+包名为 `flashinfer_ascend_a2`、`flashinfer_ascend_a3`、`flashinfer_ascend_a5`，版本与平台 tag 仍由项目版本和构建主机决定，例如 `flashinfer_ascend_a2-0.1.0.dev0-py3-none-linux_aarch64.whl`。三个包导入名均为 `flashinfer`，同一环境只安装一个。原生 Descriptor、冻结 spec、recipe 与包内二进制保持精确一致。每个包只收集本芯片的目标条目：a2 收 Ascend910B，a3 收 Ascend910C，a5 收 Ascend950。上面的发布 CLI 按 `--soc` 逐个出包，三个 `--soc` 生成三个文件。包内 `data/wheel.json` 记录分组、物理 SoC 列表及精确 ID 集合；每个 Descriptor/recipe/spec/产物仍只绑定一个 SoC。
 
 完整发布包含源码资源、Python 适配、索引及所选二进制。PREBUILT 子集不能当作全量算子包；默认 selftest 仅执行实际本机 SoC 的随包条目，打印本机项数/总项数；其他 SoC 不计为 PASS，需在对应设备另验。也可使用明确 ID 的 selftest，规则见 [开始使用](getting-started.md) 与 [测试规范](development/testing.md)。
 

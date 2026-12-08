@@ -16,10 +16,10 @@ python -B -c 'import torch,torch_npu;print(torch.npu.is_available(),torch.npu.de
 
 ## 安装与导入
 
-使用与芯片、主机平台和运行栈匹配的 wheel；A2/A3 共用 `flashinfer_ascend910b`，A5 选择 `flashinfer_ascend950`。导入名均为 `flashinfer`，同一环境只安装一种；pip 不自动探测 NPU。以下示例对应 A2/aarch64：
+使用与芯片、主机平台和运行栈匹配的 wheel；A2 选择 `flashinfer_ascend_a2`，A3 选择 `flashinfer_ascend_a3`，A5 选择 `flashinfer_ascend_a5`。导入名均为 `flashinfer`，同一环境只安装一种；pip 不自动探测 NPU。以下示例对应 A2/aarch64：
 
 ```bash
-python -m pip install --force-reinstall ./flashinfer_ascend910b-0.1.0.dev0-py3-none-linux_aarch64.whl
+python -m pip install --force-reinstall ./flashinfer_ascend_a2-0.1.0.dev0-py3-none-linux_aarch64.whl
 python -B -c 'import flashinfer;print(flashinfer.__file__)'
 python -B -m flashinfer --help
 python -B -m flashinfer show-config

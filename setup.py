@@ -3,7 +3,7 @@
 FLASHINFER_AOT_CONFIG=<json> FLASHINFER_AOT_SOCS=Ascend950 builds one family's packages
 through the same recipe driver/store. FLASHINFER_AOT_PREBUILT=<release-dir>
 packages already verified exports without requiring a compiler.
-An ordinary wheel includes the local family: A2/A3 share the 910B distribution.
+An ordinary wheel includes the local family: one distribution per chip, A2/A3/A5.
 FLASHINFER_AOT_ALL=0 builds a source-only wheel. Explicit ALL=1, CONFIG and
 PREBUILT modes remain mutually exclusive. No installer runs.
 """
