@@ -25,7 +25,7 @@ flashinfer/operators/<domain>/<op>/       公共定义、数值 cases
 flashinfer/<backend>/<domain>/<op>/       实现声明、runner；Triton 还包含 kernel
 csrc/kernels/<domain>/<op>/               Ascend C host/device/tiling
 build/generated/csrc/recipes/             生成 recipe
-build/generated/flashinfer/data/          生成索引、Descriptor 和冻结 spec
+build/generated/flashinfer/data/          生成索引、Descriptor、冻结 spec，以及 AOT 构建发布的 op_packages/ 和 aclnn/
 安装包 flashinfer/data/                    只读交付资源、构建输入和可选二进制
 ```
 
@@ -50,7 +50,7 @@ python -B -m flashinfer.aot --freeze --all
 python -B -m flashinfer.aot --all --cache-dir build/aot-cache --output-dir build/aot-release
 ```
 
-全包构建默认每两个可用 CPU 分配一个包编译任务，最多同时编译 8 个包，每个包内 CMake 使用 `-j2`。`--jobs N` 可指定并行包数，`--jobs 1` 可串行构建。发布清单保持登记顺序。
+全包构建按可用 CPU（`sched_getaffinity`，非主机总核数）自动分配并行度：每个包内 CMake 使用 `CPU 数 / 8` 个编译任务（下限 2，上限 16），并发包数为 `CPU 数 / 每包任务数`（上限 8），两层相乘不超过可用 CPU。固定的小并行度会让大型构建机闲置，并使最重的 kernel 触发每包编译超时。`FLASHINFER_NPU_BUILD_JOBS` 覆盖每包任务数；`--jobs N` 可指定并行包数，`--jobs 1` 可串行构建。发布清单保持登记顺序。
 
 冻结与构建核验依赖根、固定 revision、头文件及环境身份。CATLASS 根通过 `FLASHINFER_CATLASS_ROOT` 或 AOT 的 `--dependency-root catlass=...` 指定；wheel 不携带完整 CATLASS 头树。通用动态依赖根为 `FLASHINFER_<NAME>_ROOT`。
 
@@ -97,6 +97,8 @@ ALL、CONFIG、PREBUILT 互斥。`FLASHINFER_AOT_SOCS` 接受 Ascend910B、Ascen
 ```bash
 python -B setup.py bdist_wheel
 ```
+
+AOT 构建在写入 wheel 的同时，把 `op_packages/` 与 `aclnn/` 发布到 `build/generated/flashinfer/data/`，即 `_resources.data_root()` 对源码树解析出的目录，也是 `jit/discovery.py` 与 `aclnn/_native.py` 的搜索根。因此在仓库根目录下 `import flashinfer`（此时源码树排在已安装 wheel 之前）无需任何环境变量即可调用生产算子。发布是镜像而非累积：上一次构建留下的包会被替换，不会比它的源码活得更久。`FLASHINFER_AOT_ALL=0` 不产出二进制也不发布，源码树保留已有产物（包按指纹寻址，源码变更后自然不再匹配）。`data/wheel.json` 只写入 wheel：源码树不是交付包，不声明分组身份。
 
 线上发布按显式矩阵分别出包：
 

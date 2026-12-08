@@ -35,6 +35,7 @@ from flashinfer.jit import (
     load_build_recipes,
     resolve_build_recipe,
 )
+from flashinfer.jit.ascendc import available_cpus, build_parallelism
 from flashinfer.jit.build import _build_record
 from flashinfer.jit.cache import verify_build_directory
 from flashinfer.jit.op_package import package_target, verify_op_package
@@ -155,11 +156,18 @@ def _publish(recipe, spec, build, store, output_dir):
     return output
 
 
+def default_package_jobs():
+    """Packages to compile at once, sized around each package's own CMake jobs.
+
+    The two layers share one CPU budget: a package count chosen independently
+    of ``build_parallelism`` would oversubscribe the host on every build.
+    """
+    return min(8, max(1, available_cpus() // build_parallelism()))
+
+
 def _build_packages(units, store, output_dir, jobs):
     if jobs is None:
-        cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
-        # Each package already runs CMake with two build jobs.
-        jobs = min(8, max(1, cpus // 2))
+        jobs = default_package_jobs()
     if type(jobs) is not int or jobs < 1:
         raise SchemaError("AOT jobs must be a positive integer")
 
@@ -397,7 +405,9 @@ def main():
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--cache-dir", type=Path)
     parser.add_argument(
-        "--jobs", type=int, help="maximum concurrent package builds (default: up to 8, two CPUs per package)"
+        "--jobs",
+        type=int,
+        help="maximum concurrent package builds (default: up to 8, sized so the CMake jobs per package fit the CPUs)",
     )
     parser.add_argument("--source-root", type=Path)
     parser.add_argument("--cann-root", type=Path)

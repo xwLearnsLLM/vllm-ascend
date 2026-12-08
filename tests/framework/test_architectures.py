@@ -124,14 +124,46 @@ ARCH22_NATIVE_IDS = sorted(
 )
 
 
-def _arch22_device_sources():
+def _arch22_native_builds():
+    """Every arch22 native kernel as (kernel id, task type, device source)."""
     native = {declaration.kernel_id: declaration.native for declaration in implementations(backend="ascendc")}
-    return sorted(
-        {
-            (Path(native[key].source_dir) / native[key].build.device).relative_to("csrc/kernels").as_posix()
-            for key in ARCH22_NATIVE_IDS
-        }
-    )
+    for key in ARCH22_NATIVE_IDS:
+        binding = native[key]
+        source = Path(binding.source_dir) / binding.build.device
+        yield key, binding.build.task_type, source.relative_to("csrc/kernels").as_posix()
+
+
+def _arch22_sources(*, aicpu):
+    """Device sources of the arch22 native kernels, split by where they run.
+
+    An AICPU kernel runs on the host CPU. ``__CCE_AICORE__`` does not gate it,
+    and its package carries no AI-core architecture directory, so the two kinds
+    cannot share one expectation. The side comes from each declaration's own
+    ``task_type``; the test below pins that against the C++ source layout.
+    """
+    return sorted({source for _, task_type, source in _arch22_native_builds() if (task_type == "aicpu") is aicpu})
+
+
+def _arch22_device_sources():
+    return _arch22_sources(aicpu=False)
+
+
+def test_arch22_native_kernel_classification_matches_its_sources():
+    """A kernel leaves the AI-core arch gate only by being AICPU in both places.
+
+    ``task_type`` is declared in Python and the ``op_kernel_aicpu`` directory
+    lives in the C++ tree; they are maintained separately, so pinning them to
+    each other fails when either one is flipped alone. A new kernel is placed by
+    what it declares and cannot default into a side.
+    """
+    gated, on_host = _arch22_sources(aicpu=False), _arch22_sources(aicpu=True)
+    assert not set(gated) & set(on_host)
+    assert set(gated) | set(on_host) == {source for _, _, source in _arch22_native_builds()}
+    # Both sides stay populated: an empty AICPU side makes the split a no-op, an
+    # empty gated side silently empties the preprocessing matrix below.
+    assert gated and on_host
+    for key, task_type, source in _arch22_native_builds():
+        assert Path(source).parent.name.endswith("_aicpu") is (task_type == "aicpu"), key
 
 
 @pytest.mark.parametrize(
@@ -157,6 +189,11 @@ def test_missing_device_implementation_fails_at_preprocessing(entry, wrong_core,
             "-E",
             "-x",
             "c++",
+            # Stop at the first diagnostic, so passing this test still means the
+            # arch guard is why preprocessing failed. Without it the guard fires
+            # and g++ keeps going into includes it cannot resolve without CANN,
+            # whose missing-file error would then fail the check below.
+            "-fmax-errors=1",
             "-D__CCE_AICORE__=" + str(wrong_core),
             "-I" + str(tmp_path),
             "-I" + str(source.parents[1] / "include"),
@@ -408,7 +445,10 @@ def test_a3_shared_arch22_native_package_cross_compile(kernel_id, tmp_path):
     binding = json.loads((release / metadata["native_adapter"]).read_text())
     assert binding["kernel_id"] == kernel_id
     assert recipe.target_soc == "Ascend910C"
-    assert any("ascend910_93" in str(p) for p in Path(release).rglob("*.json"))
+    # An AICPU kernel has no AI-core binary and therefore no architecture
+    # directory; its cross-compiled identity is the AICPU implementation config.
+    expected = "op_impl/cpu/config" if recipe.task_type == "aicpu" else "ascend910_93"
+    assert any(expected in p.as_posix() for p in Path(release).rglob("*.json"))
 
 
 def test_target_mapping_is_part_of_the_frozen_driver_identity(tmp_path, monkeypatch):

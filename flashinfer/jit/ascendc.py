@@ -26,6 +26,30 @@ def _digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def available_cpus():
+    """CPUs this process may actually use, not the CPUs the host owns."""
+    if hasattr(os, "sched_getaffinity"):
+        return len(os.sched_getaffinity(0))
+    return os.cpu_count() or 1
+
+
+def build_parallelism():
+    """CMake jobs for one package, derived from the CPUs this process may use.
+
+    A fixed small value leaves a large build host idle and makes the heaviest
+    kernels exceed the per-package compile timeout, which reports a build
+    failure that no source change explains. The cap keeps one package from
+    claiming the whole host; ``flashinfer.aot`` derives its concurrent package
+    count from the same budget, so the two layers never oversubscribe.
+    """
+    override = os.environ.get("FLASHINFER_NPU_BUILD_JOBS")
+    if override:
+        if not override.isdigit() or int(override) < 1:
+            raise SchemaError("FLASHINFER_NPU_BUILD_JOBS must be a positive integer")
+        return int(override)
+    return max(2, min(16, available_cpus() // 8))
+
+
 def _cann_identity(root):
     files = list((root / "share/info").glob("*/version.info"))
     files += list((root / "compiler/tikcpp/ascendc_kernel_cmake").rglob("*.cmake"))
@@ -283,6 +307,7 @@ def compile_recipe(spec, resolved: ResolvedBuildRecipe, toolchain: AscendCToolch
         cmake_source = inputs / ("csrc/cmake/operator" if recipe.extra_build_files else "csrc")
         if recipe.task_type == "aicpu":
             cmake_source = inputs / "csrc/cmake/operator/aicpu"
+        jobs = build_parallelism()
         commands = [
             [
                 str(toolchain.cmake),
@@ -295,7 +320,7 @@ def compile_recipe(spec, resolved: ResolvedBuildRecipe, toolchain: AscendCToolch
                 "-DCMAKE_CXX_COMPILER=" + str(toolchain.host_compiler),
                 "-DCMAKE_BUILD_TYPE=Release",
             ],
-            [str(toolchain.cmake), "--build", str(scratch / "cmake"), "--verbose", "-j2"],
+            [str(toolchain.cmake), "--build", str(scratch / "cmake"), "--verbose", "-j%d" % jobs],
         ]
         if recipe.output_kind == "op_package":
             commands[0] += [
@@ -310,7 +335,15 @@ def compile_recipe(spec, resolved: ResolvedBuildRecipe, toolchain: AscendCToolch
             ]
             targets = ["package"] if recipe.task_type == "aicpu" else ["binary", "package"]
             commands.append(
-                [str(toolchain.cmake), "--build", str(scratch / "cmake"), "--target", *targets, "--verbose", "-j2"]
+                [
+                    str(toolchain.cmake),
+                    "--build",
+                    str(scratch / "cmake"),
+                    "--target",
+                    *targets,
+                    "--verbose",
+                    "-j%d" % jobs,
+                ]
             )
         with log_path.open("w", encoding="utf-8") as log:
             for command in commands:
