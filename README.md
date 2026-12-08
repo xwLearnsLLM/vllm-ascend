@@ -44,11 +44,11 @@
 
 | 产品系列 | 物理 SoC | 源码架构 | wheel 包名 | 原生 AOT 算子示例 |
 | --- | --- | --- | --- | --- |
-| A2 | `Ascend910B` | arch22 | `flashinfer_ascend910b` | GMM/SwiGLU/量化、SFA、DsaSparseProlog、PermuteQkv、UnpermuteQkv、Histogram、MergeChunk2、CATLASS prefill |
-| A3 | `Ascend910C` | arch22 | `flashinfer_ascend910b` | GMM/SwiGLU/量化、SFA、DsaSparseProlog、PermuteQkv、UnpermuteQkv、Histogram、MergeChunk2、CATLASS prefill |
-| A5 | `Ascend950` | arch35 | `flashinfer_ascend950` | Matmul、MatmulBiasSiLU、CATLASS prefill |
+| A2 | `Ascend910B` | arch22 | `flashinfer_ascend_a2` | GMM/SwiGLU/量化、SFA、DsaSparseProlog、PermuteQkv、UnpermuteQkv、Histogram、MergeChunk2、CATLASS prefill |
+| A3 | `Ascend910C` | arch22 | `flashinfer_ascend_a3` | GMM/SwiGLU/量化、SFA、DsaSparseProlog、PermuteQkv、UnpermuteQkv、Histogram、MergeChunk2、CATLASS prefill |
+| A5 | `Ascend950` | arch35 | `flashinfer_ascend_a5` | Matmul、MatmulBiasSiLU、CATLASS prefill |
 
-A2/A3 共享源码架构与发行包，各自使用严格绑定物理 SoC 的产物。A3 的编译目标和测试入口已登记，真机数值及安装验证尚未完成；CANN/Triton 的支持域仍按具体算子声明判断。
+A2/A3 共享源码架构但各自出包，产物严格绑定物理 SoC。A3 的编译目标和测试入口已登记，真机数值及安装验证尚未完成；CANN/Triton 的支持域仍按具体算子声明判断。
 
 ## 安装与构建
 
@@ -57,12 +57,12 @@ A2/A3 共享源码架构与发行包，各自使用严格绑定物理 SoC 的产
 选择与目标芯片、主机平台和运行栈匹配的 wheel。NPU 执行依赖匹配的 Torch/TorchNPU/CANN；Triton 实现另需 Triton Ascend。
 
 ```bash
-python -m pip install ./flashinfer_ascend910b-0.1.0.dev0-py3-none-linux_aarch64.whl
+python -m pip install ./flashinfer_ascend_a2-0.1.0.dev0-py3-none-linux_aarch64.whl
 python -m flashinfer --help
 python -m flashinfer show-config
 ```
 
-示例为 A2/A3 的 aarch64 发行包。A5 使用 `flashinfer_ascend950`；Python 导入名均为 `flashinfer`，同一环境安装一个芯片分组。pip 根据主机平台匹配 wheel，NPU 型号由使用方显式选择。AOT-only 实现要求具备匹配的预编译产物；依赖与构建边界见 [后端概览](docs/backends/overview.md#安装与构建边界)。
+示例为 A2 的 aarch64 发行包。A3 使用 `flashinfer_ascend_a3`，A5 使用 `flashinfer_ascend_a5`；Python 导入名均为 `flashinfer`，同一环境安装一个芯片的包。pip 根据主机平台匹配 wheel，NPU 型号由使用方显式选择。AOT-only 实现要求具备匹配的预编译产物；依赖与构建边界见 [后端概览](docs/backends/overview.md#安装与构建边界)。
 
 ### 调用示例
 
@@ -157,7 +157,7 @@ python -B tools/run_regression.py --profile full \
 python -B setup.py bdist_wheel
 ```
 
-A2/A3 的 `flashinfer_ascend910b` 包分别交付两种 SoC 的原生产物，A5 使用 `flashinfer_ascend950`。实际打包的 kernel ID 记录在包内 `flashinfer/data/wheel.json`。默认构建采用本机芯片分组；`FLASHINFER_AOT_CONFIG`、`FLASHINFER_AOT_PREBUILT` 和 `FLASHINFER_AOT_ALL=0` 分别提供配置选择、预编译产物打包及源码模式，具体约束见 [构建模式](docs/ascendc_aot.md#原生桥与-wheel)。发布构建可显式指定芯片矩阵：
+A2、A3、A5 分别交付 `flashinfer_ascend_a2`、`flashinfer_ascend_a3`、`flashinfer_ascend_a5`，每个包只含本芯片的原生产物。实际打包的 kernel ID 记录在包内 `flashinfer/data/wheel.json`。默认构建采用本机芯片分组；`FLASHINFER_AOT_CONFIG`、`FLASHINFER_AOT_PREBUILT` 和 `FLASHINFER_AOT_ALL=0` 分别提供配置选择、预编译产物打包及源码模式，具体约束见 [构建模式](docs/ascendc_aot.md#原生桥与-wheel)。发布构建可显式指定芯片矩阵：
 
 ```bash
 python -B -m flashinfer.aot.wheels \
@@ -167,7 +167,7 @@ python -B -m flashinfer.aot.wheels \
 安装验证使用独立虚拟环境，预先准备匹配的 Torch/TorchNPU，并在源码目录外执行导入检查与数值自检。以下采用 A2/aarch64 文件名，版本和平台标签以 `dist/` 中的实际产物为准：
 
 ```bash
-python -m pip install --force-reinstall ./dist/flashinfer_ascend910b-0.1.0.dev0-py3-none-linux_aarch64.whl
+python -m pip install --force-reinstall ./dist/flashinfer_ascend_a2-0.1.0.dev0-py3-none-linux_aarch64.whl
 cd ..
 python -B -c 'import sys,flashinfer;from pathlib import Path;print(flashinfer.__file__);assert Path(flashinfer.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())'
 python -B -m flashinfer selftest

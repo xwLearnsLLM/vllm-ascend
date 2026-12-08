@@ -15,7 +15,7 @@ def main(argv=None):
         "--soc",
         action="append",
         required=True,
-        help="repeat Ascend910B / Ascend910C / Ascend950; B/C share one 910B wheel",
+        help="repeat Ascend910B / Ascend910C / Ascend950; each chip gets its own wheel",
     )
     parser.add_argument("--output-dir", type=Path, required=True)
     args = parser.parse_args(argv)

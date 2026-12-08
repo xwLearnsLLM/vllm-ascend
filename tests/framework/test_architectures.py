@@ -392,10 +392,18 @@ def test_arch22_variants_share_sources_and_runner_but_not_frozen_identity(op, im
         rb.validate_descriptor(dc)
 
 
-def test_shared_wheel_inventory_is_exactly_both_physical_targets():
-    expected = sorted(native_kernel_ids("Ascend910B", "Ascend910C"))
-    assert sorted(production_kernel_ids("Ascend910B")) == expected
-    assert sorted(production_kernel_ids("Ascend910C")) == expected
+def test_per_chip_wheel_inventory_is_exactly_its_own_physical_target():
+    """A2 and A3 ship apart, so neither wheel may carry the other's kernels.
+
+    Both chips declare the same arch22 recipes, so an inventory built from the
+    recipe rather than from target_soc would silently pass B's kernels off as
+    C's. The disjointness below is what the per-chip wheel boundary rests on.
+    """
+    a2 = sorted(production_kernel_ids("Ascend910B"))
+    a3 = sorted(production_kernel_ids("Ascend910C"))
+    assert a2 == sorted(native_kernel_ids("Ascend910B"))
+    assert a3 == sorted(native_kernel_ids("Ascend910C"))
+    assert a2 and a3 and not set(a2) & set(a3)
 
 
 @pytest.mark.parametrize("alias", ["Ascend910C", "Ascend910_9362", "Ascend910_9391", "Ascend910_9392"])

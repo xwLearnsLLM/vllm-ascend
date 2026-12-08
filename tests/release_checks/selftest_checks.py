@@ -171,20 +171,20 @@ def test_empty_registry_is_not_success(monkeypatch, capsys):
     assert "production registry is empty" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize('soc', ['Ascend910B', 'Ascend910C'])
-def test_shared_wheel_selftest_scopes_to_physical_soc_without_counting_foreign_passes(monkeypatch, capsys, soc):
+@pytest.mark.parametrize('soc,family', [('Ascend910B', 'a2'), ('Ascend910C', 'a3')])
+def test_per_chip_wheel_selftest_runs_exactly_its_own_packaged_kernels(monkeypatch, capsys, soc, family):
     from flashinfer.runtime import hardware
 
-    descriptors = tuple(d for d in selftest._production_descriptors() if d.target_soc in ('Ascend910B', 'Ascend910C'))
+    descriptors = tuple(d for d in selftest._production_descriptors() if d.target_soc == soc)
     monkeypatch.setattr(selftest, '_production_descriptors', lambda: descriptors)
     monkeypatch.setattr(
         selftest,
         '_wheel_metadata',
         lambda: dict(
             schema_version=2,
-            family='a2a3',
-            soc_models=['Ascend910B', 'Ascend910C'],
-            distribution='flashinfer_ascend910b',
+            family=family,
+            soc_models=[soc],
+            distribution='flashinfer_ascend_' + family,
             kernel_ids=sorted(d.kernel_id for d in descriptors),
         ),
     )
@@ -198,37 +198,45 @@ def test_shared_wheel_selftest_scopes_to_physical_soc_without_counting_foreign_p
 
     monkeypatch.setattr(selftest, '_run_kernel_process', run)
     assert selftest.run_selftest() == 0
-    assert seen == [d.kernel_id for d in descriptors if d.target_soc == soc]
+    assert seen == [d.kernel_id for d in descriptors]
     output = capsys.readouterr().out
-    local = native_kernel_ids(soc)
-    packaged = native_kernel_ids("Ascend910B", "Ascend910C")
-    assert sorted(seen) == sorted(local)
+    packaged = native_kernel_ids(soc)
+    assert sorted(seen) == sorted(packaged)
     assert sorted(d.kernel_id for d in descriptors) == sorted(packaged)
-    assert f'{len(local)} of {len(packaged)} packaged kernels; other SoCs are not runtime-validated' in output
-    assert f'Summary: {len(local)} PASS, 0 FAIL, 0 SKIP (total={len(local)})' in output
+    # Scope and inventory coincide now that a wheel holds one SoC; the metadata
+    # check in _local_wheel_descriptors rejects a foreign entry before this line.
+    assert f'{len(packaged)} of {len(packaged)} packaged kernels; other SoCs are not runtime-validated' in output
+    assert f'Summary: {len(packaged)} PASS, 0 FAIL, 0 SKIP (total={len(packaged)})' in output
 
 
-def test_shared_wheel_selftest_rejects_wrong_hardware_before_executing(monkeypatch, capsys):
+@pytest.mark.parametrize('local', ['Ascend950', 'Ascend910C'])
+def test_per_chip_wheel_selftest_rejects_wrong_hardware_before_executing(monkeypatch, capsys, local):
+    """An A2 wheel on an A3 host is now a mismatch, not a packaged foreign SoC.
+
+    While B and C shared one wheel this case was legal and selftest simply
+    scoped away the other chip's entries; separate families turn it into a
+    rejection, which must land before any kernel process is launched.
+    """
     from flashinfer.runtime import hardware
 
-    descriptors = tuple(d for d in selftest._production_descriptors() if d.target_soc in ('Ascend910B', 'Ascend910C'))
+    descriptors = tuple(d for d in selftest._production_descriptors() if d.target_soc == 'Ascend910B')
     monkeypatch.setattr(selftest, '_production_descriptors', lambda: descriptors)
     monkeypatch.setattr(
         selftest,
         '_wheel_metadata',
         lambda: dict(
             schema_version=2,
-            family='a2a3',
-            soc_models=['Ascend910B', 'Ascend910C'],
-            distribution='flashinfer_ascend910b',
+            family='a2',
+            soc_models=['Ascend910B'],
+            distribution='flashinfer_ascend_a2',
             kernel_ids=sorted(d.kernel_id for d in descriptors),
         ),
     )
     monkeypatch.setattr(selftest, '_load_dependencies', lambda: object())
-    monkeypatch.setattr(hardware, 'current_hardware', lambda: SimpleNamespace(soc_model='Ascend950'))
+    monkeypatch.setattr(hardware, 'current_hardware', lambda: SimpleNamespace(soc_model=local))
     monkeypatch.setattr(selftest, '_run_kernel_process', lambda _: pytest.fail('must reject before launching'))
     assert selftest.run_selftest() == 1
-    assert 'does not match local SoC Ascend950' in capsys.readouterr().out
+    assert 'does not match local SoC ' + local in capsys.readouterr().out
 
 
 def test_explicit_foreign_soc_selftest_cannot_execute_a_local_numerical_case(monkeypatch, tmp_path):
