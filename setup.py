@@ -116,6 +116,31 @@ def build_inputs():
                     yield path
 
 
+def publish_checkout_payload(resources, destination):
+    """Give the checkout the runtime payload that was just built for the wheel.
+
+    ``jit/discovery.py`` and ``aclnn/_native.py`` resolve their search roots
+    through ``_resources.data_root()``, which is ``build/generated/flashinfer/data``
+    for a source checkout. Only the wheel staging tree was ever populated, so an
+    import that resolved to the checkout (running Python from the repository
+    root puts it ahead of an installed wheel on ``sys.path``) found no op
+    package and no adapter, and raised ``AotMissingError`` before reaching any
+    kernel. The copy is an exact mirror: a stale package left behind would
+    outlive the sources it was built from.
+
+    Family metadata is deliberately not mirrored. ``wheel.json`` states which
+    delivery wheel the installed tree is, and a checkout is not one.
+    """
+    for name in ("op_packages", "aclnn"):
+        source, target = Path(resources) / name, Path(destination) / name
+        if not source.is_dir() or source.resolve() == target.resolve():
+            continue
+        if target.exists():
+            shutil.rmtree(target)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(source, target)
+
+
 class BuildPy(build_py):
     def run(self):
         mode = aot_mode()
@@ -236,6 +261,7 @@ class BuildPy(build_py):
             from flashinfer._wheel import finalize_resources
 
             finalize_resources(package_output, target=target, kernel_ids=kernel_ids)
+            publish_checkout_payload(resources, data_root())
         self._aot_outputs = [str(p) for p in destination.rglob("*") if p.is_file()] if destination.exists() else []
         self._native_outputs = (
             [str(p) for p in native_destination.iterdir() if p.name in {"libflashinfer_aclnn.so", "manifest.json"}]

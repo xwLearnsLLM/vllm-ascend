@@ -32,9 +32,13 @@ def verified_adapter(directory=None):
     directory = adapter_directory() if directory is None else Path(directory)
     manifest = directory / "manifest.json"
     if not manifest.is_file():
+        # Name the directory actually searched: it is the installed data/aclnn
+        # for a wheel and build/generated/flashinfer/data/aclnn for a checkout,
+        # so a fixed path in this message sends half the readers nowhere.
         raise RuntimeError(
-            "ACLNN Torch adapter is not bundled; build a normal AOT wheel or run "
-            "python -m flashinfer.aclnn.build --output-dir flashinfer/data/aclnn"
+            "ACLNN Torch adapter is not bundled in %s; build a normal AOT wheel, "
+            "or build the adapter there with "
+            "python -m flashinfer.aclnn.build --output-dir %s" % (directory, directory)
         )
     if manifest.is_symlink():
         raise RuntimeError("ACLNN Torch adapter manifest must not be a symlink")

@@ -14,11 +14,26 @@ MODES = ("FLASHINFER_AOT_ALL", "FLASHINFER_AOT_CONFIG", "FLASHINFER_AOT_PREBUILT
 
 
 @pytest.fixture(name="wheel_setup")
-def _wheel_setup_fixture(monkeypatch):
+def _wheel_setup_fixture(monkeypatch, tmp_path):
     for name in MODES:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(setuptools, "setup", lambda **kwargs: None)
-    return runpy.run_path(str(ROOT / "setup.py"))
+    namespace = runpy.run_path(str(ROOT / "setup.py"))
+    # These tests drive build_py against the real repository root, so the
+    # checkout publish is redirected: left alone, a fixture payload would
+    # replace the developer's own build/generated payload. "published_payloads"
+    # and "checkout_payload" are this fixture's keys, not setup.py's.
+    publish, published = namespace["publish_checkout_payload"], []
+    checkout = tmp_path / "checkout-payload"
+
+    def record(resources, destination):
+        published.append((Path(resources), Path(destination)))
+        publish(resources, checkout)
+
+    monkeypatch.setitem(namespace["BuildPy"].run.__globals__, "publish_checkout_payload", record)
+    namespace["published_payloads"] = published
+    namespace["checkout_payload"] = checkout
+    return namespace
 
 
 def test_author_directory_build_inputs_include_auxiliary_headers_and_local_cmake_data(
@@ -148,6 +163,19 @@ def test_all_wheel_build_exports_every_builder_output(wheel_setup, monkeypatch, 
     }
     assert set(command._native_outputs) == {str(native / name) for name in ("libflashinfer_aclnn.so", "manifest.json")}
     assert (tmp_path / "aclnn-native-build.log").is_file()
+
+    # The checkout receives the same payload, in the directory an import that
+    # resolved to the source tree searches. Without it the wheel staging tree is
+    # the only copy and such an import finds no packages and no adapter at all.
+    from flashinfer._resources import data_root
+
+    checkout = wheel_setup["checkout_payload"]
+    assert wheel_setup["published_payloads"] == [(tmp_path / "build/flashinfer/data", data_root())]
+    assert {path.name for path in (checkout / "op_packages").iterdir()} == {"a" * 64, "b" * 64}
+    assert {path.name for path in (checkout / "aclnn").iterdir()} == {"libflashinfer_aclnn.so", "manifest.json"}
+    # A checkout is not a delivery wheel and must not carry a wheel's identity.
+    assert not (checkout / "wheel.json").exists()
+
     assert calls[0]["catlass_root"] == "/explicit-catlass"
     assert freeze_calls == [{"dependency_roots": {"catlass": "/explicit-catlass"}}]
     assert calls[0]["cache_dir"] == str(tmp_path / "cache")
@@ -167,6 +195,44 @@ def test_all_wheel_build_exports_every_builder_output(wheel_setup, monkeypatch, 
     assert not native.exists()
     assert command._native_outputs == []
     assert not distribution.has_ext_modules()
+    # A source-only build produces no payload, so it publishes nothing; the
+    # packages a checkout already holds stay addressed by their own fingerprints.
+    assert len(wheel_setup["published_payloads"]) == 1
+    assert (checkout / "op_packages").is_dir()
+
+
+def test_checkout_payload_mirrors_the_wheel_and_drops_superseded_packages(wheel_setup, tmp_path):
+    """The checkout copy is a mirror: a package may not outlive its sources."""
+    publish = wheel_setup["publish_checkout_payload"]
+    resources, checkout = tmp_path / "staging/flashinfer/data", tmp_path / "generated/flashinfer/data"
+    package = resources / "op_packages" / ("a" * 64)
+    package.mkdir(parents=True)
+    (package / "manifest.json").write_text("current release")
+    (resources / "aclnn").mkdir(parents=True)
+    (resources / "aclnn/libflashinfer_aclnn.so").write_text("adapter")
+    (resources / "wheel.json").write_text("{}")
+    superseded = checkout / "op_packages" / ("b" * 64)
+    superseded.mkdir(parents=True)
+    (superseded / "manifest.json").write_text("package from an earlier build")
+
+    publish(resources, checkout)
+
+    assert {path.name for path in (checkout / "op_packages").iterdir()} == {"a" * 64}
+    assert (package / "manifest.json").read_text() == "current release"
+    assert (checkout / "op_packages" / ("a" * 64) / "manifest.json").read_text() == "current release"
+    assert (checkout / "aclnn/libflashinfer_aclnn.so").read_text() == "adapter"
+    assert not (checkout / "wheel.json").exists()
+
+
+def test_checkout_payload_publish_never_consumes_its_own_source(wheel_setup, tmp_path):
+    """--build-lib may name the checkout data directory; the payload must survive."""
+    publish = wheel_setup["publish_checkout_payload"]
+    data = tmp_path / "flashinfer/data"
+    package = data / "op_packages" / ("a" * 64)
+    package.mkdir(parents=True)
+    (package / "manifest.json").write_text("release")
+    publish(data, data)
+    assert (package / "manifest.json").read_text() == "release"
 
 
 def test_default_wheel_requests_exactly_the_local_chip(wheel_setup, monkeypatch):

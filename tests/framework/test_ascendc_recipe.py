@@ -265,3 +265,51 @@ def test_public_recipe_interfaces_are_in_parity_ledger():
         "ascendc.AscendCToolchain",
     ):
         assert entries["flashinfer.jit." + symbol].api_kind == "npu_extension"
+
+
+def test_build_jobs_scale_with_cpus_and_share_one_budget(monkeypatch):
+    from flashinfer.aot import build as aot_build
+    from flashinfer.jit import ascendc
+
+    monkeypatch.delenv("FLASHINFER_NPU_BUILD_JOBS", raising=False)
+    # A fixed -j2 left large hosts idle and timed the heaviest kernels out.
+    for cpus, expected in ((1, 2), (8, 2), (16, 2), (32, 4), (64, 8), (128, 16), (256, 16)):
+        monkeypatch.setattr(ascendc, "available_cpus", lambda count=cpus: count)
+        monkeypatch.setattr(aot_build, "available_cpus", lambda count=cpus: count)
+        assert ascendc.build_parallelism() == expected
+        # Package concurrency and per-package CMake jobs never oversubscribe.
+        assert aot_build.default_package_jobs() * expected <= max(cpus, 2)
+
+
+def test_build_jobs_accept_an_override_and_reject_invalid_values(monkeypatch):
+    from flashinfer.jit import ascendc
+
+    monkeypatch.setenv("FLASHINFER_NPU_BUILD_JOBS", "3")
+    monkeypatch.setattr(ascendc, "available_cpus", lambda: 256)
+    assert ascendc.build_parallelism() == 3
+    for value in ("0", "-1", "many", "2.5"):
+        monkeypatch.setenv("FLASHINFER_NPU_BUILD_JOBS", value)
+        with pytest.raises(SchemaError, match="FLASHINFER_NPU_BUILD_JOBS"):
+            ascendc.build_parallelism()
+
+
+def test_cmake_build_uses_the_derived_parallelism(recipes, tmp_path, monkeypatch):
+    from flashinfer.jit import ascendc
+
+    resolved = resolve_build_recipe(recipes[0], source_root=ROOT, toolchain_fingerprint=toolchain().fingerprint)
+    backend, spec = declare(resolved)
+    monkeypatch.setattr(AscendCToolchain, "validate", lambda self: None)
+    monkeypatch.delenv("FLASHINFER_NPU_BUILD_JOBS", raising=False)
+    monkeypatch.setattr(ascendc, "available_cpus", lambda: 128)
+    commands = []
+
+    def record(command, **kwargs):
+        commands.append(command)
+        # Configure succeeds; the build step fails to stop before packaging.
+        return subprocess.CompletedProcess(command, 0 if len(commands) == 1 else 1)
+
+    monkeypatch.setattr(subprocess, "run", record)
+    with pytest.raises(JitCompilationError):
+        backend.compile(spec, build_directory=tmp_path / "staging")
+    assert "-j16" in commands[1]
+    assert not any(argument == "-j2" for command in commands for argument in command)

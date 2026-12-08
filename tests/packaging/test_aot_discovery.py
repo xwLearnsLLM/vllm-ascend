@@ -81,6 +81,16 @@ def test_default_wheel_path_and_environment_indexes(monkeypatch, tmp_path):
     assert get_op_package_index() is not second
 
 
+def test_adapter_and_op_packages_share_one_published_data_root(monkeypatch):
+    """Both loaders read where the build publishes; a tree gets both or neither."""
+    from flashinfer._resources import data_root
+    from flashinfer.aclnn._native import adapter_directory
+
+    monkeypatch.delenv("FLASHINFER_ACLNN_ADAPTER_PATH", raising=False)
+    assert discovery.op_package_search_paths()[0] == data_root() / "op_packages"
+    assert adapter_directory() == data_root() / "aclnn"
+
+
 def test_cached_index_does_not_rescan_root(shipped, monkeypatch):
     index = AotPackageIndex((shipped[0],))
     assert find(index, shipped).directory == shipped[1]
