@@ -45,6 +45,7 @@
 | [`grouped_matmul_swiglu_quant`](gemm/grouped_matmul_swiglu_quant.md) | A2、A3 | 分组整数 GEMM + 反量化 + SwiGLU + INT8 量化 |
 | [`gmm_local_exp`](gemm/gmm_local_exp.md) | A2、A3 | 本地专家分组矩阵乘，非本地行保留原值 |
 | [`gmm_local_exp_with_zero`](gemm/gmm_local_exp_with_zero.md) | A2、A3 | 本地专家分组矩阵乘，非本地行清零 |
+| [`mixed_quant_group_matmul_activation_quant_down`](gemm/mixed_quant_group_matmul_activation_quant_down.md) | A5 | 混合 W2/W4 分组矩阵乘、门控激活、量化与 Down 投影 |
 
 ## MoE
 
