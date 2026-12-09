@@ -1,15 +1,18 @@
 """Release-time Ascend C op-package builds using the ordinary JitBuildStore.
 
-python -m flashinfer.aot --config examples/ascendc_aot_native.json \
-    --soc ascend950 --cache-dir /tmp/fi-cache --output-dir /tmp/fi-release
 python -m flashinfer.aot --all --output-dir /tmp/fi-release
+python -m flashinfer.aot --config build.json --soc ascend950 \
+    --cache-dir /tmp/fi-cache --output-dir /tmp/fi-release
+--config selects one recipe and is written out in full, for example
+{"implementation": "native", "output_kind": "op_package",
+ "target_soc": "Ascend950", "recipe_id": "matmul"}. recipe_id names a
+generated recipe, or "all" for the frozen production registry.
 No device initialization or .run installation is performed here.
 """
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -104,7 +107,7 @@ def export_op_package(directory, output_dir):
     return target
 
 
-def _dependencies(recipe, source_root, catlass_root=None, *, require_explicit=False, dependency_roots=None):
+def _dependencies(recipe, source_root, catlass_root=None, *, dependency_roots=None):
     """Compatibility arguments delegate to the common AOT/JIT resolver."""
     from flashinfer.jit.dependencies import dependency_roots as resolve_roots
 
@@ -112,7 +115,6 @@ def _dependencies(recipe, source_root, catlass_root=None, *, require_explicit=Fa
         recipe,
         source_root,
         overrides=_dependency_overrides(dependency_roots, catlass_root),
-        require_explicit=require_explicit,
     )
 
 
@@ -230,7 +232,6 @@ def build_production_packages(
             root,
             catlass_root,
             dependency_roots=dependency_roots,
-            require_explicit=True,
         )
     store = DiskJitBuildStore(cache_dir)
     prepared = []
@@ -279,9 +280,9 @@ def compile_and_package(
 ):
     """Build a selected recipe, or all frozen production entries.
 
-    Config ``recipe_id`` selects any recipe manifest; omitted selectors retain
-    the legacy probe default. ``recipe_id=all`` uses each production entry's
-    frozen implementation and exact spec, just like the ``--all`` CLI.
+    Config ``recipe_id`` selects any generated recipe manifest. The default,
+    ``recipe_id=all``, uses each production entry's frozen implementation and
+    exact spec, just like the ``--all`` CLI.
     """
     config = AscendCBuildConfig.from_file(config) if not isinstance(config, AscendCBuildConfig) else config
     if config.output_kind != "op_package":
@@ -301,7 +302,7 @@ def compile_and_package(
     root = Path(source_root) if source_root else _source_root()
     from flashinfer._resources import recipe_root
 
-    recipe_dirs = {recipe_root(root), root / "csrc/recipes"}
+    recipe_dirs = {recipe_root(root)}
     available = tuple(
         recipe
         for path in sorted({p for directory in recipe_dirs for p in directory.glob("*.json")})
@@ -347,8 +348,7 @@ def compile_and_package(
             dependency_roots=_dependencies(recipe, root, catlass_root, dependency_roots=dependency_roots),
         )
         backend = AscendCBackend(recipes=(resolved,), toolchain=toolchain)
-        legacy_probe = recipe.recipe_id == AscendCBuildConfig().recipe_id
-        op = "test.t13.matmul_probe" if legacy_probe else recipe.recipe_id
+        op = recipe.recipe_id
         descriptor = KernelDescriptor(
             recipe.kernel_id,
             op,
@@ -371,9 +371,7 @@ def compile_and_package(
             output_path="op-package.json",
             entry_point=recipe.host_entry,
             environment_fingerprint=toolchain.fingerprint,
-            specialization_fingerprint=(
-                hashlib.sha256(b"float32;M=16;N=16;K=16;row_major").hexdigest() if legacy_probe else recipe.fingerprint
-            ),
+            specialization_fingerprint=recipe.fingerprint,
         )
         prepared.append((recipe, spec, backend))
     return _build_packages(prepared, store, output_dir, jobs)
@@ -387,7 +385,7 @@ def main():
     selector.add_argument(
         "--recipe",
         dest="recipe_id",
-        help="override config recipe_id (legacy default: matmul_probe)",
+        help="override config recipe_id",
     )
     selector.add_argument(
         "--kernel-id",

@@ -4,7 +4,27 @@
 
 ## 运行环境
 
-包声明 Python `>=3.9`。NPU 调用需要匹配的 Torch、TorchNPU 和 CANN；Triton 实现还需要匹配的 Triton Ascend 工具链。`environment-a5.yml` 提供一个明确钉定版本的 A5 环境模板，不代表所有产品或版本组合都已验证。
+包声明 Python `>=3.9`。NPU 调用需要匹配的 Torch、TorchNPU 和 CANN；Triton 实现还需要匹配的 Triton Ascend 工具链。
+
+## 依赖版本
+
+下表是本仓当前已验证过的一组版本组合，取自 A5（Ascend950）开发环境。仓库不再提供环境定义文件，依赖由使用方按下表自行安装。其他产品或其他版本组合没有在本仓验证过，表中版本也不扩大任何算子的声明支持域。
+
+| 依赖 | 版本 | 用途 |
+| --- | --- | --- |
+| Python | 3.11（包本身声明 `>=3.9`） | 解释器 |
+| torch | `2.10.0+cpu` | 张量与 dispatcher 基座 |
+| torch-npu | `2.10.0.post7` | NPU 后端与 ACLNN 桥所依赖的 Torch 扩展 |
+| triton-ascend | `3.6.0` | Triton 实现的编译与运行 |
+| numpy | `1.26.4` | 参考计算与测试数据 |
+| setuptools | `>=61,<81` | 构建后端，下限与 `pyproject.toml` 的 `build-system` 一致 |
+| wheel | 不限 | 构建后端 |
+| ninja | 不限 | Ascend C 构建 |
+| pytest | `>=8.3.2,<9` | 算子数值验收 |
+| pyyaml | 不限 | 构建与元数据处理 |
+| ascend-catlass-dsl | `2.2.1` | 可选，`catlass_dsl` 后端；由 `pip install .[catlass-dsl]` 带入 |
+
+Torch 与 torch-npu 分别来自 `https://download.pytorch.org/whl/cpu` 和 `https://mirrors.huaweicloud.com/ascend/repos/pypi`。CANN 本体与 `set_env.sh` 不由 pip 安装；`set_env.sh` 暴露的 Python 工具另需 `pandas>=2.2,<2.3`、`matplotlib`、`loguru`、`pydantic`、`plotly`、`absl-py`、`msguard` 和 `opentelemetry-exporter-otlp-proto-grpc`/`-http` `1.33.1`，它们是 CANN 工具的依赖而非本仓运行时依赖。
 
 先加载本机 CANN 环境，再使用装有依赖的解释器：
 

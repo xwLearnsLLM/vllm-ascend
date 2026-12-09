@@ -1,10 +1,10 @@
-"""runtime 静态契约：Backend / CapabilitySpec / KernelDescriptor（§5、§11）。
+"""runtime 静态契约：Backend / CapabilitySpec / KernelDescriptor。
 
-设计要点（§5.1，T19A）：调度涉及 op / 实现栈 / kernel——
+调度涉及 op / 实现栈 / kernel 三层：
 - op      语义层（"做什么"），如 ``attention.decode``
 - stack   registry 按来源分组的视图，外部仓的命名空间参与身份
 - backend 来源分类属性；多个栈可同属 EXTERNAL，Ascend C AOT/JIT 可同栈
-- kernel  栈内唯一可执行单元；既有 capability 与 T7 排序不变
+- kernel  栈内唯一可执行单元，带 capability 声明与排序键
 """
 
 from __future__ import annotations
@@ -28,10 +28,10 @@ if TYPE_CHECKING:
 
 
 class Backend(str, Enum):
-    """kernel 的实现来源分类（§5.2）。
+    """kernel 的实现来源分类。
 
     ``custom`` 标记的是来源与信任等级而非实现技术——用户用 Ascend C 写的
-    kernel 也归类为 custom，调度策略关心"是否经过质量门禁"（§5.2）。
+    kernel 也归类为 custom，调度策略关心"是否经过质量门禁"。
     ``external`` 表示本仓主动对接并验证的外部仓实现，默认参与 auto。
     """
 
@@ -49,7 +49,7 @@ class Backend(str, Enum):
 
 
 class CompileMode(str, Enum):
-    """自研 kernel 的编译方式（§7）；CANN / reference 取 ``NONE``。"""
+    """自研 kernel 的编译方式；CANN / reference 取 ``NONE``。"""
 
     AOT = "aot"
     JIT = "jit"
@@ -65,7 +65,7 @@ class GraphCapability(str, Enum):
 
 
 class DispatchError(RuntimeError):
-    """无 kernel 满足输入签名与调度策略时抛出（§12），附逐条淘汰原因。"""
+    """无 kernel 满足输入签名与调度策略时抛出，附逐条淘汰原因。"""
 
 
 class SchemaError(ValueError):
@@ -535,7 +535,7 @@ class ArtifactRef(_Record):
 
     def to_dict(self):
         value = super().to_dict()
-        # 保留 T1 恢复的旧记录序列化形式与指纹。
+        # 保留旧记录的序列化形式与指纹。
         if self.entry_point is None:
             value.pop("entry_point")
         return value
@@ -1277,7 +1277,7 @@ class CapabilitySpec(_Record):
 
 
 # kernel 的可执行入口：reference 为 Python 可调用；自研 kernel 由
-# AOT 产物加载 / JIT 编译流程填充（M0 阶段为 None，拉起时报错）。
+# AOT 产物加载 / JIT 编译流程填充（未绑定时为 None，拉起时报错）。
 KernelRunner = Callable[..., Any]
 
 
@@ -1356,10 +1356,10 @@ class GraphReplaySpec(_Record):
 
 @dataclass(frozen=True)
 class KernelDescriptor:
-    """registry 条目：一个可执行 kernel 的全部静态描述（§11）。
+    """registry 条目：一个可执行 kernel 的全部静态描述。
 
     ``priority`` 用于确定性启发式的同层 tie-break（维护者声明，
-    新版本号优先，§5.4.3）。
+    新版本号优先）。
 
     ``artifact`` 指向已编译产物，``source`` 指向可编译源码，允许两者并存。
     ``target_soc`` 是尚无产物时的编译目标；None 表示未指定，已有产物时
@@ -1370,7 +1370,7 @@ class KernelDescriptor:
     据此进入图，但仍正常参与 eager 选型。``NEEDS_PARAM_UPDATE`` 必须声明
     非空的 ``graph_param_updates``，列出重放前须改写的 kernel 入参符号名；
     元组顺序不表示 ABI 参数位置。``graph_replay`` 声明统一更新策略、已验证
-    范围及测试证据，由 T11 消费；没有证据的静态声明不能用于 NPU 图接口。
+    范围及测试证据；没有证据的静态声明不能用于 NPU 图接口。
     """
 
     kernel_id: str

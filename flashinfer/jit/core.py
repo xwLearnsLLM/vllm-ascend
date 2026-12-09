@@ -55,7 +55,7 @@ def _sha256(name: str, value: str) -> str:
 class JitSpec:
     """Canonical recipe identity for one generated module.
 
-    T18A compilation units bind ``kernel_id``, ``source`` (the runtime's
+    Compilation units bind ``kernel_id``, ``source`` (the runtime's
     SourceRef), ``output_path`` and exactly one of ``entry_points``. The output
     path is relative to an artifact root, not evidence that a file exists.
     Only an actual build can produce an ArtifactRef with a digest and size.

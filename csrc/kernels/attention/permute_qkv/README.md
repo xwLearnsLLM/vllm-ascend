@@ -22,9 +22,9 @@
 | split_size | 必选属性       | 分组数（SPG）                         | INT            | -    |
 | output     | 输出           | `[q_head_num + 2*kv_head_num, s_c, b, h]` | BF16 / FLOAT16 | ND |
 
-## FlashInfer 源码构建
+## FlashInfer-Ascend 源码构建
 
-在仓库根目录按 [README 的环境准备和编译步骤](../../../../README.md#原生算子编译与精度验证) 构建设备包与 ACLNN 桥。A2 使用 `ascendc/attention/permute_qkv/native/Ascend910B`，A3 使用 `Ascend910C` 后缀。用 `python -B tools/run_regression.py --profile full -k "permute_qkv and not unpermute_qkv" tests/operators` 运行公共接口精度和边界用例。
+设备包与 ACLNN 桥的构建在仓库根目录进行，步骤见 [编译、产物与交付](../../../../docs/ascendc_aot.md)。A2 对应的 kernel id 为 `ascendc/attention/permute_qkv/native/Ascend910B`，A3 为 `Ascend910C` 后缀。公共接口的数值用例由 `python -B tools/run_regression.py -k "permute_qkv and not unpermute_qkv" tests/operators` 运行。
 
 ## 上游 ops-transformer 工程的构建命令
 

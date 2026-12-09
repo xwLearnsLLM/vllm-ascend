@@ -1,8 +1,8 @@
-"""rope 对外 API 门面（对标 flashinfer.rope，§2.3、§3.1）。
+"""rope 对外 API 门面（对标 flashinfer.rope）。
 
 函数名、参数名、默认值与语义对齐上游（flashinfer-ai/flashinfer
 flashinfer/rope.py）。门面只做三件事：构建输入签名 → 委托 dispatcher
-选择 kernel → 拉起执行。一行 kernel 代码都没有（§2.3）。
+选择 kernel → 拉起执行。一行 kernel 代码都没有。
 """
 
 from __future__ import annotations

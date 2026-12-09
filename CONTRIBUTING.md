@@ -1,6 +1,6 @@
 # 贡献约定
 
-协作与验证遵循根目录 `AGENTS.md`。架构和新增算子分别参考
+架构和新增算子分别参考
 [架构](docs/concepts/architecture.md)、[算子接入](docs/development/adding-an-operator.md)，改动按职责独立提交。
 修改、实际命令、结果与未验证项记录在交付报告中；旧开发任务清单由 Git 历史保留。
 

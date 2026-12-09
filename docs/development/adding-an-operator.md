@@ -14,7 +14,6 @@
 | --- | --- |
 | `flashinfer/operators/<domain>/<op>/operator.py` | OperatorDefinition：公共 schema、输出名、元数据 infer、必要值校验；既有富接口可引用 public_entry |
 | 同目录 `cases.py` | 新 schema 直接算子必须提供独立 CPU golden、样例、参数矩阵和逐输出容差；必要时验证某项功能实际生效 |
-| `tests/inventory/<op>.py` | 为新增实现写独立审核记录，多个目标或后端可共用一个文件 |
 | `flashinfer/<backend>/<domain>/<op>/implementation.py` | 后端声明、Support、runner/工厂；原生实现还声明 NativeBinding/BuildConfig |
 | 同目录 `runner.py` | 选型后将逻辑参数适配到后端，处理真实启动、workspace、stream 和资源寿命 |
 | `csrc/kernels/<domain>/<op>/op_kernel/` | Ascend C 设备实现；统一入口与实际提供的 arch22/arch35 分支 |
@@ -22,7 +21,48 @@
 | 同算子可选 CMake | 扩展 host/device 编译选项，纳入构建身份 |
 | Triton 后端目录的 `kernels.py` | 实际 Python 设备 kernel，不放到 csrc |
 
-CANN runner 调用已有原生 API；reference 按相同后端声明协议提供显式参考。源码版权头保留，来源与许可放根目录 `THIRD_PARTY_NOTICES.md`、`LICENSES/`；不在每个算子目录维护重复许可证或手填 provenance JSON。
+CANN runner 调用已有原生 API；reference 按相同后端声明协议提供显式参考。源码版权头与来源注释保留在各移植源文件内，许可全文放根目录 `LICENSES/`；不在每个算子目录维护重复许可证或手填 provenance JSON。
+
+## 交付件清单：catlass_dsl 与 AscendC
+
+本仓自研 kernel 有两种写法，交付件的数量和位置不同：AscendC 把计算写在 `csrc/` 的 C++ 源码里，走 AOT 编译和打包；catlass_dsl 把计算写在后端目录的 Python DSL 里，调用时 JIT 编译。下面两张表按 kernel 代码、接口注册、测试脚本、算子文档四项列出各自的实际文件，路径取自仓库现有算子。
+
+### AscendC
+
+范本：`ascendc/attention/permute_qkv/native/Ascend910B`（及其 `Ascend910C` 变体）。
+
+| 交付件 | 文件 | 说明 |
+| --- | --- | --- |
+| kernel 代码 | [`csrc/kernels/attention/permute_qkv/op_kernel/`](../../csrc/kernels/attention/permute_qkv/op_kernel/) | `permute_qkv.cpp` 是具名 `__global__ __aicore__` 入口，按 `__CCE_AICORE__` 选择 `arch22/`、`arch35/` 或 `common/` 下的实现头 |
+| kernel 代码 | 同算子 [`op_host/`](../../csrc/kernels/attention/permute_qkv/op_host/) | `*_def.cpp`（OpDef）、`*_infershape.cpp`、`*_tiling.cpp` / `*_tiling.h`；共享 host/device 布局按需放 `include/` |
+| kernel 代码 | 同算子 `CMakeLists.txt` | 只在 `BuildConfig` 显式启用时生效，用于追加 host/kernel 编译选项 |
+| 接口注册 | [`flashinfer/ascendc/attention/permute_qkv/implementation.py`](../../flashinfer/ascendc/attention/permute_qkv/implementation.py) 的 `IMPLEMENTATIONS` | `AscendCImplementation.for_targets(...)`，填 `Support`、`BuildConfig`（`device`/`host`/`op_type`/`tiling`/`task_type`/`sync_policy`）、`NativeBinding`（Tensor 顺序、`dtype_signatures`、属性）与 `workspace_bound` |
+| 接口注册 | 同目录 `runner.py` | 可选。需要准入判断、常量或参数改写时提供（permute_qkv 的 `admission`）；纯标准 Tensor 适配可省略，框架用默认 runner，例如 `flashinfer/ascendc/fused_moe/histogram/` 只有 `implementation.py` |
+| 接口注册 | [`flashinfer/operators/attention/permute_qkv/operator.py`](../../flashinfer/operators/attention/permute_qkv/operator.py) 的 `OPERATOR` | 新语义才新增：`schema`、`output_names`、`tensor_shapes`、`infer` |
+| 测试脚本 | 逻辑 op 目录的 [`cases.py`](../../flashinfer/operators/attention/permute_qkv/cases.py) | 必需：`golden`（独立 CPU 参考）、`sample`、`CASE_PARAMETERS`、`TOLERANCES`。数值验收的全部输入与容差都来自这里 |
+| 测试脚本 | [`tests/operators/test_permute_qkv.py`](../../tests/operators/test_permute_qkv.py) | 必需，且各脚本形状一致，只有 `OP` 不同；硬件门控由实现声明带入，脚本不重复写 |
+| 算子文档 | [`docs/operators/attention/permute_qkv.md`](../operators/attention/permute_qkv.md) | 必需：一算子一页，章节固定为产品支持情况、功能说明、函数原型、参数说明、输出说明、实现、数值验证 |
+| 算子文档 | [`docs/operators/README.md`](../operators/README.md) 对应族的表格 | 索引加一行：算子、SoC、一句话用途 |
+| 算子文档 | [`docs/backends/overview.md`](../backends/overview.md) | 逐 `op × backend × dtype × SoC` 一行，写明支持域与测试入口；多 SoC 分行 |
+| 算子文档 | 可选的 `csrc/kernels/<domain>/<op>/README.md` | 只有部分移植算子有，用于记录上游来源的参数表、约束和原工程构建命令 |
+
+逻辑目录名与 `csrc` 目录名不一致时，由 `AscendCImplementation` 的 `source_dir=` 显式指向，例如 `fused_moe/histogram` 的源码在 `csrc/kernels/moe/histogram`。`flashinfer/data/` 下的 registry、manifest 与 recipe 全部由 `python -B -m flashinfer.operators generate` 生成且不入库；`__init__.py`、领域汇总、Torch 注册器和 `flashinfer/selftest.py` 的清单在常规新增时都不改。
+
+### catlass_dsl
+
+范本：`catlass_dsl/attention/single_prefill_catlass/Ascend950`，当前仓库唯一的 catlass_dsl 实现。
+
+| 交付件 | 文件 | 说明 |
+| --- | --- | --- |
+| kernel 代码 | [`flashinfer/catlass_dsl/attention/single_prefill_catlass/kernels.py`](../../flashinfer/catlass_dsl/attention/single_prefill_catlass/kernels.py) | `@tla.jit` 装饰的设备函数，`import catlass.tla as tla`。没有 `csrc/` 源码、没有 OpDef、没有 CMake |
+| 接口注册 | 同目录 [`implementation.py`](../../flashinfer/catlass_dsl/attention/single_prefill_catlass/implementation.py) 的 `IMPLEMENTATION` | `CatlassDslImplementation`，填 `kernel_id`、`target_soc`、`Support`、`KernelConstraints`、`source=PythonKernel(language="catlass_dsl")`、`runner_factory` |
+| 接口注册 | 同目录 [`runner.py`](../../flashinfer/catlass_dsl/attention/single_prefill_catlass/runner.py) | 必需：负责 `tla.compile`、`from_dlpack` 包装、block 数，以及按 `(device, dtype)` 缓存已编译结果 |
+| 接口注册 | 逻辑 op 的 `operator.py` | 已有逻辑 op 时复用，不新增 |
+| 测试脚本 | 当前没有 | `tests/operators/` 的参数化只展开 `backend="ascendc"` 的实现，catlass_dsl 记录不会被跑到。新增此类实现时，本仓目前没有现成的数值验收入口 |
+| 算子文档 | 对应的 [`docs/operators/<族>/<算子>.md`](../operators/) 的 `实现` 表 | 加一行 kernel ID，编译方式写 `jit`，并写明它不被默认路由选中 |
+| 算子文档 | [`docs/backends/overview.md`](../backends/overview.md) | 与 Ascend C 记录分行，注明依赖 `ascend-catlass-dsl`、须显式选择，以及是否有测试覆盖 |
+
+框架按 `flashinfer/<backend>/<domain>/<op>/implementation.py` 的路径自动发现实现，目录名 `catlass_dsl` 即 `Backend.CATLASS_DSL` 的值，无需改动任何注册表。该后端依赖可选的 `ascend-catlass-dsl`（`pyproject.toml` 的 `catlass-dsl` extra），且 `FLASHINFER_NPU_JIT_DISABLE=1` 时不可用。
 
 ## 公共定义
 
@@ -61,8 +101,6 @@ Ascend C 构建在 OpDef codegen 后强制校验 NativeBinding 与对应 ACLNN �
 | GroupedMatmulSwigluQuant | `fi_grouped_matmul_swiglu_quant` |
 | SparseFlashAttention | `fi_sparse_flash_attention` |
 | DsaSparseProlog | `dsa_sparse_prolog` |
-| native Matmul probe | `fi_matmul_probe_native` |
-| CATLASS Matmul probe | `fi_matmul_probe_catlass` |
 
 自定义名称需同步源码、`device_entry` 和 OpDef 的接口配置；失配终止构建。B/C 等多目标可以共享同一个源码入口，分别编译为各自的产物。源码入口、路由 `kernel_id`、ACLNN `host_entry` 各有用途；最终设备 ELF 符号由 CANN 按 OpType、摘要和 tiling key 生成，不等于源码函数名。
 
@@ -70,7 +108,7 @@ Ascend C 构建在 OpDef codegen 后强制校验 NativeBinding 与对应 ACLNN �
 
 ABI 和支持规则相同的多目标原生实现使用 `AscendCImplementation.for_targets(...)`，以规范 SoC 名声明真实目标：Ascend910B、Ascend910C、Ascend950。A2/A3 的共同目标集合使用 `flashinfer.runtime.targets.ARCH22_SOCS`；`default_target="Ascend910B"` 可保留既有 B recipe 文件名。每个目标拥有独立 Descriptor/recipe/spec/产物，runner 不按 arch22/arch35 分支；原生 ABI 或语义不同则分别声明适配。
 
-设备入口按 `__CCE_AICORE__` 选择已有架构实现，没有分支的架构明确编译失败。A2/A3 目录同为 arch22 不能证明两种产品均已接入；OpDef、tiler 和能力声明都要对应实际产品。910B wheel 同时收集已声明的 B/C 变体；OpDef 使用框架传入的 `FI_COMPUTE_UNIT`，不要硬编码 ascend910b。A3 设备名 Ascend910_93xx 归一为 Ascend910C，编译单元为 ascend910_93，仍与 B 严格区分。
+设备入口按 `__CCE_AICORE__` 选择已有架构实现，没有分支的架构明确编译失败。A2/A3 目录同为 arch22 不能证明两种产品均已接入；OpDef、tiler 和能力声明都要对应实际产品。A2、A3、A5 各自出包，每个 wheel 只收集本芯片已声明的变体；OpDef 使用框架传入的 `FI_COMPUTE_UNIT`，不硬编码 ascend910b。A3 设备名 Ascend910_93xx 归一为 Ascend910C，编译单元为 ascend910_93，仍与 B 严格区分。
 
 算子 CMake 在 BuildConfig 中显式启用。可提供以下 hook：
 
@@ -102,7 +140,6 @@ python -B -m flashinfer.operators build --kernel-id ascendc/attention/sparse_fla
 
 该 build 会冻结完整原生目录再只编译所选项，外部依赖要求见 [编译与交付](../ascendc_aot.md)。
 
-在 `tests/inventory/<op>.py` 中导出 `KERNELS`，每个 `ReviewedKernel` 明列实现 ID、后端和独立审核的 `CapabilitySpec`。实验实现用 `scope="experimental"` 标明。原生发布目标还填写 `native_recipe=(recipe_id, implementation)`。有特殊输入约束的非原生实现可提供纯元数据的 `smoke_signature`，用于无编译器的路由测试。有源码身份的非原生实现通过 `source=(language, target_soc)` 明确预期。请从算子规格写这些值，勿导入待测 implementation 或复制生成索引。[多 SoC 审核记录示例](../../tests/inventory/sparse_flash_attention.py)
 
 通用测试用这些审核记录精确核对注册表、分 SoC 的 wheel 内容和 selftest 执行范围。运行 `python -m flashinfer list-kernels --all` 可查看当前环境的实际登记。
 

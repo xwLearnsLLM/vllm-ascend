@@ -1,12 +1,12 @@
-"""硬件签名与探测（设计文档 §4）。
+"""硬件签名与探测。
 
-签名保留 **SoC 系列型号 + AI Core 数量 + 每核 UB 字节容量**：
+签名保留 SoC 系列型号、AI Core 数量和每核 UB 字节容量：
 同系列不同 SKU（如 910B1 / 910B4）靠 aicore_count 区分；
-软件栈版本（CANN / 驱动）由环境校验承担，不进签名（§4.4）；
-``ASCEND_RT_VISIBLE_DEVICES`` 只影响可见卡数，不进签名（§4.2）。
+软件栈版本（CANN / 驱动）由环境校验承担，不进签名；
+``ASCEND_RT_VISIBLE_DEVICES`` 只影响可见卡数，不进签名。
 
 无 NPU 环境（host 开发机）时降级为 ``unknown / 0 / 0``——
-dispatch 决策、cache key 依然可运行（§14.1 host 单测的前提）。
+dispatch 决策、cache key 依然可运行（host 单测的前提）。
 """
 
 from __future__ import annotations
@@ -38,7 +38,7 @@ class HardwareSignature:
 _cache_lock = threading.Lock()
 _cached: Optional[HardwareSignature] = None
 
-# 探测只精确到系列型号（§4.1），更细的 SKU 差异由 aicore_count 承担
+# 探测只精确到系列型号，更细的 SKU 差异由 aicore_count 承担
 _SOC_PREFIXES = (
     "Ascend950",  # A5：Ascend950PR / Ascend950DT 共用系列签名
     "Ascend910B",
@@ -107,7 +107,7 @@ def _probe() -> HardwareSignature:
 
 
 def current_hardware() -> HardwareSignature:
-    """进程内一次构建并缓存（§4.3：探测仅在首次调用时发生）。"""
+    """进程内一次构建并缓存：探测仅在首次调用时发生。"""
     global _cached
     if _cached is None:
         with _cache_lock:

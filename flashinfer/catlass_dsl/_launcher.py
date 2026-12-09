@@ -64,9 +64,11 @@ class _LauncherBuild:
         import torch_npu
         from torch.utils.cpp_extension import include_paths, library_paths
 
+        from .._cxx import cxx_standard
+
         compiler = shutil.which("c++")
         if compiler is None:
-            raise RuntimeError("Building the CATLASS DSL launcher requires a C++17 compiler")
+            raise RuntimeError("Building the CATLASS DSL launcher requires c++")
         source = build_directory / "launcher.cpp"
         source.write_bytes(self.source)
         npu = Path(torch_npu.__file__).resolve().parent
@@ -74,7 +76,7 @@ class _LauncherBuild:
         libraries = [*library_paths(), npu / "lib", self.cann / "lib64"]
         command = [
             compiler,
-            "-std=c++17",
+            "-std=" + cxx_standard(compiler),
             "-O2",
             "-g0",
             "-fPIC",

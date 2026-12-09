@@ -1,5 +1,5 @@
 recursive-include csrc CMakeLists.txt *.cmake *.json *.h *.inc *.cpp *.py
-include LICENSES/*.txt THIRD_PARTY_NOTICES.md
+include LICENSES/*.txt
 recursive-include tools/metadata *.json
 recursive-include csrc/kernels *
 recursive-include examples ascendc*.py ascendc*.json

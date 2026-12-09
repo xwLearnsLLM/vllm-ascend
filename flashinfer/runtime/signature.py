@@ -1,7 +1,7 @@
-"""输入签名：dispatch 与 JIT cache key 的输入侧（设计文档 §11）。
+"""输入签名：dispatch 与 JIT cache key 的输入侧。
 
-签名一旦构建即不可变、可哈希。dispatch 决策缓存（§5.3.2）与
-JIT cache key（§8.1）都以它为输入侧。
+签名一旦构建即不可变、可哈希。dispatch 决策缓存与
+JIT cache key都以它为输入侧。
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ from .schema import InferenceSpec
 class InputSignature:
     """一次算子调用的输入侧特征快照。
 
-    字段取舍（§8.1）：
+    字段取舍：
     - ``op``              语义算子名（如 ``attention.decode``），与实现无关
     - ``dtypes``          各张量输入的 dtype 名，按参数顺序
     - ``shapes``          各张量输入的完整 shape
@@ -103,7 +103,7 @@ def tensor_spec(tensor: Any) -> Tuple[str, Tuple[int, ...]]:
     """从张量对象提取 ``(dtype 名, shape)``。
 
     只依赖 ``.dtype`` / ``.shape`` 属性协议，不 import torch——
-    host 单测（§14.1）可用轻量假对象。
+    host 单测可用轻量假对象。
     """
     dtype = str(getattr(tensor, "dtype", "unknown")).removeprefix("torch.")
     return dtype, tuple(map(int, getattr(tensor, "shape", ())))

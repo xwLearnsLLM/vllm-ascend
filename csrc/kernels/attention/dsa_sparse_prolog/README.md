@@ -12,4 +12,4 @@ python -B -m flashinfer.operators build \
   --output-dir build/dsa-sparse-prolog-aot
 ```
 
-A3 把 kernel id 换成 `ascendc/attention/dsa_sparse_prolog/native/Ascend910C`。
+A3 对应的 kernel id 为 `ascendc/attention/dsa_sparse_prolog/native/Ascend910C`。

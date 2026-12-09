@@ -208,7 +208,7 @@ def _known_hardware(hardware):
 
 
 def _identity_reasons(record, hardware, identities):
-    """Reuse T20A's identities; a comparison is stale if ANY participant changed."""
+    """Reuse the stored identities; a comparison is stale if ANY participant changed."""
     reasons = []
     actual = asdict(hardware)
     differences = [
@@ -248,7 +248,7 @@ def _read_database(path, source, signature, hardware, identities, rejections):
             return None
         with closing(sqlite3.connect(Path(path).as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            # T20A databases used SQLite's default user_version=0; their payloads
+            # Older databases used SQLite's default user_version=0; their payloads
             # must still pass the exact record schema check below.
             if version not in (0, _SCHEMA_VERSION):
                 _reject(rejections, source, "-", "database schema_version=%s expected=%s" % (version, _SCHEMA_VERSION))

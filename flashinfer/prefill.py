@@ -14,9 +14,9 @@
 #
 # Upstream reference: flashinfer-ai/flashinfer at 2895577720741ddfedff118202c89584996b8875
 # Source: flashinfer/prefill.py
-# Adapted for the Ascend backend; see THIRD_PARTY_NOTICES.md.
+# Adapted for the Ascend backend.
 
-"""prefill 对外 API 门面（对标 flashinfer 顶层模块，§2.3、§3.1）。
+"""prefill 对外 API 门面（对标 flashinfer 顶层模块）。
 
 门面只做三件事：构建输入签名 → 委托 dispatcher 选择 kernel → 拉起执行。
 设备源码位于 csrc/kernels/；本文件不包含 kernel 实现。

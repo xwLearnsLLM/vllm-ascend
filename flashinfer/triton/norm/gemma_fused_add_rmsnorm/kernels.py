@@ -1,6 +1,6 @@
 """Triton norm 自定义 kernel（仅运行期导入：需要 triton-ascend 与 NPU）。
 
-实现 CANN 未覆盖的 norm 算子。首批：gemma_fused_add_rmsnorm——
+实现 CANN 未覆盖的 norm 算子，目前只有 gemma_fused_add_rmsnorm：
 CANN 的 ``npu_add_rms_norm`` 缩放因子为 ``gamma``，与 Gemma 约定的
 ``gamma + 1`` 语义不符，且无 gemma 变体，故用 Triton 自定义实现。
 """

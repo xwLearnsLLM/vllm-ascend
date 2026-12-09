@@ -1,8 +1,7 @@
-"""AOT 子系统（设计文档 §7）：artifact 加载与校验。
+"""AOT 产物的身份声明与校验。
 
-M0 定义 manifest 数据结构与校验入口；产物发现、dlopen 与
-``FLASHINFER_NPU_USE_AOT_ARTIFACT`` 灰度回退（§7.4）随首批 AOT
-产物（M2）接入。
+本模块只定义 ``ArtifactManifest`` 和校验异常；AOT 的构建、出包与加载
+分别在 ``flashinfer.aot.build``、``flashinfer.aot.wheels`` 和 ``flashinfer.jit``。
 """
 
 from __future__ import annotations
@@ -12,12 +11,12 @@ from typing import Tuple
 
 
 class ArtifactVerificationError(RuntimeError):
-    """manifest 校验失败（§7.4：显式报错或按策略转 JIT 重编译）。"""
+    """manifest 校验失败：显式报错或按策略转 JIT 重编译。"""
 
 
 @dataclass(frozen=True)
 class ArtifactManifest:
-    """产物身份声明：加载前校验，确认产物与当前环境匹配（§11）。"""
+    """产物身份声明：加载前校验，确认产物与当前环境匹配。"""
 
     kernel_id: str
     soc_models: Tuple[str, ...]

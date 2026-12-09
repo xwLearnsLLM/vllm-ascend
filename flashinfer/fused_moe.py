@@ -14,9 +14,9 @@
 #
 # Upstream reference: flashinfer-ai/flashinfer at 2895577720741ddfedff118202c89584996b8875
 # Source: flashinfer/fused_moe/core.py
-# Adapted for the Ascend backend; see THIRD_PARTY_NOTICES.md.
+# Adapted for the Ascend backend.
 
-"""Fused MoE 系列对外 API（§3.1 薄门面层）。
+"""Fused MoE 系列对外 API（薄门面层）。
 
 对照固定上游 289557772，以下计算通过 NPU 原接口提供：
 - ``RoutingMethodType``：top-k 路由方法枚举（纯 Python，同上游取值）；
@@ -158,7 +158,7 @@ def fused_moe(
     tune_max_num_tokens : int
         调优参数，NPU 无对应机制，接受并忽略。
     backend / kernel_id
-        调度覆盖参数（§3.2.2，与计算语义正交）。
+        调度覆盖参数（与计算语义正交）。
 
     Returns
     -------
@@ -192,7 +192,7 @@ def fused_moe(
     del tp_rank, cluster_rank, quant_scales, input_sf
     del tune_max_num_tokens
 
-    import torch  # 延迟导入：模块本身不依赖 torch（§14.1 host 单测）
+    import torch  # 延迟导入：模块本身不依赖 torch（host 单测）
 
     num_rows = input.shape[0]
     hidden_size = fc2_expert_weights.shape[1]

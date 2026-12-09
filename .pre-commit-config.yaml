@@ -38,7 +38,8 @@ repos:
       - id: codespell
         args: [
             "-L",
-            "CANN,cann,NNAL,nnal,ASCEND,ascend,EnQue,CopyIn,ArchType,AND,ND,tbe,copyin,alog",
+            # nd/ND is the Ascend tensor format, not a misspelling of "and".
+            "CANN,cann,NNAL,nnal,ASCEND,ascend,EnQue,CopyIn,ArchType,AND,ND,nd,tbe,copyin,alog",
             "--skip",
             "*.toml,*.py,*.cpp,*.hpp,*.c,*.h",
           ]

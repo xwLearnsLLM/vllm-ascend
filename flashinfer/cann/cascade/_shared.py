@@ -1,4 +1,4 @@
-"""cascade 系列：CANN 内置算子薄封装（torch_npu / aclnn 直通，§6.4）。
+"""cascade 系列：CANN 内置算子薄封装（torch_npu / aclnn 直通）。
 
 对齐上游 ``flashinfer.cascade.merge_state``：底层走 CANN 已有算子
 ``npu_attention_update``（update_type=1 返回合并后的 lse），其计算式

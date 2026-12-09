@@ -1,4 +1,4 @@
-"""decode 系列：CANN 内置算子薄封装（torch_npu / aclnn 直通，§6.4）。
+"""decode 系列：CANN 内置算子薄封装（torch_npu / aclnn 直通）。
 
 对齐上游 ``flashinfer.decode.cudnn_batch_decode_with_kv_cache``：
 底层走 CANN 已有算子 ``npu_fused_infer_attention_score``（q 的 S=1 时进入

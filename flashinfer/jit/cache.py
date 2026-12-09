@@ -127,7 +127,7 @@ class JitCacheRecord:
 
 @runtime_checkable
 class JitBuildStore(Protocol):
-    """T18B's disk-cache boundary, independent of the compiler backend.
+    """The disk-cache boundary, independent of the compiler backend.
 
     The unified orchestrator looks up a validated manifest, acquires the
     per-identity lock on a miss, looks up again under that lock, then builds
@@ -142,15 +142,15 @@ class JitBuildStore(Protocol):
 
     def lookup(self, spec: JitSpec) -> Optional[JitCacheRecord]:
         """Read and validate a published manifest; corruption is a miss."""
-        raise NotImplementedError("JIT disk-cache lookup awaits T18B")
+        raise NotImplementedError("JIT disk-cache lookup must be implemented by the build store")
 
     def lock(self, spec: JitSpec) -> ContextManager[None]:
         """Acquire a lock for the full build identity, not a backend-wide lock."""
-        raise NotImplementedError("JIT file locking awaits T18B")
+        raise NotImplementedError("JIT file locking must be implemented by the build store")
 
     def staging(self, spec: JitSpec) -> ContextManager[Path]:
         """Provide a private root for spec.output_path; clean up on failure."""
-        raise NotImplementedError("JIT staging-directory management awaits T18B")
+        raise NotImplementedError("JIT staging-directory management must be implemented by the build store")
 
     def publish(
         self,
@@ -159,7 +159,7 @@ class JitBuildStore(Protocol):
         artifact: ArtifactRef,
     ) -> JitCacheRecord:
         """Publish verified bytes and matching manifest atomically under lock."""
-        raise NotImplementedError("JIT atomic publication awaits T18B")
+        raise NotImplementedError("JIT atomic publication must be implemented by the build store")
 
 
 class JitCacheIndex:

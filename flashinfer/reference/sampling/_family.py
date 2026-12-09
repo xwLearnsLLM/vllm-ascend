@@ -86,7 +86,7 @@ def _normalize(x):
 def _rng(seed, offset):
     if seed is not None or offset is not None:
         raise NotImplementedError(
-            'CUDA Philox seed/offset row streams are not implemented on NPU; use a device-local torch.Generator (see sampling parity ledger)'
+            'CUDA Philox seed/offset row streams are not implemented on NPU; use a device-local torch.Generator'
         )
 
 

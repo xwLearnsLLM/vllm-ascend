@@ -41,6 +41,8 @@ def _compile(source, library, includes, extra_sources=(), *, cann_root=None, com
     import torch_npu
     from torch.utils.cpp_extension import include_paths, library_paths
 
+    from .._cxx import cxx_standard
+
     cann = Path(cann_root or os.environ["ASCEND_HOME_PATH"]).resolve(strict=True)
     npu = Path(torch_npu.__file__).resolve().parent
     compiler = compiler or shutil.which("c++")
@@ -48,7 +50,7 @@ def _compile(source, library, includes, extra_sources=(), *, cann_root=None, com
         raise RuntimeError("Building the ACLNN Torch adapter requires c++")
     command = [
         compiler,
-        "-std=c++17",
+        "-std=" + cxx_standard(compiler),
         "-O2",
         "-g0",
         "-fPIC",

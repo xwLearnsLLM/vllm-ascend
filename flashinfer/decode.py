@@ -14,9 +14,9 @@
 #
 # Upstream reference: flashinfer-ai/flashinfer at 2895577720741ddfedff118202c89584996b8875
 # Source: flashinfer/decode.py
-# Adapted for the Ascend backend; see THIRD_PARTY_NOTICES.md.
+# Adapted for the Ascend backend.
 
-"""decode 对外 API 门面（对标 flashinfer 顶层模块，§2.3、§3.1）。
+"""decode 对外 API 门面（对标 flashinfer 顶层模块）。
 
 一次性接口（``single_decode_with_kv_cache``）与 plan/run 两段式 wrapper
 （``BatchDecodeWithPagedKVCacheWrapper``）共用同一条
@@ -291,7 +291,7 @@ def cudnn_batch_decode_with_kv_cache(
     参数名、默认值与语义对齐上游；仅 causal；支持 GQA（H_qo 为 H_kv
     整数倍）。返回 (batch_size, num_heads_qo, head_dim)。
 
-    与上游的显式差异（parity 清单标记 compatible）：
+    与上游的显式差异（签名兼容，语义不变）：
     - ``workspace_buffer`` 兼容保留，当前 CANN FIA 适配器自行管理 workspace；
     - ``is_cuda_graph_compatible`` 兼容保留；此无状态入口未绑定固定图资源，
       该标志不提供可捕获保证。NPU 的 aclgraph 捕获／重放由调用方管理，
@@ -308,7 +308,7 @@ def cudnn_batch_decode_with_kv_cache(
     if actual_seq_lens_kv is None or block_tables is None:
         raise ValueError("actual_seq_lens_kv 与 block_tables 不能为空")
 
-    import torch  # 延迟导入：模块本身不依赖 torch（§14.1 host 单测）
+    import torch  # 延迟导入：模块本身不依赖 torch（host 单测）
 
     if out is None:
         out = torch.empty(

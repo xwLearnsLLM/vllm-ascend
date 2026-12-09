@@ -192,7 +192,7 @@ def _bucket(signature, descriptors, *, exact=False):
         semantics = signature.to_dict()
         semantics.pop("op")
         return dict(signature=semantics, shape_ranges=[])
-    # Reuse actual T6.3 ShapeRange declarations and their intersection.
+    # Reuse actual ShapeRange declarations and their intersection.
     # Unranged axes remain exact; no guessed size/power-of-two grid.
     ranges = {}
     shapes = [list(shape) for shape in signature.shapes]

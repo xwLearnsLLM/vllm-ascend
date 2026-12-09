@@ -22,7 +22,7 @@ MAX_RELEASE_BYTES = 8 * 1024 * 1024
 
 
 def export_release_data(records, destination, *, registry_factory=None, max_bytes=MAX_RELEASE_BYTES):
-    """Export explicitly curated records, keeping latest evidence per T20A key.
+    """Export explicitly curated records, keeping latest evidence per store key.
 
     The factory takes a SoC string and returns its current descriptor registry.
     This checks identities and measurements, not the truth of a caller's claim

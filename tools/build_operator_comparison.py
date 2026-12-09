@@ -202,7 +202,7 @@ def main():
     parser.add_argument("--inventory", type=Path, required=True)
     parser.add_argument("--upstream", type=Path, required=True)
     parser.add_argument("--local-registry", type=Path, required=True)
-    parser.add_argument("--rules", type=Path, default=Path("docs/operator-comparison-rules.json"))
+    parser.add_argument("--rules", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     args = parser.parse_args()
     inventory = json.loads(args.inventory.read_text())

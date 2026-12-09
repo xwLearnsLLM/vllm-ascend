@@ -1,7 +1,7 @@
-"""CANN aclnn RMSNorm 系列 kernel 封装（设计文档 §6.4）。
+"""CANN aclnn RMSNorm 系列 kernel 封装。
 
 runner 延迟导入 torch_npu：模块保持 torch-free，host 单测可注册、
-可调度，仅实际 run 时才要求 NPU 环境（§14.1）。
+可调度，仅实际 run 时才要求 NPU 环境。
 
 aclnn 语义（910B3 + CANN 9.0 实测）：
 - ``npu_rms_norm(x, w, epsilon)`` → ``(y, rstd)``，

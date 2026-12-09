@@ -1,20 +1,15 @@
-"""Host fixtures need no NPU/Torch by default; device setup is an explicit opt-in."""
+"""Chip scope and route isolation for every test; no NPU or Torch at import time.
 
-from __future__ import annotations
+Collection alone sees all target SoCs. A run narrows to the local chip and
+deselects the rest rather than silently passing them, and the terminal
+summary says how many went unverified.
+"""
 
 import os
 import pytest
 
 from flashinfer.runtime.dispatch import clear_dispatch_cache
-from flashinfer.runtime.hardware import HardwareSignature
-from flashinfer.runtime.registry import KernelRegistry, _reset_global_registry_for_testing
 from flashinfer.runtime.targets import GENERAL_ASCEND_SOCS, canonical_soc_model
-from flashinfer.runtime.schema import (
-    Backend,
-    CapabilitySpec,
-    CompileMode,
-    KernelDescriptor,
-)
 
 
 def _soc_scope(value):
@@ -96,86 +91,8 @@ def pytest_sessionstart(session):
         torch.npu.set_device(index)
 
 
-@pytest.fixture
-def torch_for_class(request):
-    import torch
-
-    request.instance.torch = torch
-
-
-@pytest.fixture(scope="module")
-def npu_device():
-    import torch
-    import torch_npu  # noqa: F401
-
-    if not torch.npu.is_available():
-        pytest.fail("selected test requires an available NPU")
-    return torch.device("npu", torch.npu.current_device())
-
-
-@pytest.fixture(scope="module")
-def a5_device(npu_device):
-    from flashinfer.runtime import current_hardware
-
-    if current_hardware().soc_model != "Ascend950":
-        pytest.fail("selected test requires an Ascend950 device")
-    return npu_device
-
-
-@pytest.fixture
-def cann_a5_device(a5_device, monkeypatch):
-    monkeypatch.setenv("FLASHINFER_NPU_BACKEND", "cann")
-    return a5_device
-
-
-@pytest.fixture
-def clean_global_registry():
-    yield
-    _reset_global_registry_for_testing()
-
-
 @pytest.fixture(autouse=True)
 def _clean_dispatch_cache():
     clear_dispatch_cache()
     yield
     clear_dispatch_cache()
-
-
-@pytest.fixture
-def npu_hardware() -> HardwareSignature:
-    return HardwareSignature(soc_model="Ascend910B", aicore_count=20)
-
-
-@pytest.fixture
-def decode_registry() -> KernelRegistry:
-    """attention.decode 的四个内置 kernel：覆盖启发式阶梯的全部层级。"""
-    return KernelRegistry(
-        [
-            KernelDescriptor(
-                kernel_id="ascendc/attention/decode_v1",
-                backend=Backend.ASCENDC,
-                capability=CapabilitySpec(op="attention.decode", dtypes=("float16", "bfloat16")),
-                compile_mode=CompileMode.AOT,
-                priority=1,
-            ),
-            KernelDescriptor(
-                kernel_id="cann/attention/decode_aclnn_v1",
-                backend=Backend.CANN,
-                capability=CapabilitySpec(op="attention.decode"),
-                compile_mode=CompileMode.NONE,
-            ),
-            KernelDescriptor(
-                kernel_id="triton/attention/decode_v1",
-                backend=Backend.TRITON,
-                capability=CapabilitySpec(op="attention.decode"),
-                compile_mode=CompileMode.JIT,
-            ),
-            KernelDescriptor(
-                kernel_id="reference/attention/decode_v1",
-                backend=Backend.REFERENCE,
-                capability=CapabilitySpec(op="attention.decode"),
-                compile_mode=CompileMode.NONE,
-                runner=lambda *args, **kwargs: None,
-            ),
-        ]
-    )

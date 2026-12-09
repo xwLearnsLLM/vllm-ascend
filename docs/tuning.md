@@ -6,7 +6,7 @@
 
 调优是显式离线操作。import、dispatch 和普通算子调用不采样、不搜索新算法。路由先过滤能力与策略，再查询有效记录；没有有效显著 winner 时使用确定性排序，不宣称总能选到最快实现。
 
-`FLASHINFER_NPU_ONLINE_TUNING` 只有 config 读取/显示，未接入在线采样。发布目录的 manifest 当前不提供测量 shard；本地或应用显式准备的有效证据可以参与查询。
+运行期不存在在线采样路径。发布目录的 manifest 当前不提供测量 shard；本地或应用显式准备的有效证据可以参与查询。
 
 通用 `autotune` 上下文、tactic 搜索及 prepared/图模式测量属于 [AutoTuner 设计](features/autotuner-design.md)，不是当前接口。
 
@@ -39,7 +39,7 @@ export FLASHINFER_NPU_TUNING_DB=build/fa-tuning/tuning.sqlite3
 | 胜者被当前 backend/JIT/custom/reference 策略过滤 | 不复活候选，回到合法候选的确定性排序 |
 | 硬件或参与比较的任一候选变化 | 比较完整硬件、Descriptor、Capability 与适用的执行身份，失配不复用 |
 
-数据库路径为 `FLASHINFER_NPU_TUNING_DB`，默认取 `$XDG_CACHE_HOME/flashinfer/tuning.sqlite3`。空值关闭本地与随包查询；只想用随包数据时可给一个不存在的本地路径。读取不创建数据库，写入是显式操作。`FLASHINFER_NPU_TUNING_DIR` 当前不控制这条存储路径。
+数据库路径为 `FLASHINFER_NPU_TUNING_DB`，默认取 `$XDG_CACHE_HOME/flashinfer/tuning.sqlite3`。空值关闭本地与随包查询；只想用随包数据时可给一个不存在的本地路径。读取不创建数据库，写入是显式操作。
 
 硬件的 SoC、核数和 UB 必须完整，unknown/零值不能建立可信匹配。bucket 来自实际声明 shape_ranges 的交集，其他轴、dtype、布局和语义保持精确；区间可复用不代表区间内每个点都已测过。
 
