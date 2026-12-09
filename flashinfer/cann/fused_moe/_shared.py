@@ -1,4 +1,4 @@
-"""fused_moe 系列：CANN 内置算子薄封装（§6.4）。
+"""fused_moe 系列：CANN 内置算子薄封装。
 
 对齐上游 ``flashinfer.fused_moe.cutlass_fused_moe``（非量化路径）：
 路由结果（token_selected_experts / token_final_scales）由调用方给定，

@@ -1,8 +1,8 @@
 """FlashInfer-style inference primitives for Ascend NPU.
 
-M0：框架骨架——对外 API 门面、输入/硬件签名、registry、dispatcher、
-JIT cache key。kernel 产物（CANN 适配、Ascend C/Triton AOT/JIT）随
-M1 起接入（实施路线见 docs/framework_design.md §16）。
+对外 API 门面、输入/硬件签名、registry、dispatcher 与 JIT cache key 构成框架
+骨架；kernel 产物由 CANN 适配和 Ascend C / Triton / CATLASS DSL 后端提供。
+文档导航见 docs/README.md。
 """
 
 from .version import __version__

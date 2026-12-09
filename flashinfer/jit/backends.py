@@ -28,9 +28,9 @@ class JitBackend(Protocol):
     """The two backend hooks; neither owns cache, loading or registration.
 
     ``compile`` must write the declared output relative to ``build_directory``
-    or raise. Returning normally is not a verified build receipt: T18B's
-    unified layer must verify output bytes before constructing an ArtifactRef.
-    Native output formats and auxiliary files remain T18B integration work.
+    or raise. Returning normally is not a verified build receipt: the unified
+    layer must verify output bytes before constructing an ArtifactRef.
+    Native output formats and auxiliary files are not handled here.
     """
 
     backend_id: str
@@ -51,7 +51,7 @@ class JitBackend(Protocol):
 
     def compile(self, spec: JitSpec, *, build_directory: Path) -> None:
         """Invoke only the compiler, using a unified-layer staging directory."""
-        raise NotImplementedError("JIT compiler hook awaits T18B")
+        raise NotImplementedError("JIT compiler hook must be implemented by the backend")
 
 
 class _SourceBackend:
@@ -112,8 +112,8 @@ class _SourceBackend:
 
     def compile(self, spec: JitSpec, *, build_directory: Path) -> None:
         raise NotImplementedError(
-            "%s compiler invocation is not implemented; awaits T18B. "
-            "T18A only declares compilation units; no artifact was built or loaded." % self.backend_id
+            "%s compiler invocation is not implemented. This backend only declares "
+            "compilation units; no artifact was built or loaded." % self.backend_id
         )
 
 

@@ -14,13 +14,13 @@
 #
 # Upstream reference: flashinfer-ai/flashinfer at 2895577720741ddfedff118202c89584996b8875
 # Source: flashinfer/cascade.py
-# Adapted for the Ascend backend; see THIRD_PARTY_NOTICES.md.
+# Adapted for the Ascend backend.
 
-"""cascade 对外 API 门面（对标 flashinfer.cascade，§2.3、§3.1）。
+"""cascade 对外 API 门面（对标 flashinfer.cascade）。
 
 函数名、参数名、默认值与语义对齐上游（flashinfer-ai/flashinfer
 flashinfer/cascade.py）。门面只做三件事：构建输入签名 → 委托 dispatcher
-选择 kernel → 拉起执行。一行 kernel 代码都没有（§2.3）。
+选择 kernel → 拉起执行。一行 kernel 代码都没有。
 """
 
 from __future__ import annotations
@@ -69,7 +69,7 @@ def merge_state(
     s_b : torch.Tensor
         The logsumexp value from the KV segment ``B``, shape 同 ``s_a``。
     backend / kernel_id
-        调度覆盖参数（§3.2.2，与计算语义正交）。
+        调度覆盖参数（与计算语义正交）。
 
     Returns
     -------

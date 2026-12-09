@@ -167,7 +167,7 @@ def dense_attention(
             if _is_recording() and allowed is not None:
                 # These masks encode capture-time KV positions. Updating only
                 # FIA's host length would leave that preprocessing stale.
-                raise NotImplementedError("FIA parameter recording requires unmasked attention (T11A)")
+                raise NotImplementedError("FIA parameter recording requires unmasked attention")
 
             # A5/CANN 9.2 BNSD masked GQA writes incomplete LSE rows.
             # BSND is verified by probe_attention_lse.py and keeps KV shared.

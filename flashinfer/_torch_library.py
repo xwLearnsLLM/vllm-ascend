@@ -1,4 +1,4 @@
-"""T8/T14 registrations, created only by the explicit setup entry point.
+"""torch.library registrations, created only by the explicit setup entry point.
 
 The norm schemas return void: output metadata lives in caller-owned tensors.
 The public RMSNorm frontend creates its output with empty_like; under tracing

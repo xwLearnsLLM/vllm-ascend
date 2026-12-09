@@ -1,4 +1,4 @@
-"""rope 系列：CANN 内置算子薄封装（torch_npu / aclnn 直通，§6.4）。
+"""rope 系列：CANN 内置算子薄封装（torch_npu / aclnn 直通）。
 
 对齐上游 ``flashinfer.rope.apply_rope_with_cos_sin_cache_inplace``：
 旋转核走 CANN 已有算子 ``npu_rotary_mul``（rotary_mode=half/interleave

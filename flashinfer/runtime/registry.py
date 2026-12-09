@@ -1,12 +1,12 @@
-"""kernel 注册表：注册、冻结与自定义 kernel 隔离（设计文档 §10.1）。
+"""kernel 注册表：注册、冻结与自定义 kernel 隔离。
 
 - 内置 kernel 在初始化期注册，随后 ``freeze()``——冻结后再注册内置
-  kernel 抛错（§10.1：import 后新 kernel 可见期与初始注册期错开）。
+  kernel 抛错：import 后新 kernel 可见期与初始注册期错开。
 - 经本仓验证的外部仓 kernel 走 ``register_external()``，允许冻结后接入；
   强制 ``backend=EXTERNAL``，使用外部仓自己的命名空间，默认参与 auto。
 - 自定义 kernel 走 ``register_custom()``，不受冻结限制，但强制
-  ``backend=CUSTOM`` 且 ``kernel_id`` 以 ``custom/`` 为命名空间前缀（§10.1）；
-  与任何已有 kernel 同名抛错，不允许覆盖（§10.5.1、§12）。
+  ``backend=CUSTOM`` 且 ``kernel_id`` 以 ``custom/`` 为命名空间前缀；
+  与任何已有 kernel 同名抛错，不允许覆盖。
 """
 
 from __future__ import annotations
@@ -49,7 +49,7 @@ class ImplementationStack:
     descriptors: Tuple[KernelDescriptor, ...]
 
 
-# Backend 是来源分类；栈身份另外包含 T6.2 已验证的外部仓命名空间。
+# Backend 是来源分类；栈身份另外包含已验证的外部仓命名空间。
 _BUILTIN_STACK_IDS = {
     Backend.CANN: "cann",
     Backend.ACLNN: "cann",
@@ -115,19 +115,19 @@ class KernelRegistry:
             self._insert(descriptor)
 
     def register_custom(self, descriptor: KernelDescriptor) -> None:
-        """注册自定义 kernel（§10.1），允许在冻结后调用。"""
+        """注册自定义 kernel，允许在冻结后调用。"""
         with self._lock:
             if descriptor.backend != Backend.CUSTOM:
-                raise ValueError("自定义 kernel 的 backend 必须为 custom（§5.2）")
+                raise ValueError("自定义 kernel 的 backend 必须为 custom")
             if not descriptor.kernel_id.startswith(CUSTOM_KERNEL_PREFIX):
-                raise ValueError("自定义 kernel_id 必须以 %r 为前缀（命名空间隔离，§10.1）" % CUSTOM_KERNEL_PREFIX)
+                raise ValueError("自定义 kernel_id 必须以 %r 为前缀（命名空间隔离）" % CUSTOM_KERNEL_PREFIX)
             self._insert(descriptor)
 
     def _insert(self, descriptor: KernelDescriptor) -> None:
         if descriptor.backend != Backend.CUSTOM and descriptor.kernel_id.startswith(CUSTOM_KERNEL_PREFIX):
             raise ValueError("custom/ 命名空间仅供 custom backend 使用")
         if descriptor.kernel_id in self._descriptors:
-            raise ValueError("duplicate kernel_id 重复：%s（不允许覆盖，§12）" % descriptor.kernel_id)
+            raise ValueError("duplicate kernel_id 重复：%s（不允许覆盖）" % descriptor.kernel_id)
         self._descriptors[descriptor.kernel_id] = descriptor
         self._revision += 1
 
@@ -141,7 +141,7 @@ class KernelRegistry:
         """返回 ``(入图性质, 待更新入参名元组)``，未知 ID 沿用 get 的 KeyError。
 
         仅查询静态声明，不代表经过入图验证，不绑定任务句柄或执行参数更新。
-        参数名属于该 kernel；T11 负责将其绑定到录制任务的参数布局。
+        参数名属于该 kernel；将其绑定到录制任务的参数布局不在本接口范围内。
         """
         descriptor = self.get(kernel_id)
         return descriptor.graph_capability, descriptor.graph_param_updates
@@ -222,7 +222,7 @@ class KernelRegistry:
 
         Tensor frontends continue to use runtime.dispatch; this path consumes
         WorkloadSpec/DeviceCapability, as required by manifest clients. Shared
-        selection policies and T7 tiers match dispatch. With backend=None the
+        selection policies and sort-key tiers match dispatch. With backend=None the
         global default applies; explicit 'auto' bypasses that default.
 
         tuned_kernel_ids is the manifest caller's ranking, applied only after
@@ -313,7 +313,7 @@ def kernel_registry_scope(registry: KernelRegistry):
 
 
 def register_custom_kernel(descriptor: KernelDescriptor) -> None:
-    """用户自定义 kernel 的注册入口（§10.1）。"""
+    """用户自定义 kernel 的注册入口。"""
     get_global_registry().register_custom(descriptor)
 
 

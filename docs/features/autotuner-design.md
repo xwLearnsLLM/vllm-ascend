@@ -22,7 +22,7 @@ AutoTuner 在显式预热阶段，比较同一逻辑算子的合法 `(kernel_id,
 | 公共执行与 wrapper | 现有调用签名及生命周期 | 同时消费 kernel 和 tactic；连接未来 prepared 执行链 |
 
 当前采集器由调用方提供 `BenchmarkCandidate`，没有通用的上下文触发与内部 tactic 搜索。
-发布调优清单为空；`FLASHINFER_NPU_ONLINE_TUNING` 有配置读取，但未接通自动搜索。
+发布调优清单为空；配置层有一个在线调优开关可读，但没有接通自动搜索。
 生产 Ascend C 当前声明 `NOT_CAPTURABLE`。只有受限 CANN single-decode 声明 `NEEDS_PARAM_UPDATE`，不能外推为通用图调优。
 现有机制见 [测量与存储](../tuning.md)；原生准备和图生命周期见 [Wrapper 与 NPU 图模式设计](wrapper-and-aclgraph-design.md)。源码全量目录与分芯片 wheel 的裁剪目录分开统计，登记不等于设备验证。
 
@@ -157,7 +157,7 @@ with flashinfer.autotune(False, execution_mode="eager"):
 
 以下仅为协议语义，不是已冻结的 Python 签名：
 
-```python
+```text
 adapter.describe_tactics(request) -> tuple[Tactic, ...]
 adapter.bind_execution(request, tactic, resources) -> BoundExecution
 BoundExecution.run(invocation) -> outputs
@@ -279,7 +279,7 @@ NPU event、stream、同步和图计时须独立实现、实机验证；不机�
 新增/移除候选或改变任何比较参与者都使旧比较失效；只校验冠军不够。
 兼容性需要的字段在准备时生成快照，稳定期不 hash 文件、探测编译器或轮询设备状态。
 进程内替换包或产物须重启/显式重新准备，不承诺自动感知未登记的二进制替换。
-A2/A3 可以共用 arch22 源码和 910B wheel，性能记录仍按 Ascend910B、Ascend910C、Ascend950 的实际硬件与产物分别匹配，不按 wheel 名或源码架构合并。测量与资源绑定还须核对实际执行设备；当前 `current_hardware()` 的设备 0 缓存不是通用的逐输入设备身份服务。
+A2/A3 可以共用 arch22 源码，性能记录仍按 Ascend910B、Ascend910C、Ascend950 的实际硬件与产物分别匹配，不按 wheel 名或源码架构合并。测量与资源绑定还须核对实际执行设备；当前 `current_hardware()` 的设备 0 缓存不是通用的逐输入设备身份服务。
 
 用户缓存与样本写到源码树外。代码仓保存协议、生成工具、测试 fixture 和证据要求，不新增人工 JSON 登记表。
 随包记录仅由审核后的真实测量在构建阶段生成；普通运行不写安装目录，用户缓存不混入 wheel。
@@ -346,16 +346,16 @@ A2/A3 可以共用 arch22 源码和 910B wheel，性能记录仍按 Ascend910B�
 使用方式见 [官方 AutoTuning 文档](https://docs.flashinfer.ai/autotuning.html)，
 v2 的环境、计时与执行契约见 [上游设计](https://github.com/flashinfer-ai/flashinfer/blob/2895577720741ddfedff118202c89584996b8875/docs/design_docs/autotuner_v2.md)。
 借鉴职责与协议，不照搬 CUDA 计时、JSON 格式或未统一的算子特例。
-上述固定参考与 `tools/metadata/api_parity.json`、`attention_api_parity.json` 的上游 API 基线一致。上游 v1 的启停形式与 v2 的托管缓存是不同接口；本设计不等于完整移植或 drop-in 兼容。
+上述固定参考与 `2895577720741ddfedff118202c89584996b8875` 这个上游基线一致。上游 v1 的启停形式与 v2 的托管缓存是不同接口；本设计不等于完整移植或 drop-in 兼容。
 
 | 核对项 | 代码与测试入口 | 证据范围 |
 | --- | --- | --- |
-| 公开离线接口与统计规则 | [接口导出](../../flashinfer/tuning/__init__.py)、[采集器](../../flashinfer/tuning/benchmark.py)、[统计测试](../../tests/framework/test_tuning.py) | 显式候选、同步 wall time、原始样本和保守分析；不是自动搜索或性能优势证据 |
-| 候选与显式覆盖 | [dispatcher](../../flashinfer/runtime/dispatch.py)、[选择顺序测试](../../tests/framework/test_dispatch_ordering.py) | 完整普通准入与显式 ID 分支；不提供 tactic 执行交接 |
-| 旧记录身份和查询 | [存储](../../flashinfer/tuning/store.py)、[身份钩子](../../flashinfer/tuning/identity.py)、[记录测试](../../tests/packaging/test_tuning_release.py) | 记录内比较者、可选执行身份、无冠军与拒绝行为；不是完整新候选快照 |
-| 内存与决策缓存 | [缓存测试](../../tests/framework/test_dispatch_cache.py)、[记录缓存测试](../../tests/packaging/test_tuning_release.py) | 命中无文件/SQL I/O、revision/reload 失效；不是当前最快的证明 |
+| 公开离线接口与统计规则 | [接口导出](../../flashinfer/tuning/__init__.py)、[采集器](../../flashinfer/tuning/benchmark.py) | 显式候选、同步 wall time、原始样本和保守分析；不是自动搜索或性能优势证据 |
+| 候选与显式覆盖 | [dispatcher](../../flashinfer/runtime/dispatch.py) | 完整普通准入与显式 ID 分支；不提供 tactic 执行交接 |
+| 旧记录身份和查询 | [存储](../../flashinfer/tuning/store.py)、[身份钩子](../../flashinfer/tuning/identity.py) | 记录内比较者、可选执行身份、无冠军与拒绝行为；不是完整新候选快照 |
+| 内存与决策缓存 | 无（相关测试已移除） | 命中无文件/SQL I/O、revision/reload 失效；不是当前最快的证明 |
 | 显式 FA 场景 | [FA 脚本](../../tools/tune_flash_attention.py) | 私有 registry、精确 shape、独立数值校验与 api/runner 边界；不能扩大为全算子自动调优 |
-| 发布导出与包内资料 | [导出器](../../flashinfer/tuning/_release.py)、[当前清单](../../flashinfer/tuning/data/manifest.json)、[发布测试](../../tests/packaging/test_tuning_release.py) | schema、已有身份与大小/安装协议；清单没有测量 shard，不能证明实际测量来源 |
+| 发布导出与包内资料 | [导出器](../../flashinfer/tuning/_release.py)、[当前清单](../../flashinfer/tuning/data/manifest.json) | schema、已有身份与大小/安装协议；清单没有测量 shard，不能证明实际测量来源 |
 
 现有统计与发布单测使用合成时钟、数据或注入身份验证规则，不作为真实 NPU 性能结论。AutoTuner、通用 tactic 交接、prepared/图测量和模型收益仍未验证；实现后按匹配平台重新产生证据，不复用历史通过数字。
 

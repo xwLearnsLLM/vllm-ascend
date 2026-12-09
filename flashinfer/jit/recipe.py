@@ -772,10 +772,10 @@ class _BuildConfig:
     output_kind: str = "host_shared"
     target_soc: str = "Ascend950"
     overrides: Tuple[Tuple[str, str], ...] = ()
-    # A missing selector preserves the original probe CLI/config behavior.
     # ``all`` selects the frozen production registry, including each entry's
-    # own implementation rather than the global implementation default.
-    recipe_id: str = "matmul_probe"
+    # own implementation rather than the global implementation default, and
+    # is the default now that no explicit probe recipe ships with the tree.
+    recipe_id: str = "all"
 
     def __post_init__(self):
         try:

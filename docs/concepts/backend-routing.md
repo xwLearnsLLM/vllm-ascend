@@ -71,26 +71,15 @@ for descriptor in registry.descriptors(op="gemm.matmul"):
 
 ## 配置面
 
-所有值按具体读取点和对象生命周期生效；不是所有 API 都即时响应每一项环境变量。
+全部环境变量的名称、默认值和作用域集中在 [配置与命令参考](../development/configuration.md)，此处不重复。本节只说明它们在**选择路径**上怎样生效。
 
-| 配置 | 实际作用 |
-| --- | --- |
-| `FLASHINFER_NPU_BACKEND` | 仅被 dispatcher 的 None 分支或主动读取默认值的 facade 消费 |
-| `FLASHINFER_NPU_DISPATCH_ORDER` | 五档完整逗号分隔排列；缺项、重复或未知项抛 ValueError |
-| `FLASHINFER_NPU_ALLOW_CUSTOM_KERNELS` | 为 1 时让 custom 参与普通 auto 候选 |
-| `FLASHINFER_NPU_JIT_DISABLE` | 为 1 时禁用 miss 编译及普通 JIT 候选；不抹除已绑定产物 |
-| `FLASHINFER_NPU_DISABLE_DISPATCH_CACHE` | 为 1 时不使用决策缓存 |
-| `FLASHINFER_NPU_CACHE_DIR` | 编译缓存根目录；与决策缓存分开 |
-| `FLASHINFER_NPU_JIT_CACHE_SIZE` | JIT 模块 loader 创建时的 LRU 容量，不是决策缓存容量 |
-| `FLASHINFER_NPU_TUNING_DB` / `XDG_CACHE_HOME` | 当前调优存储的数据库路径；空值关闭本地与随包两层调优查询 |
-| `FLASHINFER_NPU_TUNING_DIR` | config 中可读取和显示；当前数据库定位函数不使用它 |
-| `FLASHINFER_NPU_ONLINE_TUNING` | config 中可读取和显示；当前路由没有自动在线采样路径 |
-| `FLASHINFER_AOT_PATHS` | AOT 搜索目录，按路径分隔符分开；仍检查完整 spec 和目标 |
-| `FLASHINFER_ACLNN_ADAPTER_PATH` | 原生 TorchNPU 桥目录；仍校验桥 manifest |
-| `FLASHINFER_AOT_ALL` / `FLASHINFER_AOT_CONFIG` / `FLASHINFER_AOT_PREBUILT` | 构建时互斥模式；详见编译与交付，不是运行期选型优先级 |
-| `FLASHINFER_AOT_SOCS` / `FLASHINFER_AOT_CACHE_DIR` | 交付分组的显式选择与 AOT 缓存，B/C 共 910B 包；运行时仍按物理 SoC 选型，不扩大实现能力 |
+所有值按具体读取点和对象生命周期生效，不是所有 API 都即时响应每一项环境变量。`FLASHINFER_NPU_BACKEND` 只被 dispatcher 的 None 分支或主动读取默认值的 facade 消费；`FLASHINFER_NPU_DISPATCH_ORDER` 要求五档完整且不重复，缺项、重复或未知项抛 ValueError；`FLASHINFER_NPU_ALLOW_CUSTOM_KERNELS=1` 才让 custom 参与普通 auto 候选，显式 ID 另行检查；`FLASHINFER_NPU_JIT_DISABLE=1` 禁用 miss 编译并排除普通 JIT 候选，但不抹除已经绑定的产物。
 
-代码：[dispatch_order](../../flashinfer/config.py#L42)、[_db_path](../../flashinfer/tuning/store.py#L40)、[build_and_load](../../flashinfer/jit/build.py#L123)、[_list_kernels](../../flashinfer/cli.py#L77)。CLI 的 `show-config` 只显示 config 暴露的子集，`list-kernels` 默认列出原生生产声明，`list-kernels --all` 显示全局注册表。
+三类缓存互不相同，不要互相代入：`FLASHINFER_NPU_DISABLE_DISPATCH_CACHE` 管决策缓存，`FLASHINFER_NPU_CACHE_DIR` 是编译产物缓存根，`FLASHINFER_NPU_JIT_CACHE_SIZE` 是 JIT loader 创建时的进程内 LRU 容量。
+
+`FLASHINFER_AOT_PATHS` 与 `FLASHINFER_ACLNN_ADAPTER_PATH` 只扩大搜索范围，仍逐项校验 spec、目标 SoC、ABI 和桥 manifest——指过去不等于被接受。`FLASHINFER_AOT_*` 系列是构建期的互斥模式与出包芯片选择，不是运行期的选型优先级；运行时仍按物理 SoC 选型，不扩大实现能力。调优记录怎样参与选型、哪些调优配置真正生效，见 [Tuning](../tuning.md)；路由本身没有在线采样路径。
+
+代码：[dispatch_order](../../flashinfer/config.py#L42)、[_db_path](../../flashinfer/tuning/store.py#L40)、[build_and_load](../../flashinfer/jit/build.py#L123)、[_list_kernels](../../flashinfer/cli.py#L77)。
 
 ## 回退与失败语义
 
@@ -125,6 +114,6 @@ Ascend C 的多目标实现可用 `for_targets(...)` 共享 ABI 一致的 runner
 - 决策缓存绑定 registry revision、调用与策略等身份；外部 tuning 数据变更用 `reload_tuning_records()` 或新进程刷新，不保证跨进程文件修改自动可见。
 - 图能力、动态量化组合、跨 CANN/Torch 版本和目标 SoC 必须逐实现核对；框架没有同口径性能优越性结论。
 
-参见 [术语与调用路径](architecture.md)、[后端支持矩阵](../backends/overview.md) 和 [API 兼容范围](../upstream-compatibility.md)。
+参见 [术语与调用路径](architecture.md) 和 [后端支持矩阵](../backends/overview.md)。
 
 相关说明：[文档导航](../README.md)、[规划与差距](../roadmap.md)。

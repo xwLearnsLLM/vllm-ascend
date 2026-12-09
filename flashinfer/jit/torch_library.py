@@ -2,7 +2,8 @@
 
 Import and declaration construction use no torch, SDK, compiler or device I/O.
 Only enable_torch_library registers declarations; only device execution touches
-torch_npu/CANN. BuildRecipe, build/store and loader contracts remain in T13.
+torch_npu/CANN. BuildRecipe, build/store and loader contracts live in flashinfer.jit.recipe
+and flashinfer.jit.runtime.
 """
 
 from dataclasses import dataclass
@@ -45,33 +46,4 @@ class AscendCOp:
         object.__setattr__(self, "mutates_args", mutations)
 
 
-def matmul_probe_op(recipe, module, *, spec=None):
-    """Prepare the v2 FP32 probe through the common verified Tensor adapter.
-
-    Public declarations accept only the explicit three-Tensor ACLNN contract.
-    Execution uses the typed ACLNN submission library verified with the package.
-    """
-    from flashinfer._meta.ascendc import matmul_probe_meta
-    from flashinfer.runtime import SchemaError
-    from .recipe import BuildRecipe
-    from .tensor_adapter import package_tensor_runner
-
-    if (
-        not isinstance(recipe, BuildRecipe)
-        or recipe.schema_version != 2
-        or recipe.recipe_id != "matmul_probe"
-        or recipe.launch_abi != "aclnn.matmul_probe.v2"
-    ):
-        raise SchemaError("matmul_probe_op requires the public v2 ACLNN probe recipe")
-    if spec is None:
-        raise SchemaError("v2 matmul_probe_op requires its verified spec")
-    return AscendCOp(
-        "flashinfer::matmul_probe",
-        "(Tensor a, Tensor b, Tensor(a!) out) -> ()",
-        package_tensor_runner(module, recipe, spec=spec),
-        matmul_probe_meta,
-        ("out",),
-    )
-
-
-__all__ = ["AscendCOp", "matmul_probe_op"]
+__all__ = ["AscendCOp"]

@@ -24,12 +24,29 @@ recipe 和 spec 不替代 capability；编译通过不扩大硬件支持。修�
 flashinfer/operators/<domain>/<op>/       公共定义、数值 cases
 flashinfer/<backend>/<domain>/<op>/       实现声明、runner；Triton 还包含 kernel
 csrc/kernels/<domain>/<op>/               Ascend C host/device/tiling
+csrc/cmake/operator/                      带额外构建文件或 aicpu 任务的 CANN 模板
+csrc/cmake/op_package/                    其余 op_package 产物的默认 CANN 模板
 build/generated/csrc/recipes/             生成 recipe
 build/generated/flashinfer/data/          生成索引、Descriptor、冻结 spec，以及 AOT 构建发布的 op_packages/ 和 aclnn/
 安装包 flashinfer/data/                    只读交付资源、构建输入和可选二进制
 ```
 
+全部 recipe 由算子声明生成到 `build/generated/csrc/recipes/`，仓库不再保留手写 recipe。两套 CMake 模板的选择见 `flashinfer/jit/recipe.py` 的 `_build_inputs`：recipe 声明了 `extra_build_files` 或 `task_type="aicpu"` 走 `csrc/cmake/operator/`，其余走 `csrc/cmake/op_package/`。
+
 源码模式发现 Python 声明；安装模式校验随包索引和源码身份，资源损坏不会静默切换到旁边的源码 checkout。缓存和 scratch 位于可写运行/构建目录，不向 site-packages 写产物。
+
+## 源码环境准备
+
+源码构建使用 Python `>=3.9`，前提是已激活装有匹配 Torch/TorchNPU 的环境并加载了 CANN 的 `set_env.sh`；Ascend C 编译另需 CANN 开发工具、CMake 和 C++17 编译器。各依赖的匹配版本见 [开始使用](getting-started.md#依赖版本)。
+
+```bash
+python -m pip install 'setuptools>=61,<81' wheel 'pytest>=8.3.2,<9'
+git submodule update --init --recursive
+export FLASHINFER_CATLASS_ROOT="$PWD/3rdparty/catlass"
+python -B -c 'import torch,torch_npu;print(torch.npu.is_available(),torch.npu.device_count())'
+```
+
+设备自检应返回 `True` 且设备数大于零；看不到设备先修环境，不要把 skip 当通过。CATLASS 由子模块固定在 v2.2.0，`FLASHINFER_CATLASS_ROOT` 可改指同一 commit 的外部 checkout。只做 Python 层开发时用 `FLASHINFER_AOT_ALL=0 python -m pip install -e .` 装成源码模式，原生二进制按需单独构建。
 
 ## 生成、冻结和构建
 
@@ -54,7 +71,7 @@ python -B -m flashinfer.aot --all --cache-dir build/aot-cache --output-dir build
 
 冻结与构建核验依赖根、固定 revision、头文件及环境身份。CATLASS 根通过 `FLASHINFER_CATLASS_ROOT` 或 AOT 的 `--dependency-root catlass=...` 指定；wheel 不携带完整 CATLASS 头树。通用动态依赖根为 `FLASHINFER_<NAME>_ROOT`。
 
-CATLASS 固定为 [v2.2.0](https://gitcode.com/cann/catlass/tree/v2.2.0)，commit `6c0a3242b2effd861ac91aab1999f2226b643614`。A2/A3 共用 arch22，与 A5/arch35 使用独立设备实现、Descriptor 和产物，公共 prefill 接口和 runner 相同；A3 真机数值未验证。编译与数值测试定义见 [多目标验收](../tests/packaging/test_catlass_targets_real.py)。交叉编译不等于目标设备运行通过。
+CATLASS 固定为 [v2.2.0](https://gitcode.com/cann/catlass/tree/v2.2.0)，commit `6c0a3242b2effd861ac91aab1999f2226b643614`。A2/A3 共用 arch22，与 A5/arch35 使用独立设备实现、Descriptor 和产物，公共 prefill 接口和 runner 相同；A3 真机数值未验证。编译与数值测试定义见 [test_single_prefill_catlass](../tests/operators/test_single_prefill_catlass.py)。交叉编译不等于目标设备运行通过。
 
 ## 原生产物与执行
 

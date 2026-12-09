@@ -1,14 +1,14 @@
-"""dispatcher：逐实现过滤 → 选择来源栈 → 选择栈内实现（T19A）。
+"""dispatcher：逐实现过滤 → 选择来源栈 → 选择栈内实现。
 
 要点：
-- 来源栈由 registry 提供；栈边界取其最优可用实现的既有 T7 排序键，
+- 来源栈由 registry 提供；栈边界取其最优可用实现的排序键（``_sort_key``），
   选栈后再在栈内按同一个键选实现，不增加无实测依据的排序规则；
-- 显式 ``backend=`` 只缩小候选集，不改变选择算法（§5.3.1）；
-- 显式 ``kernel_id=`` 直接锁定唯一实现，优先级最高（§3.2.2）；
+- 显式 ``backend=`` 只缩小候选集，不改变选择算法；
+- 显式 ``kernel_id=`` 直接锁定唯一实现，优先级最高；
 - 排序先查有效本地、再查随包发版的 tuning 记录，冠军须通过上述过滤；
   未命中落可配置的确定性阶梯：external > CANN/ACLNN > 自研 AOT
   > 自研 JIT/未声明 AOT > reference。这是默认策略，不代表实测排名；
-- 决策缓存（§5.3.2）：key 覆盖全部可影响决策的输入，含 registry
+- 决策缓存：key 覆盖全部可影响决策的输入，含 registry
   身份与注册计数——不同实例隔离，注册新 kernel 自动使旧决策缓存失效；
 - 同一 workload 下选择结果确定可复现，全部过滤原因可查询（explain_dispatch）。
 """
@@ -31,7 +31,7 @@ from .signature import InputSignature
 
 @dataclass(frozen=True)
 class CandidateReport:
-    """单个候选的过滤结论与逐条原因（§5.3 第 5 步，explain 的数据源）。"""
+    """单个候选的过滤结论与逐条原因，explain 的数据源。"""
 
     kernel_id: str
     backend: Backend
@@ -216,9 +216,9 @@ def dispatch(
     allow_reference: bool = False,
     registry: Optional[KernelRegistry] = None,
 ) -> DispatchDecision:
-    """按 §5.3 算法选择 kernel。结果确定、可复现、可解释。
+    """按模块开头描述的算法选择 kernel。结果确定、可复现、可解释。
 
-    ``backend=None`` 时取全局默认 ``FLASHINFER_NPU_BACKEND``（§13）。
+    ``backend=None`` 时取全局默认 ``FLASHINFER_NPU_BACKEND``。
     无可用 tuning 冠军时按 ``FLASHINFER_NPU_DISPATCH_ORDER`` 排序。
     """
     registry = registry or get_global_registry()
@@ -251,8 +251,8 @@ def _dispatch_uncached(
     registry: KernelRegistry,
     order: Tuple[str, ...],
 ) -> DispatchDecision:
-    # 显式 kernel_id：直接锁定唯一实现，backend 随之确定（§5.1）。
-    # capability 不满足时不静默换 kernel，抛错附原因（§12）。
+    # 显式 kernel_id：直接锁定唯一实现，backend 随之确定。
+    # capability 不满足时不静默换 kernel，抛错附原因。
     # 此覆盖分支按既有契约跳过 auto opt-in/JIT/排序；manifest select()
     # 没有 kernel_id 覆盖入口，backend= 仍走普通候选过滤。
     if kernel_id is not None:
@@ -303,26 +303,26 @@ def _dispatch_uncached(
     allow_custom = config.allow_custom_kernels()
     for descriptor in descriptors:
         reasons = []
-        # 1. backend policy 过滤（§5.3 第 1 步：policy 只是候选集过滤器）
+        # 1. backend policy 过滤：policy 只是候选集过滤器
         if policy != "auto" and descriptor.backend != policy:
             reasons.append("backend policy %s 排除" % policy.value)
         elif policy == "auto" and descriptor.backend == Backend.CUSTOM and not allow_custom:
-            reasons.append("自定义 kernel 默认不进 auto 候选池（需 FLASHINFER_NPU_ALLOW_CUSTOM_KERNELS，§10.5.2）")
-        # reference 拒绝进热路径（§12）：显式 backend='reference' 或
+            reasons.append("自定义 kernel 默认不进 auto 候选池（需 FLASHINFER_NPU_ALLOW_CUSTOM_KERNELS）")
+        # reference 拒绝进热路径：显式 backend='reference' 或
         # allow_reference=True 才放行
         if descriptor.backend == Backend.REFERENCE and not allow_reference and policy != Backend.REFERENCE:
             reasons.append("reference 需显式 opt-in（backend='reference' 或 allow_reference=True）")
         # 2/3. capability 过滤：完整 dtype、语义能力组合、layout/特化/规模
-        #      + 二进制（SoC/AI Core 数），M0 统一由 CapabilitySpec 承担
+        #      + 二进制（SoC/AI Core 数）统一由 CapabilitySpec 承担
         # manifest select() 另保留 KernelConstraints：整组 dtype/layout、
         # 设备 features/supported_dtypes、QuantSpec 与确定性要求。这里的
         # InputSignature/HardwareSignature 无完整对应字段，不反推 WorkloadSpec。
         reasons.extend(descriptor.capability.unsupported_reasons(signature, hardware))
         reasons.extend(descriptor.unsupported_target_reasons(hardware.soc_model))
         reasons.extend(descriptor.admission_reasons(signature))
-        # JIT 全局禁用（§13）：仅 AOT / CANN 可用
+        # JIT 全局禁用：仅 AOT / CANN 可用
         if descriptor.compile_mode == CompileMode.JIT and config.jit_disabled():
-            reasons.append("JIT 已禁用（FLASHINFER_NPU_JIT_DISABLE=1，§13）")
+            reasons.append("JIT 已禁用（FLASHINFER_NPU_JIT_DISABLE=1）")
         accepted = not reasons
         reports.append(CandidateReport(descriptor.kernel_id, descriptor.backend, accepted, tuple(reasons)))
         if accepted:
@@ -358,8 +358,8 @@ def _dispatch_uncached(
     evidence = resolution.record if resolution is not None else None
 
     # 第一级：一个来源只有在至少一个实现可用时才可选。栈的比较边界取
-    # 最优可用实现的 T7 键；不能用 Backend/静态栈 priority 替代，否则
-    # 同栈含 AOT/JIT 或部分配置被淘汰时会改变 T6/T7 的既有结果。
+    # 最优可用实现的排序键；不能用 Backend/静态栈 priority 替代，否则
+    # 同栈含 AOT/JIT 或部分配置被淘汰时会改变既有结果。
     frontiers = {stack_id: min(members, key=lambda d: _sort_key(d, order)) for stack_id, members in eligible.items()}
     selected_stack = (
         registry.stack_id_for(tuned.kernel_id)
@@ -367,7 +367,7 @@ def _dispatch_uncached(
         else min(frontiers, key=lambda stack_id: _sort_key(frontiers[stack_id], order))
     )
 
-    # 第二级：只在选中栈的可用实现中选择。T19A 复用现有的确定性规则，
+    # 第二级：只在选中栈的可用实现中选择，复用同一套确定性规则，
     # 不引入自动调优、性能采样或配置搜索协议。
     local_order = sorted(eligible[selected_stack], key=lambda d: _sort_key(d, order))
     champion = tuned if tuned is not None else local_order[0]
@@ -421,7 +421,7 @@ def _rank_description(descriptor: KernelDescriptor, order: Tuple[str, ...]) -> s
 
 
 def _rank_comparison(winner, other, order) -> str:
-    """指出既有 T7 键中首个决定胜负的分量，不把通过过滤等同于选中。"""
+    """指出排序键中首个决定胜负的分量，不把通过过滤等同于选中。"""
     a, b = _sort_key(winner, order), _sort_key(other, order)
     if a[0] != b[0]:
         return "tier %d < %d" % (a[0], b[0])
@@ -460,7 +460,7 @@ def _stack_reports(
                         if first.kernel_id == tuned_kernel_id
                         else "栈内唯一通过过滤的实现"
                         if len(eligible[stack.stack_id]) == 1
-                        else "栈内 T7 排序第一"
+                        else "栈内排序第一"
                     )
                 elif first.kernel_id == tuned_kernel_id:
                     detail = "栈内让位于通过过滤的 tuning 冠军 %s" % first.kernel_id
@@ -485,7 +485,7 @@ def _stack_reports(
                 ),
             )
             if stack.stack_id == selected_stack:
-                reasons += (("通过过滤的 tuning 冠军锁定此栈" if tuned_kernel_id else "栈间 T7 排序第一"),)
+                reasons += (("通过过滤的 tuning 冠军锁定此栈" if tuned_kernel_id else "栈间排序第一"),)
             elif tuned_kernel_id:
                 reasons += ("栈可用但未选中：让位于 tuning 冠军所在栈 %s" % selected_stack,)
             else:
@@ -563,7 +563,7 @@ def explain_dispatch(
     allow_reference: bool = False,
     registry: Optional[KernelRegistry] = None,
 ) -> str:
-    """打印完整决策链（§5.4.3 可解释性要求的落地）。"""
+    """打印完整决策链（可解释性要求的落地）。"""
     decision = dispatch(
         signature,
         hardware,

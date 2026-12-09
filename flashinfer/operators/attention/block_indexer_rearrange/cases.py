@@ -14,6 +14,11 @@ import math
 
 from .operator import MAX_BLOCK_COUNT, MAX_BLOCK_SIZE
 
+# One int32 output of rearranged indices. An index is either the right one or
+# the wrong one, so the comparison is exact; at atol == rtol == 0 the framework
+# also pins the output dtype, which an index tensor has to keep.
+TOLERANCES = ((0, 0),)
+
 CASE_PARAMETERS = (
     {
         # Source-test anchor: single batch, causal, bs=4, bc=512.
@@ -254,4 +259,4 @@ def sample(torch, torch_npu, **configuration):
         block_size=int(tensors["block_size"]),
         backend="ascendc",
     )
-    return args, options, (expected,)
+    return args, options, expected

@@ -1,4 +1,4 @@
-"""GEMM 系列：CANN fp8 GEMM 薄封装（torch_npu / aclnn 直通，§6.4）。
+"""GEMM 系列：CANN fp8 GEMM 薄封装（torch_npu / aclnn 直通）。
 
 两接口均为 950 代际 fp8 特性，走 ``torch_npu.npu_grouped_matmul`` 的
 fp8 输入路径（与 cann/moe.py 的 fp8 级联同源）：

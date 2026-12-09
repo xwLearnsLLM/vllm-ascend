@@ -19,12 +19,9 @@ from .attention import (
     build_framework_attention_corpus,
     build_attention_accuracy_corpus,
     framework_attention_coverage_policy,
-    load_attention_capability_manifest,
-    validate_attention_kernel_bindings,
 )
 from .attention.json_envelope import decode_attention_json
 from .config import format_config
-from .parity import load_packaged_manifest, validate_packaged_manifests
 from .runtime import CompileMode, SchemaError
 
 
@@ -32,12 +29,6 @@ def packaged_kernel_manifest_path() -> Path:
     from ._resources import resource_path
 
     return resource_path("kernels/registry.json")
-
-
-def packaged_attention_capability_manifest_path() -> Path:
-    from ._resources import resource_path
-
-    return resource_path("attention_capabilities.json")
 
 
 def _show_config(_args: argparse.Namespace) -> int:
@@ -49,25 +40,6 @@ def _selftest(_args: argparse.Namespace) -> int:
     from .selftest import run_selftest
 
     return run_selftest(kernel_ids=tuple(_args.kernel_id)) if _args.kernel_id else run_selftest()
-
-
-def _parity_report(args: argparse.Namespace) -> int:
-    manifest = load_packaged_manifest(args.scope)
-    print(manifest.report())
-    if args.require_complete and not manifest.is_complete:
-        return 1
-    return 0
-
-
-def _parity_check(args: argparse.Namespace) -> int:
-    try:
-        manifests = validate_packaged_manifests()
-    except (OSError, ValueError, KeyError, TypeError) as error:
-        print("parity check failed: %s" % error, file=sys.stderr)
-        return 2
-    print("\n\n".join(manifest.report() for manifest in manifests))
-    print("\nParity ledger integrity: passed")
-    return int(args.require_complete and not all(m.is_complete for m in manifests))
 
 
 def _list_kernels(args: argparse.Namespace) -> int:
@@ -95,8 +67,6 @@ def _list_kernels(args: argparse.Namespace) -> int:
     from .ascendc import ascendc_descriptors
 
     descriptors = ascendc_descriptors()
-    profiles = load_attention_capability_manifest(packaged_attention_capability_manifest_path())
-    validate_attention_kernel_bindings(profiles, descriptors)
     if not descriptors:
         print("No runnable kernels are registered.")
         return 0
@@ -112,25 +82,6 @@ def _list_kernels(args: argparse.Namespace) -> int:
                     if descriptor.artifact is not None
                     else ("aot (runtime discovery)" if descriptor.compile_mode == CompileMode.AOT else "reference")
                 ),
-            )
-        )
-    return 0
-
-
-def _attention_capabilities(_args: argparse.Namespace) -> int:
-    profiles = load_attention_capability_manifest(packaged_attention_capability_manifest_path())
-    if not profiles:
-        print("No Attention backend capability profiles are registered.")
-        return 0
-    for profile in profiles:
-        print(
-            "%s\t%s\t%s\t%s\t%d"
-            % (
-                profile.profile_id,
-                profile.backend.value,
-                profile.status.value,
-                profile.environment.soc_version,
-                len(profile.rules),
             )
         )
     return 0
@@ -278,39 +229,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="validate an explicit registered AOT kernel; repeat to select several",
     )
 
-    parity = subparsers.add_parser("parity-report", help="summarize FlashInfer API parity")
-    parity.add_argument(
-        "--scope",
-        choices=("attention", "all"),
-        default="attention",
-        help="API domain to report (default: attention)",
-    )
-    parity.add_argument(
-        "--require-complete",
-        action="store_true",
-        help="return non-zero unless stable API parity is complete",
-    )
-    parity.set_defaults(handler=_parity_report)
-
-    parity_check = subparsers.add_parser("parity-check", help="validate both pinned API ledgers and report coverage")
-    parity_check.add_argument(
-        "--require-complete",
-        action="store_true",
-        help="also require verified inventory and runnable stable API coverage",
-    )
-    parity_check.set_defaults(handler=_parity_check)
-
     kernels = subparsers.add_parser("list-kernels", help="list runtime-visible kernel descriptors")
     kernels.add_argument(
         "--all", action="store_true", help="show all globally registered backends, declared SoCs and graph capabilities"
     )
     kernels.set_defaults(handler=_list_kernels)
-
-    capabilities = subparsers.add_parser(
-        "attention-capabilities",
-        help="list evidence-bearing Attention backend capability profiles",
-    )
-    capabilities.set_defaults(handler=_attention_capabilities)
 
     replay = subparsers.add_parser("attention-replay", help="replay a versioned Host Attention trace")
     replay.add_argument("trace", help="path to an Attention trace JSON file")

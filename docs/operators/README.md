@@ -1,0 +1,64 @@
+# 算子文档索引
+
+本仓自己实现并提供数值验收的算子，每个算子一页。页内结构一致：产品支持情况、功能说明、函数原型、参数说明、输出说明、实现和数值验证。
+
+其余接口不在此列：透传 CANN 厂商算子、走 Triton 的 `norm.gemma_fused_add_rmsnorm`，以及只有 reference 声明、没有可在 NPU 上执行的生产实现的 `attention.decode` 和 `attention.prefill`。逐项支持范围见各族总览和 [后端矩阵](../backends/overview.md)。
+
+## 公共入口约定
+
+声明了导出的算子由框架在导入时装配成公共函数，同时装进 `flashinfer` 顶层和所在族模块（`flashinfer.attention`、`flashinfer.gemm`、`flashinfer.fused_moe`），两处是同一个对象；重名会直接报错，不会悄悄覆盖既有 API。
+
+函数签名就是算子 schema 的参数，末尾再追加三个仅关键字参数：
+
+| 参数 | 默认值 | 含义 |
+| --- | --- | --- |
+| `out` | `None` | 不传则由框架分配输出。传入时改调 `_out` 变体写进调用方的缓冲，须按该页 `输出说明` 的顺序给齐每个输出；只有一个输出时可以直接给一个 Tensor |
+| `backend` | `None` | 指定后端，接受字符串或 `Backend` 枚举；不传按 [后端路由](../concepts/backend-routing.md) 选择 |
+| `kernel_id` | `None` | 指定具体 kernel，取值见该页 `实现` 表 |
+
+`mla_prolog`、`single_prefill_catlass`、`matmul`、`matmul_bias_silu` 不走这条装配路径，保留各自手写的入口，签名以所在页的 `函数原型` 为准。
+
+装配逻辑在 [`flashinfer/operators/runtime.py`](../../flashinfer/operators/runtime.py) 的 `public_function`。
+
+## Attention
+
+| 算子 | SoC | 说明 |
+| --- | --- | --- |
+| [`sparse_flash_attention`](attention/sparse_flash_attention.md) | A2、A3 | MLA 稀疏注意力，可选 RoPE 与分页 KV |
+| [`quant_flash_attn`](attention/quant_flash_attn.md) | A5、A2、A3 | C4A4 / INT8 分页量化注意力主算子 |
+| [`quant_flash_attn_metadata`](attention/quant_flash_attn_metadata.md) | A5、A2、A3 | 为主算子生成设备侧调度表 |
+| [`single_prefill_catlass`](attention/single_prefill_catlass.md) | A5、A2、A3 | 单请求稠密 prefill，CATLASS 实现 |
+| [`mla_prolog`](attention/mla_prolog.md) | A3 | DS4.1 MLA prolog 融合，含 KV cache 原地更新 |
+| [`dsa_sparse_prolog`](attention/dsa_sparse_prolog.md) | A2、A3 | DSA 稀疏注意力 prolog 投影与 RMSNorm |
+| [`index_region_score`](attention/index_region_score.md) | A5 | 按 region 打分并选 top-k |
+| [`block_indexer_rearrange`](attention/block_indexer_rearrange.md) | A2、A3 | TND 块级 TopK 索引展开 |
+| [`permute_qkv`](attention/permute_qkv.md) | A2、A3 | 按组重排并拼接 Q/K/V 头 |
+| [`unpermute_qkv`](attention/unpermute_qkv.md) | A2、A3 | 从打包头还原 Q/K/V |
+
+## GEMM
+
+| 算子 | SoC | 说明 |
+| --- | --- | --- |
+| [`matmul`](gemm/matmul.md) | A5 | 稠密矩阵乘，三后端共享同一契约 |
+| [`matmul_bias_silu`](gemm/matmul_bias_silu.md) | A5 | 矩阵乘 + bias + SiLU |
+| [`grouped_matmul_k_dim`](gemm/grouped_matmul_k_dim.md) | A2、A3 | 沿共享 K 轴的分组矩阵乘 |
+| [`grouped_matmul_swiglu_quant`](gemm/grouped_matmul_swiglu_quant.md) | A2、A3 | 分组整数 GEMM + 反量化 + SwiGLU + INT8 量化 |
+| [`gmm_local_exp`](gemm/gmm_local_exp.md) | A2、A3 | 本地专家分组矩阵乘，非本地行保留原值 |
+| [`gmm_local_exp_with_zero`](gemm/gmm_local_exp_with_zero.md) | A2、A3 | 本地专家分组矩阵乘，非本地行清零 |
+
+## MoE
+
+| 算子 | SoC | 说明 |
+| --- | --- | --- |
+| [`histogram`](fused_moe/histogram.md) | A2、A3 | 统计每个专家的 token 数 |
+| [`merge_chunk2`](fused_moe/merge_chunk2.md) | A2、A3 | 按专家合并两路特征并累加计数 |
+
+## 族总览
+
+下面三页只讲路由层：同族接口分别落到哪个后端、支持域到哪里为止，不重复单算子的参数细节。
+
+| 页面 | 覆盖 |
+| --- | --- |
+| [Attention 接口与实现范围](attention.md) | single/batch CANN 路线、CATLASS 与 arch22 的分工 |
+| [GEMM、量化融合与 MoE](gemm.md) | 相近矩阵接口的区别与 MoE 组合接口 |
+| [其他 Tensor 算子](tensor-ops.md) | 逐元素与归约类接口的参数与路由 |

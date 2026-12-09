@@ -14,7 +14,7 @@
 #
 # Upstream reference: flashinfer-ai/flashinfer at 2895577720741ddfedff118202c89584996b8875
 # Source: flashinfer/sampling.py
-# Adapted for the Ascend backend; see THIRD_PARTY_NOTICES.md.
+# Adapted for the Ascend backend.
 
 """FlashInfer sampling frontends; implementations are selected by the registry."""
 

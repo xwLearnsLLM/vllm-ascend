@@ -4,11 +4,11 @@
 
 ## 当前范围
 
-源码全局只有 `cann/attention/single_decode_fia_v1` 声明 `needs_param_update`；其余默认实现均声明 `not_capturable`。运行 `python -m flashinfer list-kernels --all` 可查看当前每个实现的图能力。类名带 CUDAGraph、FakeTensor 或“固定尺寸”不构成图证据。
+源码全局有两处非 `not_capturable` 的声明：`cann/attention/single_decode_fia_v1` 为 `needs_param_update`，`attention.quant_flash_attn` 与 `attention.quant_flash_attn_metadata` 的六个 Ascend C 实现（Ascend950、Ascend910B、Ascend910C 各一个）为 `capture_safe`；其余默认实现均声明 `not_capturable`。运行 `python -m flashinfer list-kernels --all` 可查看当前每个实现的图能力。类名带 CUDAGraph、FakeTensor 或“固定尺寸”不构成图证据。
 
 该 single-decode 声明限定 Ascend950、BSND `.out`、固定 workspace/out、无 mask；query 为 `[1,1,8,64]`，K/V 为 `[1,1024,2,64]`、FP16/BF16、8/2 heads、scale=0.125、返回 LSE。更新的逻辑 KV 长度是长度为 1 的 host list，元素范围 1..1024。
 
-这不是通用 single/batch/paged 动态图支持；公共入口是否能提供该声明所需资源也要核对。真实证据入口是 [图验证测试](../tests/framework/test_single_decode_graph_real.py)，完整模型与其他输入不能由此推断。
+这不是通用 single/batch/paged 动态图支持；公共入口是否能提供该声明所需资源也要核对。目前仓内没有任何实现声明 `graph_replay`，也没有对应的真机证据用例，完整模型与其他输入更不能由此推断。
 
 公共 `flashinfer.decode.SingleDecodeWithKVCacheWrapper` 在捕获外执行 `plan()`、`warmup()`，在调用方 capture 内执行 `recording(graph)` 与恰好一次 `run()`。一张图只绑定一个此类 wrapper；每次重放均调用 `before_replay(kv_seq_len, stream=...)` 后再调用 wrapper 的 `replay()`，不能绕过更新检查直接重放底层图。捕获后不能再次 `plan()` 或替换固定资源。通用 prepared、多 wrapper 协调和动态 batch 图仍是 [设计目标](features/wrapper-and-aclgraph-design.md)。
 

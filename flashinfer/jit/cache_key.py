@@ -2,8 +2,8 @@
 
 key = sha256( 输入签名 × 硬件签名 × 工具链指纹 )。
 host 环境无工具链时对应项为 ``"none"``——key 依然稳定，
-满足 §14.1 单测要求（相同输入必同 key，任一组成变化必不同 key）。
-T18B 的磁盘缓存使用 JitSpec.fingerprint，覆盖 kernel/source/options 等维度。
+相同输入必同 key，任一组成变化必不同 key。
+磁盘缓存使用 JitSpec.fingerprint，覆盖 kernel/source/options 等维度。
 """
 
 from __future__ import annotations

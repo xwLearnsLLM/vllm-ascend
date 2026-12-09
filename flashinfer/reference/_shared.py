@@ -1,8 +1,7 @@
-"""reference backend：高精度参考实现（§5.2）。
+"""reference backend：高精度参考实现。
 
-定位：correctness 基线与调试对照，**默认不进生产热路径**——
-参与 dispatch 需显式 opt-in（§12）。M0 阶段只提供朴素 attention
-参考实现，正确性细节随 M1 起逐步完善。
+定位：correctness 基线与调试对照，默认不进生产热路径，
+参与 dispatch 需显式 opt-in。
 """
 
 from __future__ import annotations

@@ -69,7 +69,7 @@ class ReplayParameterUpdates:
 
 
 def maximum_workspace_size(wrapper, *plan_args, **plan_kwargs):
-    """T10 read-only maximum byte query, using wrapper.workspace_size inputs.
+    """Read-only maximum byte query, using wrapper.workspace_size inputs.
 
     Returns (float_workspace_bytes, int_workspace_bytes). This does not enable
     graph mode, set use_max_workspace, publish a plan, or allocate persistent

@@ -63,10 +63,7 @@ def pytest_runtestloop(session):
     if (
         session.testsfailed
         or session.config.option.collectonly
-        or not any(
-            "aot_runtime" in item.fixturenames or item.get_closest_marker("operator_aot") is not None
-            for item in session.items
-        )
+        or not any("aot_runtime" in item.fixturenames for item in session.items)
     ):
         return
     from flashinfer.ascendc import load_contract
@@ -113,16 +110,72 @@ def aot_runtime(local_aot_release, monkeypatch):
     monkeypatch.setenv("FLASHINFER_NPU_TUNING_DB", "")
 
 
-@pytest.fixture(
-    params=[
-        "cann",
-        pytest.param(
-            "ascendc", marks=[pytest.mark.real_compile, pytest.mark.requires_soc("Ascend950"), pytest.mark.operator_aot]
-        ),
-        pytest.param("triton", marks=[pytest.mark.real_compile, pytest.mark.requires_soc("Ascend950")]),
-    ]
-)
-def matmul_backend(request):
-    if request.param == "ascendc":
-        request.getfixturevalue("aot_runtime")
-    return request.param
+def public_cases(op):
+    """pytest params for one operator: every declared case of every implementation.
+
+    ``aot_params`` already carries each implementation's ``requires_soc`` and
+    ``real_compile`` marks, so a per-operator script inherits its own hardware
+    gating without restating it. The case list comes from the author's
+    ``cases.py``; an implementation may narrow it through ``parameters_for``.
+    """
+    from flashinfer.operators.catalog import cases_module
+    from flashinfer.operators.pytest_support import aot_params
+    from flashinfer.operators.testing import case_parameters
+
+    params = []
+    for param in aot_params(op):
+        (impl,) = param.values
+        for index, configuration in enumerate(case_parameters(cases_module(op), impl.kernel_id)):
+            params.append(pytest.param(configuration, marks=param.marks, id=f"{param.id}-case{index}"))
+    if not params:
+        raise AssertionError("no declared implementation or numerical case for " + op)
+    return params
+
+
+def check_public_case(npu_runtime, op, configuration):
+    """Call the exported public entry and compare every output to the golden.
+
+    The call is the default route, not a pinned kernel id: that is the path a
+    caller actually takes. Tolerances are the author's, per output and
+    optionally per case; ``atol == rtol == 0`` additionally demands the exact
+    dtype, and a typed public call must hand back ND storage.
+    """
+    from importlib import import_module
+
+    import flashinfer
+    from flashinfer.operators.catalog import cases_module, definition
+    from flashinfer.operators.testing import (
+        case_output_count,
+        case_tolerances,
+        comparison_values,
+        is_void_mutation,
+        run_void_mutation,
+    )
+
+    torch, torch_npu = npu_runtime
+    operator = definition(op)
+    if operator.public_entry:
+        module, name = operator.public_entry.split(":")
+        call = getattr(flashinfer, name, getattr(import_module(module), name))
+    else:
+        call = getattr(flashinfer, operator.name)
+    cases = cases_module(op)
+    args, options, expected = cases.sample(torch, torch_npu, **configuration)
+    if is_void_mutation(operator, cases):
+        run_void_mutation(torch, call, cases, args, options, expected)
+        return
+    count = case_output_count(operator, cases, configuration)
+    actual = call(*args, **options)
+    tolerances = case_tolerances(cases, configuration)[:count]
+    if count == 1:
+        actual, expected = (actual,), (expected,)
+    else:
+        actual, expected = tuple(actual)[:count], tuple(expected)[:count]
+    assert len(actual) == len(expected) == len(tolerances)
+    for index, (output, golden, (atol, rtol)) in enumerate(zip(actual, expected, tolerances)):
+        if operator.schema:
+            assert torch_npu.get_npu_format(output) == 2  # Typed public calls allocate ND outputs.
+        if atol == rtol == 0:
+            assert output.dtype == golden.dtype
+        output, golden = comparison_values(cases, index, output, golden)
+        torch.testing.assert_close(output, golden, atol=atol, rtol=rtol)

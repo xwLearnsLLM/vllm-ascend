@@ -1,7 +1,8 @@
-"""Run an explicit regression scope once and retain logs, counts and real exit status.
+"""Run the operator suite once and retain logs, counts and the real exit status.
 
-quick: all tests without real_compile; this is not a CPU-only or full result.
-compile: real_compile tests only. full: the entire suite, including real_compile.
+Every test builds or loads real artifacts on a real device, so there is no
+cheaper scope left to select. A run that skips a test or selects none is
+reported as a failure: green has to mean the operators actually ran.
 """
 
 import argparse
@@ -16,9 +17,6 @@ import time
 import xml.etree.ElementTree as ET
 
 
-SCOPES = {"quick": "not real_compile", "compile": "real_compile", "full": None}
-
-
 def junit_counts(path):
     root = ET.parse(path).getroot()
     suites = [root] if root.tag == "testsuite" else list(root.findall("testsuite"))
@@ -31,7 +29,6 @@ def junit_counts(path):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--profile", choices=SCOPES, default="quick")
     parser.add_argument(
         "--soc",
         default="auto",
@@ -59,22 +56,17 @@ def main(argv=None):
     ]
     if args.k:
         command.extend(["-k", args.k])
-    if SCOPES[args.profile]:
-        command.extend(["-m", SCOPES[args.profile]])
     (logs / "command.json").write_text(
-        json.dumps({"profile": args.profile, "soc": args.soc, "command": command, "cwd": str(root)}, indent=2) + "\n"
+        json.dumps({"soc": args.soc, "command": command, "cwd": str(root)}, indent=2) + "\n"
     )
     if device := os.environ.get("FLASHINFER_TEST_NPU_DEVICE"):
         (logs / "device.json").write_text(json.dumps({"npu_device": device}, indent=2) + "\n")
-    print("profile=" + args.profile + "; log=" + str(logs / "pytest.log"), flush=True)
-    if args.profile == "quick":
-        print("Scope: real_compile is deselected; this run does not establish compiler or full coverage.", flush=True)
+    print("log=" + str(logs / "pytest.log"), flush=True)
     started = time.monotonic()
     with (logs / "pytest.log").open("w") as output:
         result = subprocess.run(command, cwd=root, stdout=output, stderr=subprocess.STDOUT, check=False)
     (logs / "pytest.exit").write_text(str(result.returncode) + "\n")
     summary = {
-        "profile": args.profile,
         "soc": args.soc,
         "pytest_returncode": result.returncode,
         "elapsed_seconds": round(time.monotonic() - started, 3),

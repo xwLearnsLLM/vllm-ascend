@@ -3,13 +3,13 @@ requires = ["setuptools>=61", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "flashinfer"
+name = "flashinfer-ascend"
 version = "0.1.0.dev0"
-description = "FlashInfer-style inference kernel library for Ascend NPU"
+description = "FlashInfer-Ascend: FlashInfer-style inference kernel library for Ascend NPU"
 readme = "README.md"
 license = {file = "LICENSE"}
 requires-python = ">=3.9"
-authors = [{name = "FlashInfer Contributors"}]
+authors = [{name = "FlashInfer-Ascend Contributors"}]
 classifiers = [
   "Development Status :: 2 - Pre-Alpha",
   "Programming Language :: Python :: 3",
@@ -21,7 +21,7 @@ classifiers = [
 catlass-dsl = ["ascend-catlass-dsl==2.2.1"]
 
 [tool.setuptools]
-license-files = ["LICENSE", "LICENSES/*.txt", "THIRD_PARTY_NOTICES.md"]
+license-files = ["LICENSE", "LICENSES/*.txt"]
 
 [tool.setuptools.packages.find]
 include = ["flashinfer*"]
@@ -34,5 +34,4 @@ testpaths = ["tests"]
 markers = [
   "real_compile: invokes a real compiler or builds/loads real compiled artifacts on disk (including JIT compilation on cache misses)",
   "requires_soc(*models): device execution validated only for the listed canonical SoC targets",
-  "operator_aot: prepare local operator packages before a fixture requests aot_runtime indirectly",
 ]

@@ -18,7 +18,7 @@
 
 Norm 和部分 RoPE 接口新增 backend/kernel_id 关键词；Activation、Sampling、page、merge_states 保留上游签名，通过读取全局默认选择。不要给不接受这些参数的接口补 kwargs。
 
-PDL 的关闭仅限硬件启动能力，不允许静默丢弃 mask、scale、位置或量化计算语义。upstream backend 值与本仓 backend 值不自动同义，参见 [兼容说明](../upstream-compatibility.md)。
+PDL 的关闭仅限硬件启动能力，不允许静默丢弃 mask、scale、位置或量化计算语义。upstream backend 值与本仓 backend 值不自动同义：本仓的取值范围以 [后端路由](../concepts/backend-routing.md) 为准。
 
 Reference 需显式选择；它用于独立数值对照，不是目标后端运行失败时的隐式重算。部分门面的输出分配时机和前置校验与通用 schema 路径不同，参见 [路由边界](../concepts/backend-routing.md)。
 

@@ -1,4 +1,4 @@
-"""配置项（设计文档 §13）：全部经环境变量读取。
+"""配置项：全部经环境变量读取。
 
 每次调用直读 ``os.environ``，相同的调度顺序复用解析结果。测试可通过
 ``monkeypatch.setenv`` 即时改变行为。
@@ -35,7 +35,7 @@ def jit_cache_size() -> int:
 
 
 def dispatch_cache_disabled() -> bool:
-    """禁用 dispatch 决策缓存（§5.3.2）。"""
+    """禁用 dispatch 决策缓存。"""
     return os.environ.get("FLASHINFER_NPU_DISABLE_DISPATCH_CACHE", "0") == "1"
 
 
@@ -76,7 +76,7 @@ def _parse_dispatch_order(raw: str) -> tuple[str, ...]:
 
 
 def allow_custom_kernels() -> bool:
-    """允许自定义 kernel 参与 auto 竞争（§10.5.2）。
+    """允许自定义 kernel 参与 auto 竞争。
 
     只影响 auto 候选池；显式 ``kernel_id=`` 指定永远可用。
     """
@@ -84,12 +84,12 @@ def allow_custom_kernels() -> bool:
 
 
 def tuning_dir() -> str:
-    """本地 tuning database 目录（§9，进阶特性）。"""
+    """本地 tuning database 目录（进阶特性）。"""
     return os.environ.get("FLASHINFER_NPU_TUNING_DIR", os.path.join(cache_dir(), "tuning"))
 
 
 def online_tuning_enabled() -> bool:
-    """在线探索 tuning 开关（§9.4，进阶特性，默认关闭）。"""
+    """在线探索 tuning 开关（进阶特性，默认关闭）。"""
     return os.environ.get("FLASHINFER_NPU_ONLINE_TUNING", "0") == "1"
 
 

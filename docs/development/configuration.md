@@ -2,6 +2,8 @@
 
 面向集成者和开发者：本页区分运行期选择、构建期交付和诊断命令，说明哪些配置真正进入执行路径。
 
+**本页是全部环境变量与 CLI 的唯一出处。** 其他文档讲解流程时会提到变量名，但不重复列出默认值、取值范围和作用域。
+
 ## 运行期配置
 
 | 名称 | 默认或作用 | 限制 |
@@ -27,10 +29,11 @@
 | 名称 | 作用 |
 | --- | --- |
 | `FLASHINFER_AOT_ALL` | 默认构建本地芯片的完整生产集合，一个芯片一个包；0 为源码模式，1 显式启用 |
-| `FLASHINFER_AOT_CONFIG` | 选择生产 recipe/implementation，收集交付分组内对应的全部已声明变体 |
+| `FLASHINFER_AOT_CONFIG` | 选择生产 recipe/implementation，收集本芯片对应的全部已声明变体 |
 | `FLASHINFER_AOT_PREBUILT` | 收集并验证已有发布产物和原生桥 |
 | `FLASHINFER_AOT_SOCS` | 显式选择 Ascend910B、Ascend910C 或 Ascend950，各自独立出包；也接受 a2/a3/a5；不探测设备、不扩大能力 |
 | `FLASHINFER_AOT_CACHE_DIR` | AOT 构建缓存 |
+| `FLASHINFER_NPU_BUILD_JOBS` | 覆盖每个算子包的 CMake 编译任务数；未设置时按进程实际可用 CPU 推导（`sched_getaffinity`，非主机总核数）。必须为正整数，否则 SchemaError |
 | `FLASHINFER_CATLASS_ROOT` | 固定 revision 的外部 CATLASS checkout |
 | `FLASHINFER_<NAME>_ROOT` | 通用依赖根；AOT CLI 也支持 --dependency-root |
 | `ASCEND_HOME_PATH` | CANN 工具链与运行栈根目录 |
@@ -58,13 +61,11 @@ ALL、CONFIG、PREBUILT 互斥。原生构建与安装要求见 [编译交付](.
 | `python -m flashinfer` | `show-config` | 显示 config 暴露的配置子集 |
 | 同上 | `list-kernels [--all]` | 默认列出原生生产声明，`--all` 查询全部已登记后端及声明 SoC |
 | 同上 | `selftest --kernel-id ...` | 安装包 AOT 自检，ID 可重复 |
-| 同上 | `parity-report --scope all`、`parity-check` | 读取/校验版本化 API 台账，不执行目标算子 |
-| 同上 | `attention-capabilities` | 查看 AttentionPlan profile 目录，不等于全局 CANN 支持表 |
 | 同上 | `attention-replay`、`attention-coverage`、`attention-corpus` | Host trace/corpus 工具 |
 | 同上 | `attention-accuracy`、`attention-accuracy-corpus`、`attention-protocol-validate` | Host 数值/协议资料检查，不是 NPU 后端验收 |
 | `python -m flashinfer.operators` | `generate`、`check`、`build` | 类型化声明生成、检查与 AOT 构建 |
 | `python -m flashinfer.aot` | `--freeze`、`--all`、`--kernel-id`、`--config` | 冻结、选择和发布原生编译单元 |
-| `python -m flashinfer.aot.wheels` | 重复 `--soc`、`--output-dir` | 按 910B（A2/A3）和 950（A5）分组出包，B/C 请求去重 |
+| `python -m flashinfer.aot.wheels` | 重复 `--soc`、`--output-dir` | 按 A2、A3、A5 各自出包；同一芯片重复请求报错 |
 | `python -m flashinfer.aclnn.build` | `--output-dir` | 构建统一原生桥 |
 | `python -m flashinfer.operators.testing` | 算子名 + `matrix/one/missing/corrupt/installed` | 通用数值及交付验收 |
 

@@ -599,7 +599,7 @@ class PublicBatchWrapper(HostBatchReferenceWrapper):
             raise AttentionStateError("fixed graph workspace address/shape/dtype/device cannot change")
 
     def _prepare_native_workspace(self, candidate):
-        """Bind requirements through T9's existing caller-owned workspace contract."""
+        """Bind requirements through the existing caller-owned workspace contract."""
         if not self._native_workspace_query_only and not (self.is_graph_enabled and self._use_max_workspace):
             return self._workspace_contract.bind_plan(candidate.generation), None
         if not self._native_workspace_query_only:
@@ -622,7 +622,8 @@ class PublicBatchWrapper(HostBatchReferenceWrapper):
                 else metadata.kv_lengths
             )
         # The vendor maximum covers changing KV sequence lengths. Re-query on
-        # other changes allowed by T9, without freezing any additional dimension
+        # other changes the workspace contract allows, without freezing any
+        # additional dimension
         # or replacing storage. LSE on/off and all requests share one byte buffer.
         key = (
             spec.q_dtype,
@@ -747,7 +748,7 @@ class PublicBatchWrapper(HostBatchReferenceWrapper):
                 )
             ]
             if self.is_graph_enabled and values.get("lse_layout", "NH") == "HN":
-                raise NotImplementedError("HN LSE graph resources are not bound yet (T9)")
+                raise NotImplementedError("HN LSE graph resources are not bound yet")
             result = self._execute_reference(
                 q,
                 kv_data,

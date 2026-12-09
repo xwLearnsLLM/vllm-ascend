@@ -1,63 +1,127 @@
-# 测试组织与运行
+# 测试目录说明
 
-测试覆盖算子数值正确性、框架行为和构建交付三个层面。算子用例通过公开 API 与独立参考结果比较，共享 fixture 统一管理设备、内部格式和 AOT 产物准备。
+本页讲这个目录怎么组织、怎么跑。验收口径和发布规则见 [测试与支持声明](../docs/development/testing.md)。
 
-| 目录 | 职责 |
+## 测什么，不测什么
+
+只测一件事：**算子数值正确性**。一个算子一个脚本，走公开 API 调用，和作者写在 `cases.py` 里的独立 CPU 参考按作者容差逐输出比对。
+
+API/元数据校验、路由选择、编译与缓存、AOT 打包、安装、图捕获、性能都**没有**自动化用例。测试全绿不代表这些面有证据。
+
+## 目录
+
+| 路径 | 职责 |
 | --- | --- |
-| `operators/` | 算子数值、dtype/shape/量化组合、必要的 out/inplace 结果检查 |
-| `framework/` | 路由与能力、公共接口契约、计划生命周期、JIT/缓存/图/调优协议 |
-| `packaging/` | AOT/ACLNN 产物、损坏与缺包拒绝、wheel/sdist 与安装后验证 |
-| `support/` | 共享测试辅助、独立参考脚本，以及需要进程隔离的交付验证 |
-| `framework/data/production_capabilities.json` | 独立冻结的能力基线，防止既有支持范围意外变化 |
+| `conftest.py` | 按芯片挑用例、选设备、隔离路由缓存。导入时不碰 Torch 和 NPU，所以没有卡也能 collect |
+| `operators/conftest.py` | 设备 fixture、本机芯片的 AOT 产物准备、共享比对逻辑 |
+| `operators/test_<算子>.py` | 一个算子：全部已声明实现 × 各自的全部用例 |
 
-CATLASS 独立参考脚本位于 `support/catlass_golden.py`，按原始源码 SHA256 校验。打包测试使用当前 v2 声明，能力基线由框架测试维护。
+`conftest.py` 决定**哪些用例跑**，`operators/conftest.py` 决定**怎么跑**。
 
-新增实现的独立预期放在 `inventory/<op>.py`，`production_inventory.py` 汇总这些记录和冻结基线。`framework/test_replay_param_*.py` 是图参数更新的协议与真机测试入口，其路径同时用于图能力声明和证据审计。
+## 一个脚本长什么样
 
-pytest 自动加载 `tests/conftest.py`，在其中选择 SoC 和设备、隔离路由缓存并提供共享测试夹具。独立设备进程从 `FLASHINFER_TEST_NPU_DEVICE` 读取同一设备索引。`operators/conftest.py` 将设备、格式及 AOT 准备限定在算子精度测试范围。`framework/test_replay_param_runtime.py` 检查图参数更新的状态、资源与异常清理；`framework/test_replay_param_npu.py` 在声明匹配的 A5 设备上验证实际 capture/update/replay 与 eager 结果。
-
-## 算子精度
-
-`operators/test_declared_implementations.py` 按已声明的 SoC 选择本机实现。以稀疏 Attention 的公开入口为例：
+各脚本形状完全一致，只有 `OP` 不同：
 
 ```python
-args, options, expected = cases.sample(torch, torch_npu, **configuration)
-actual = flashinfer.sparse_flash_attention(*args, **options)
-for value, reference, (atol, rtol) in zip(actual, expected, cases.TOLERANCES):
-    torch.testing.assert_close(value.cpu().double(), reference.double(), atol=atol, rtol=rtol)
+OP = "gemm.matmul"
+
+
+@pytest.mark.parametrize("configuration", public_cases(OP))
+def test_numerical_acceptance(npu_runtime, aot_runtime, configuration):
+    check_public_case(npu_runtime, OP, configuration)
 ```
 
-输入、独立 CPU 参考计算与容差位于对应算子的 `cases.py`。精度阈值按算子和 dtype 维护，构建准备位于 `operators/conftest.py`，自动设备包构建选择本机 SoC 的生产 AOT 实现。
+两个辅助函数都在 `operators/conftest.py`：
 
-设备 fixture 为 NZ 样例启用内部格式，并在用例结束后恢复配置；GMM 显式校验输入的 ND/NZ 格式。wheel 安装来源通过独立虚拟环境中的导入路径断言验证。
+- **`public_cases(OP)` 负责展开参数。** 从 `aot_params(OP)` 取该算子已声明的 Ascend C 实现（`aot_params` 按 `backend="ascendc"` 过滤，同 op 的 CANN/Triton/`catlass_dsl` 记录不展开），每个实现再乘以它自己的用例集。实现自带的 `requires_soc` / `real_compile` 标记随参数一起带下来——所以脚本里不写任何硬件门控，加实现不用改脚本。
+- **`check_public_case(...)` 负责比对。** 调公开默认路由而不是钉死 kernel id，因为那才是调用方实际走的路径。逐输出比；`atol == rtol == 0` 时额外要求 dtype 精确一致；带 schema 的公开调用还要求输出是 ND 存储。
 
-`packaging/` 独立验证多进程隔离、禁编译执行、冷缓存、队列策略及安装来源等交付契约。
+## 用例和容差写在哪
 
-## 编译后复用产物
+都在 `flashinfer/operators/<domain>/<算子>/cases.py`，由算子作者维护，测试目录里不放输入数据和参考实现。
 
-环境准备、指定算子编译和原生桥构建见 [原生算子构建流程](../README.md#原生算子编译与精度验证)。已有 `build/sfa-aot/` 与 `build/aclnn/` 时，在仓库根目录执行：
+必须提供：
+
+| 名字 | 含义 |
+| --- | --- |
+| `CASE_PARAMETERS` | 配置字典的序列，一条一个用例 |
+| `TOLERANCES` | `(atol, rtol)` 的序列，一个输出一条 |
+| `sample(torch, torch_npu, **配置)` | 返回 `(args, options, expected)`。**单输出返回裸张量，多输出返回序列** |
+
+可选钩子：
+
+| 名字 | 用途 |
+| --- | --- |
+| `parameters_for(kernel_id)` | 某个实现只支持部分输入时，收窄它的用例集 |
+| `tolerances(配置)` | 容差随用例变 |
+| `output_count(配置)` | 输出个数随用例变 |
+| `comparison_mask(输出序号, 参考)` | 只比对有效区域 |
+| `verify_mutation(...)` | 原地改写、无返回值的算子，用它代替逐输出比对 |
+
+## 怎么跑
+
+```bash
+python -B -m pytest -p no:cacheprovider -q tests
+```
+
+默认只跑本机芯片的实现，其余芯片的用例**deselect 而不是 skip**——它们是未验证，不是通过，条数在终端摘要里打出来。
+
+| 开关 | 作用 |
+| --- | --- |
+| `--soc auto`（默认） | 本机芯片 |
+| `--soc A2` / `A3` / `A5` | 指定 Ascend910B / Ascend910C / Ascend950；和本机不符直接报错，不会假跑 |
+| `--soc all` | 不按芯片过滤 |
+| `--collect-only --soc A5` | 在任意机器上查看另一块芯片会选中哪些用例 |
+
+| 环境变量 | 作用 |
+| --- | --- |
+| `FLASHINFER_TEST_NPU_DEVICE` | 指定设备序号 |
+| `FLASHINFER_OPERATOR_TEST_RELEASE` | 指向已有 AOT 产物，跳过首次构建 |
+| `FLASHINFER_OPERATOR_TEST_ADAPTER` | 指向已有 ACLNN 桥 |
+| `FLASHINFER_AOT_CACHE_DIR` | 复用编译缓存 |
+
+首次运行会为本机芯片构建全部生产 AOT 包，耗时取决于算子数量。带日志和 JUnit 的回归入口是 `python -B tools/run_regression.py`。
+
+### 用已有产物跑
+
+已经构建过产物和桥时，用上面表里的变量指过去，可以跳过首次构建。以 A2 的 `sparse_flash_attention` 为例：
 
 ```bash
 FLASHINFER_OPERATOR_TEST_RELEASE="$PWD/build/sfa-aot" \
 FLASHINFER_OPERATOR_TEST_ADAPTER="$PWD/build/aclnn" \
-python -B tools/run_regression.py --profile full -k sparse_flash_attention tests/operators/test_declared_implementations.py
+python -B tools/run_regression.py -k sparse_flash_attention tests/operators/test_sparse_flash_attention.py
 ```
 
-`FLASHINFER_OPERATOR_TEST_RELEASE` 指向设备包导出根目录，`FLASHINFER_OPERATOR_TEST_ADAPTER` 指向包含 `libflashinfer_aclnn.so` 和 `manifest.json` 的原生桥目录。指定两者后公共 fixture 复用产物，设置运行时搜索路径并禁止 JIT。未指定的部分由 fixture 自动构建；自动设备包构建选择本机 SoC 的全部生产 AOT 实现。
-
-SFA 子集产物对应按算子名选择的用例；运行整个 `tests/operators/` 需提供当前 SoC 所需的完整产物，或省略复用变量由 fixture 准备。SFA/GMM 精度测试标记为 `real_compile`，使用 `full` 或 `compile` 档；回归入口按本机芯片选择范围并报告其他目标的未执行数量。wheel 安装后使用 `python -B -m flashinfer selftest` 验证，运行位置与导入核对见 [安装产物验证](../README.md#wheel-构建与安装验证)。
-
-## 运行范围
+多个算子可以共用一个产物目录和同一个桥。下面在 A2 上一次编译三个算子；A3 把 `soc` 换成 `Ascend910C`，在对应设备上跑同一组测试：
 
 ```bash
-python -B tools/run_regression.py --profile quick
-python -B tools/run_regression.py --profile full
-python -B tools/run_regression.py --profile full tests/operators
-python -B -m pytest -p no:cacheprovider --collect-only --soc all
+soc=Ascend910B
+python -B -m flashinfer.operators build \
+  --kernel-id "ascendc/attention/unpermute_qkv/native/$soc" \
+  --kernel-id "ascendc/fused_moe/histogram/native/$soc" \
+  --kernel-id "ascendc/fused_moe/merge_chunk2/native/$soc" \
+  --cache-dir build/aot-cache --output-dir "build/qkv-moe-$soc"
+FLASHINFER_OPERATOR_TEST_RELEASE="$PWD/build/qkv-moe-$soc" \
+FLASHINFER_OPERATOR_TEST_ADAPTER="$PWD/build/aclnn" \
+python -B tools/run_regression.py \
+  -k "unpermute_qkv or histogram or merge_chunk2" tests/operators
 ```
 
-回归入口和 pytest 执行硬件用例时默认读取本机芯片。`--collect-only` 单独使用时列出全芯片范围，可加 `--soc A2`、`--soc A3` 或 `--soc A5` 查看一类芯片的 kernel ID。异芯片用例在收集时记为 deselected。
+两条缓存路径不是一回事：`--cache-dir` 是 `build` 命令自己的编译缓存，表里的 `FLASHINFER_AOT_CACHE_DIR` 是 pytest fixture 构建产物时用的。构建命令本身见 [编译与交付](../docs/ascendc_aot.md)。
 
-quick 排除 `real_compile`，仍可能执行 NPU；full 包含所选芯片的编译与数值用例。一次本机 full 不证明其他芯片通过。没有设备、依赖或适用产物必须显式失败；回归入口仍将 skip 或零用例视为失败。
+## 改过算子声明或 cases.py 之后
 
-数值容差、精确生产集合、ABI 冻结值和非法输入拒绝条件由独立断言维护；预期变更遵循 [兼容性维护规则](../docs/development/abi-compatibility.md)。
+必须重新生成并重冻，否则跑测试直接报 `SourceRef digest mismatch`：
+
+```bash
+python -B -m flashinfer.operators generate
+python -B -m flashinfer.aot --freeze --all
+```
+
+`cases.py` 在冻结的源摘要之内，改它等同于改算子。`build/` 不入库，所以冻结产物是每台机器各自的，换机器要重做一遍。
+
+## 覆盖现状
+
+本仓自己实现（ascendc）的算子全部有脚本。脚本能不能真的跑起来由本机芯片决定：`mla_prolog` 只声明 Ascend910C，`index_region_score`、`matmul`、`matmul_bias_silu` 只声明 Ascend950，在 Ascend910B 上这几个会被取消选择，其余都已验过精度。
+
+没有 Ascend C 实现的接口因此没有脚本：透传的 CANN 厂商算子、走 Triton 的 `norm.gemma_fused_add_rmsnorm`，以及只有 reference 声明的 `attention.decode` 和 `attention.prefill`，它们的数值正确性在本仓**未验证**。同一个算子若同时有 Ascend C 与非 Ascend C 实现（`single_prefill_catlass` 有 `ascendc`、`triton`、`catlass_dsl` 三种），脚本只跑其中的 Ascend C 记录。

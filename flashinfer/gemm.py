@@ -1,10 +1,10 @@
-"""GEMM 系列对外 API（§3.1 薄门面层）。
+"""GEMM 系列对外 API（薄门面层）。
 
 对齐上游 flashinfer.gemm 的 fp8 GEMM 接口：
 - ``bmm_fp8``：fp8 per-tensor scale 批量矩阵乘；
 - ``gemm_fp8_nt_groupwise``：fp8 分组 scale NT 布局矩阵乘。
 
-硬件支持说明（§12 验收口径）：
+硬件支持说明（验收口径）：
 fp8 矩阵乘在 CANN 中仅 950 代际（A5）具备原生算子；910B 上
 ``npu_quant_matmul`` 仅支持 int8/int4，且 torch float8 张量无法物化到
 NPU。因此 CANN kernel 限定 950 注册（``npu_grouped_matmul`` fp8 路径，
@@ -66,14 +66,14 @@ def bmm_fp8(
     out : Optional[torch.Tensor]
         输出张量 (b, m, n)，缺省时分配。
     backend / kernel_id
-        调度覆盖参数（§3.2.2，与计算语义正交）。
+        调度覆盖参数（与计算语义正交）。
 
     Returns
     -------
     output : torch.Tensor
         shape (b, m, n)，dtype 由 ``dtype`` 指定。
     """
-    import torch  # 延迟导入：模块本身不依赖 torch（§14.1 host 单测）
+    import torch  # 延迟导入：模块本身不依赖 torch（host 单测）
 
     if out is None:
         out = torch.empty(A.shape[0], A.shape[1], B.shape[2], device=A.device, dtype=dtype)
@@ -125,7 +125,7 @@ def gemm_fp8_nt_groupwise(
     out / out_dtype
         输出张量 (m, n) 及其 dtype（缺省 bf16）。
     backend / kernel_id
-        调度覆盖参数（§3.2.2，与计算语义正交）。
+        调度覆盖参数（与计算语义正交）。
 
     Returns
     -------
@@ -133,7 +133,7 @@ def gemm_fp8_nt_groupwise(
         shape (m, n)。
     """
     del mma_sm  # NPU 无对应机制，接受并忽略（签名级 drop-in 兼容）
-    import torch  # 延迟导入：模块本身不依赖 torch（§14.1 host 单测）
+    import torch  # 延迟导入：模块本身不依赖 torch（host 单测）
 
     if a.ndim != 2 or b.ndim != 2 or a.shape[1] != b.shape[1]:
         raise ValueError(f"Shape mismatch. a.shape = {a.shape}, b.shape = {b.shape}")

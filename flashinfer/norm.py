@@ -14,15 +14,15 @@
 #
 # Upstream reference: flashinfer-ai/flashinfer at 2895577720741ddfedff118202c89584996b8875
 # Source: flashinfer/norm/__init__.py
-# Adapted for the Ascend backend; see THIRD_PARTY_NOTICES.md.
+# Adapted for the Ascend backend.
 
-"""norm 对外 API 门面（对标 flashinfer.norm，§2.3、§3.1）。
+"""norm 对外 API 门面（对标 flashinfer.norm）。
 
 函数名、参数名、默认值与语义对齐上游（flashinfer-ai/flashinfer
 flashinfer/norm.py）。门面只做三件事：构建输入签名 → 委托 dispatcher
-选择 kernel → 拉起执行。一行 kernel 代码都没有（§2.3）。
+选择 kernel → 拉起执行。一行 kernel 代码都没有。
 
-与上游的显式差异（§3.1 规则 2，parity 清单标记 compatible）：
+与上游的显式差异（签名兼容，语义不变）：
 ``enable_pdl`` 是 NVIDIA Programmatic Dependent Launch 专属参数，
 NPU 无对应机制——为保持 drop-in 签名兼容予以接受并忽略，不影响语义。
 """
@@ -67,7 +67,7 @@ def rmsnorm(
     backend 和 kernel_id 可覆盖默认实现选择；未指定时使用当前硬件调度。
     """
     del enable_pdl  # 上游在非 CUDA 设备上同样关闭 PDL，语义兼容
-    import torch  # 延迟导入：模块本身不依赖 torch（§14.1 host 单测）
+    import torch  # 延迟导入：模块本身不依赖 torch（host 单测）
 
     if out is None:
         out = torch.empty_like(input)

@@ -7,7 +7,7 @@
 - **精度对比**：重排为纯数据搬移，golden 与 NPU 输出展平后应完全一致
 
 ## 使用方法
-在 pytest 文件夹路径下执行：
+测试在 pytest 文件夹路径下执行：
 ```bash
 bash test_run.sh single
 ```
