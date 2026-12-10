@@ -21,7 +21,7 @@ classifiers = [
 catlass-dsl = ["ascend-catlass-dsl==2.2.1"]
 
 [tool.setuptools]
-license-files = ["LICENSE", "LICENSES/*.txt"]
+license-files = ["LICENSE"]
 
 [tool.setuptools.packages.find]
 include = ["flashinfer*"]
