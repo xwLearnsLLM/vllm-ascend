@@ -27,6 +27,8 @@
 | [`sparse_flash_attention`](attention/sparse_flash_attention.md) | A2、A3 | MLA 稀疏注意力，可选 RoPE 与分页 KV |
 | [`quant_flash_attn`](attention/quant_flash_attn.md) | A5、A2、A3 | C4A4 / INT8 分页量化注意力主算子 |
 | [`quant_flash_attn_metadata`](attention/quant_flash_attn_metadata.md) | A5、A2、A3 | 为主算子生成设备侧调度表 |
+| [`mixed_quant_flash_attn`](attention/mixed_quant_flash_attn.md) | A5 | BF16 Q / FP4 KV 混合量化分页 GQA |
+| [`mixed_quant_flash_attn_metadata`](attention/mixed_quant_flash_attn_metadata.md) | A5 | 为混合量化主算子生成 FA/FD 调度表 |
 | [`single_prefill_catlass`](attention/single_prefill_catlass.md) | A5、A2、A3 | 单请求稠密 prefill，CATLASS 实现 |
 | [`mla_prolog`](attention/mla_prolog.md) | A3 | DS4.1 MLA prolog 融合，含 KV cache 原地更新 |
 | [`dsa_sparse_prolog`](attention/dsa_sparse_prolog.md) | A2、A3 | DSA 稀疏注意力 prolog 投影与 RMSNorm |

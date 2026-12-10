@@ -13,6 +13,7 @@
 | MLA sparse | [`sparse_flash_attention`](attention/sparse_flash_attention.md) | Ascend910B/Ascend910C 共用 arch22、本仓 AOT-only；没有同 op 的 CANN/Triton 生产实现 |
 | C4A4 分页 GQA | [`quant_flash_attn_metadata`](attention/quant_flash_attn_metadata.md)、[`quant_flash_attn`](attention/quant_flash_attn.md) | 面向 Ascend950 的 AICPU 调度与 Ascend C AOT 实现 |
 | INT8 分页 GQA | [`quant_flash_attn`](attention/quant_flash_attn.md#arch22-int8-分页模式) | Ascend910B/Ascend910C，使用 `quant_mode=12` |
+| 混合量化分页 GQA | [`mixed_quant_flash_attn_metadata`](attention/mixed_quant_flash_attn_metadata.md)、[`mixed_quant_flash_attn`](attention/mixed_quant_flash_attn.md) | 面向 Ascend950 的 AICPU 调度与 Ascend C AOT 实现，BF16 Q 和 FP4 KV |
 | 分组 QKV 重排 | [`permute_qkv`](attention/permute_qkv.md)、[`unpermute_qkv`](attention/unpermute_qkv.md) | Ascend910B/Ascend910C，arch22 向量核 AOT |
 
 普通 single 的 auto 会读取全局默认，普通 batch Tensor 的非 reference plan 分支固定请求 cann；它们不是任意后端的统一占位接口。完整规则见 [后端路由](../concepts/backend-routing.md)。本仓自己实现的 attention 算子每个一页，另见 [算子文档索引](README.md)。
