@@ -1,0 +1,15 @@
+{
+    "FiMixedQuantFlashAttnMetadata": {
+        "opInfo": {
+            "computeCost": "100",
+            "engine": "DNN_VM_AICPU",
+            "flagAsync": "False",
+            "flagPartial": "False",
+            "functionName": "RunCpuKernel",
+            "kernelSo": "libflashinfer_mixed_quant_flash_attn_metadata_aicpu.so",
+            "opKernelLib": "CUSTAICPUKernel",
+            "userDefined": "True",
+            "workspaceSize": "100"
+        }
+    }
+}

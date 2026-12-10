@@ -81,13 +81,14 @@ class _Batch:
         return _Row(first, stop, normal * (stop - first - 1) + last, normal, last)
 
 
-def _section_ends(batches, dim, heads, kv_heads, m_tile, aic, causal):
+def _section_ends(batches, dim, heads, kv_heads, m_tile, aic, causal, query_pair_bytes):
     total_heads = len(batches) * heads
     if not any(batch.blocks for batch in batches):
         return [total_heads]
-    # Each FP4 token costs D bytes for the Q/O or K/V pair in the L2 estimate.
+    # The L2 estimate charges one byte per D element for the FP4 K/V pair.
     head_costs = [
-        (min(batch.query, batch.kv) + batch.kv if causal else batch.query + batch.kv) * dim for batch in batches
+        ((min(batch.query, batch.kv) if causal else batch.query) * query_pair_bytes + batch.kv) * dim
+        for batch in batches
     ]
     if max(batch.m_size for batch in batches) <= m_tile or max(head_costs) <= _L2_BYTES // aic:
         return [total_heads]
@@ -233,6 +234,34 @@ def _schedule_section(batches, heads, first, stop, aic, aiv, full_block_cost):
     return fa, []
 
 
+def section_stream_k(
+    *,
+    dim,
+    heads,
+    kv_heads,
+    q_lengths,
+    kv_lengths,
+    qscale_layout,
+    mask_mode,
+    m_tile,
+    s2_tile,
+    aic,
+    aiv,
+    query_pair_bytes,
+):
+    """Return FA core ranges and FD reductions before serializing metadata."""
+    scheduled_heads = kv_heads if qscale_layout == "N2TGD" else heads
+    group = heads // scheduled_heads
+    causal = mask_mode == 3
+    batches = [_Batch(q, kv, group, m_tile, s2_tile, causal) for q, kv in zip(q_lengths, kv_lengths)]
+    ends = _section_ends(batches, dim, scheduled_heads, kv_heads, m_tile, aic, causal, query_pair_bytes)
+    full_block_cost = _cost(m_tile, s2_tile)
+    return [
+        _schedule_section(batches, scheduled_heads, first, stop, aic, aiv, full_block_cost)
+        for first, stop in zip([0, *ends], ends)
+    ]
+
+
 def _record(fields):
     return fields + (0,) * (_RECORD_SIZE - len(fields))
 
@@ -242,16 +271,21 @@ def forward_metadata(*, dim, heads, kv_heads, q_lengths, kv_lengths, used_q, qsc
     effective_q = q_lengths if used_q is None else used_q
     m_tile = 64 * (aiv // aic)
     s2_tile = 128 if dim == 256 else 256
-    scheduled_heads = kv_heads if qscale_layout == "N2TGD" else heads
-    group = heads // scheduled_heads
     causal = mask_mode == 3
-    batches = [_Batch(q, kv, group, m_tile, s2_tile, causal) for q, kv in zip(effective_q, kv_lengths)]
-    ends = _section_ends(batches, dim, scheduled_heads, kv_heads, m_tile, aic, causal)
-    full_block_cost = _cost(m_tile, s2_tile)
-    sections = [
-        _schedule_section(batches, scheduled_heads, first, stop, aic, aiv, full_block_cost)
-        for first, stop in zip([0, *ends], ends)
-    ]
+    sections = section_stream_k(
+        dim=dim,
+        heads=heads,
+        kv_heads=kv_heads,
+        q_lengths=effective_q,
+        kv_lengths=kv_lengths,
+        qscale_layout=qscale_layout,
+        mask_mode=mask_mode,
+        m_tile=m_tile,
+        s2_tile=s2_tile,
+        aic=aic,
+        aiv=aiv,
+        query_pair_bytes=1,
+    )
 
     need_init = any(
         q == 0 or q < stored or kv == 0 or (causal and q > kv)
