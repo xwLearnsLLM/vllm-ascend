@@ -21,7 +21,7 @@
 | 同算子可选 CMake | 扩展 host/device 编译选项，纳入构建身份 |
 | Triton 后端目录的 `kernels.py` | 实际 Python 设备 kernel，不放到 csrc |
 
-CANN runner 调用已有原生 API；reference 按相同后端声明协议提供显式参考。源码版权头与来源注释保留在各移植源文件内，许可全文放根目录 `LICENSES/`；不在每个算子目录维护重复许可证或手填 provenance JSON。
+CANN runner 调用已有原生 API；reference 按相同后端声明协议提供显式参考。全仓只有根目录 `LICENSE` 一份许可全文（CANN 开源许可）；移植源文件开头保留版权行与来源注释，不再逐文件写授权声明，也不在每个算子目录维护重复许可证或手填 provenance JSON。
 
 ## 交付件清单：catlass_dsl 与 AscendC
 
