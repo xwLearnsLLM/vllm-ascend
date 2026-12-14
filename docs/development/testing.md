@@ -52,7 +52,7 @@ CPU 参考计算要独立于目标 runner，覆盖真实量化、裁剪、mask�
 从干净环境、源码目录外运行：
 
 ```bash
-python -B -m flashinfer selftest --kernel-id ascendc/attention/sparse_flash_attention/native/Ascend910B
+python -B -m flashinfer selftest --kernel-id ascendc/gemm/matmul/native/op_package/Ascend950
 ```
 
 只打包一个 AOT 子集时只验对应范围。源码模式默认 selftest 检查全部生产登记；安装包按 wheel 元数据检查实际本机 SoC 的条目并打印范围。A2 与 A3 各有自己的包，需要在对应产品上分别执行各自的条目，其他 SoC 不计为 PASS。显式 ID 锁定该实现，异 SoC 在数值执行前拒绝。必须解释目标设备不匹配与缺包；单设备的部分通过不能写成整个矩阵通过。

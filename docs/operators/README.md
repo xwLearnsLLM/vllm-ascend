@@ -4,9 +4,20 @@
 
 其余接口不在此列：透传 CANN 厂商算子、走 Triton 的 `norm.gemma_fused_add_rmsnorm`，以及只有 reference 声明、没有可在 NPU 上执行的生产实现的 `attention.decode` 和 `attention.prefill`。逐项支持范围见各族总览和 [后端矩阵](../backends/overview.md)。
 
+## 两种分类
+
+算子按两种方式归类，目录层级就是区分：
+
+- **通用族分类**：沿用原生 FlashInfer 的族划分（attention、gemm、fused_moe、norm、activation、rope、sampling、page 等），算子放 `<族>/<算子>/`，调用写 `flashinfer.<算子>` 或 `flashinfer.<族>.<算子>`。本页除`模型`以外的各节都属于这一类。
+- **按模型分类**：归某个模型所有的算子放 `models/<model>/<算子>/`，调用只能写 `flashinfer.<model>.<算子>`，**不进 `flashinfer` 顶层**。见下面的[模型](#模型)一节。
+
+归属判定与两类各自的交付件清单，见 [新增按模型划分的算子](../development/adding-a-model-operator.md)。
+
 ## 公共入口约定
 
 声明了导出的算子由框架在导入时装配成公共函数，同时装进 `flashinfer` 顶层和所在族模块（`flashinfer.attention`、`flashinfer.gemm`、`flashinfer.fused_moe`），两处是同一个对象；重名会直接报错，不会悄悄覆盖既有 API。
+
+归模型所有的算子是例外：它只装进 `flashinfer.<model>`，**不进顶层**，因为两个模型可以各有一份同名算子。见下面的[模型](#模型)一节和 [新增按模型划分的算子](../development/adding-a-model-operator.md)。
 
 函数签名就是算子 schema 的参数，末尾再追加三个仅关键字参数：
 
@@ -24,7 +35,6 @@
 
 | 算子 | SoC | 说明 |
 | --- | --- | --- |
-| [`sparse_flash_attention`](attention/sparse_flash_attention.md) | A2、A3 | MLA 稀疏注意力，可选 RoPE 与分页 KV |
 | [`quant_flash_attn`](attention/quant_flash_attn.md) | A5、A2、A3 | C4A4 / INT8 分页量化注意力主算子 |
 | [`quant_flash_attn_metadata`](attention/quant_flash_attn_metadata.md) | A5、A2、A3 | 为主算子生成设备侧调度表 |
 | [`mixed_quant_flash_attn`](attention/mixed_quant_flash_attn.md) | A5 | BF16 Q / FP4 KV 混合量化分页 GQA |
@@ -36,6 +46,16 @@
 | [`block_indexer_rearrange`](attention/block_indexer_rearrange.md) | A2、A3 | TND 块级 TopK 索引展开 |
 | [`permute_qkv`](attention/permute_qkv.md) | A2、A3 | 按组重排并拼接 Q/K/V 头 |
 | [`unpermute_qkv`](attention/unpermute_qkv.md) | A2、A3 | 从打包头还原 Q/K/V |
+
+## 模型
+
+归某个模型所有、而不是归通用族所有的算子。调用入口是 `flashinfer.<model>.<算子>`，源码在每一棵树的 `models/<model>/<算子>/` 下。两种分类的区别、交付件清单与新增模型的步骤见 [新增按模型划分的算子](../development/adding-a-model-operator.md)。
+
+### DeepSeek
+
+| 算子 | SoC | 说明 |
+| --- | --- | --- |
+| [`sparse_flash_attention`](models/deepseek/sparse_flash_attention.md) | A2、A3 | MLA 稀疏注意力，可选 RoPE 与分页 KV |
 
 ## GEMM
 

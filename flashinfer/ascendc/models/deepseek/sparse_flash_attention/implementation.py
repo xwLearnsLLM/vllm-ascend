@@ -4,7 +4,7 @@ from flashinfer.ascendc.definition import AscendCImplementation, BuildConfig, Na
 from flashinfer.jit.aclnn_contract import AttributeParameter
 from flashinfer.jit.recipe import ShapeConstraint, TensorParameter
 from flashinfer.operators.author_api import Support
-from flashinfer.operators.attention.sparse_flash_attention.operator import INT64_MAX, OPERATOR
+from flashinfer.operators.models.deepseek.sparse_flash_attention.operator import INT64_MAX, OPERATOR
 from flashinfer.runtime import CapabilityCase
 from flashinfer.runtime.targets import ARCH22_SOCS
 from .runner import admission, make_runner

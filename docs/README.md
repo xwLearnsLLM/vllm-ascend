@@ -26,9 +26,11 @@ docs/
 │   ├── gemm.md                   # GEMM、量化融合与 MoE 总览
 │   ├── gemm/                     # 自研 GEMM 算子，一算子一页
 │   ├── fused_moe/                # 自研 MoE 算子，一算子一页
+│   ├── models/<model>/           # 归模型所有的算子，一算子一页
 │   └── tensor-ops.md             # Norm、Activation、RoPE、Sampling、KV
 ├── development/                  # 开发与维护
-│   ├── adding-an-operator.md     # 接入算子与新增后端
+│   ├── adding-an-operator.md     # 接入通用族算子与新增后端
+│   ├── adding-a-model-operator.md  # 接入按模型划分的算子（models/<model>/）
 │   ├── configuration.md          # 环境变量、CLI 与配置作用域
 │   └── testing.md                # 测试与支持声明
 └── features/                     # 跨算子执行机制的设计主文
@@ -69,7 +71,8 @@ docs/
 
 | 内容 | 说明 |
 | --- | --- |
-| [development/adding-an-operator](development/adding-an-operator.md) | 新增逻辑算子或给同一 op 增加后端：作者文件、公共定义、实现声明、设备入口与验收 |
+| [development/adding-an-operator](development/adding-an-operator.md) | **通用族分类**（attention、gemm、fused_moe 等，沿用原生 FlashInfer 的族划分）：作者文件、公共定义、实现声明、设备入口与验收 |
+| [development/adding-a-model-operator](development/adding-a-model-operator.md) | **按模型分类**（`models/<model>/`，接口是 `flashinfer.<model>.<算子>`）：两种分类的区别与归属判定、逐后端交付件清单、新增模型的完整流程 |
 | [development/testing](development/testing.md) | 当前覆盖面与缺口、回归入口、用已有产物跑单算子验收、独立 golden 与容差、装后验证 |
 | [../tools/README](../tools/README.md) | 源码审计、工具检查与显式调优采集的入口 |
 
@@ -97,5 +100,6 @@ docs/
 - 公共语义：`flashinfer/operators/<domain>/<op>/operator.py` 及既有领域前端。
 - 后端能力和执行：`flashinfer/<backend>/<domain>/<op>/implementation.py`、`runner.py`。
 - 原生计算：`csrc/kernels/<domain>/<op>/`；Triton 计算：对应后端目录的 `kernels.py`。
+- 归模型所有的算子在上面每一处都多一级 `models/<model>/`，见 [新增按模型划分的算子](development/adding-a-model-operator.md)。
 
 历史任务报告、临时测试输出、旧扫描快照和演示附件不作为正式文档维护。生成 JSON 与本地测量留在构建/运行目录；正式文档不使用内部任务号或优先级编号。

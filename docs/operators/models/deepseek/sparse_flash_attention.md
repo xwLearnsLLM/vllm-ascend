@@ -34,7 +34,7 @@ A2/A3 使用相同公共接口与 runner，各自的包携带各自的冻结原�
 ## 函数原型
 
 ```text
-flashinfer.sparse_flash_attention(
+flashinfer.deepseek.sparse_flash_attention(
     query,
     key,
     value,
@@ -60,7 +60,7 @@ flashinfer.sparse_flash_attention(
 )
 ```
 
-公共入口 `flashinfer.sparse_flash_attention`，同一函数也装在 `flashinfer.attention` 下。末尾三个仅关键字参数由框架统一注入，含义见 [公共入口约定](../README.md#公共入口约定)。
+公共入口 `flashinfer.deepseek.sparse_flash_attention`。该算子归 DeepSeek 模型所有，只装在 `flashinfer.deepseek` 下，不进 `flashinfer` 顶层。末尾三个仅关键字参数由框架统一注入，含义见 [公共入口约定](../../README.md#公共入口约定)。
 
 ## 参数说明
 
@@ -118,7 +118,7 @@ flashinfer.sparse_flash_attention(
 ## 调用示例
 
 ```python
-attention_out, softmax_max, softmax_sum = flashinfer.sparse_flash_attention(
+attention_out, softmax_max, softmax_sum = flashinfer.deepseek.sparse_flash_attention(
     query, key, value, sparse_indices, scale_value,
     query_rope=query_rope, key_rope=key_rope,
     sparse_mode=3, return_softmax_lse=True, backend="ascendc",
@@ -129,14 +129,14 @@ attention_out, softmax_max, softmax_sum = flashinfer.sparse_flash_attention(
 
 | kernel ID | 编译方式 | 缺包时 JIT |
 | --- | --- | --- |
-| `ascendc/attention/sparse_flash_attention/native/Ascend910B` | aot | 禁止 |
-| `ascendc/attention/sparse_flash_attention/native/Ascend910C` | aot | 禁止 |
+| `ascendc/deepseek/sparse_flash_attention/native/Ascend910B` | aot | 禁止 |
+| `ascendc/deepseek/sparse_flash_attention/native/Ascend910C` | aot | 禁止 |
 
-设备源码在 `csrc/kernels/attention/sparse_flash_attention`，算子类型 `FiSparseFlashAttention`，工作区上界 134217728 字节。
+设备源码在 `csrc/kernels/models/deepseek/sparse_flash_attention`，算子类型 `FiSparseFlashAttention`，工作区上界 134217728 字节。
 
 ## 数值验证
 
-样例与容差在 [`cases.py`](../../../flashinfer/operators/attention/sparse_flash_attention/cases.py)，脚本是 [`test_sparse_flash_attention.py`](../../../tests/operators/test_sparse_flash_attention.py)。
+样例与容差在 [`cases.py`](../../../../flashinfer/operators/models/deepseek/sparse_flash_attention/cases.py)，脚本是 [`test_sparse_flash_attention.py`](../../../../tests/operators/models/deepseek/test_sparse_flash_attention.py)。
 
 | 输出 | atol | rtol |
 | --- | --- | --- |
@@ -144,4 +144,4 @@ attention_out, softmax_max, softmax_sum = flashinfer.sparse_flash_attention(
 | `softmax_max` | 0.003 | 0.01 |
 | `softmax_sum` | 0.03 | 0.01 |
 
-验收口径见 [测试与支持声明](../../development/testing.md)，本机怎么跑见 [tests/README.md](../../../tests/README.md#怎么跑)。
+验收口径见 [测试与支持声明](../../../development/testing.md)，本机怎么跑见 [tests/README.md](../../../../tests/README.md#怎么跑)。

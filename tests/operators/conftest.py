@@ -158,7 +158,10 @@ def check_public_case(npu_runtime, op, configuration):
         module, name = operator.public_entry.split(":")
         call = getattr(flashinfer, name, getattr(import_module(module), name))
     else:
-        call = getattr(flashinfer, operator.name)
+        # A model-owned operator is reachable only through its own namespace,
+        # so this is the call a user actually writes: flashinfer.<model>.<name>.
+        owner = getattr(flashinfer, operator.model) if operator.model else flashinfer
+        call = getattr(owner, operator.name)
     cases = cases_module(op)
     args, options, expected = cases.sample(torch, torch_npu, **configuration)
     if is_void_mutation(operator, cases):

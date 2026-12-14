@@ -152,7 +152,7 @@ class PythonImplementation(ImplementationDefinition):
             operator=operator,
             support=support,
             source=source,
-            directory=package / backend.value / operator.domain / operator.name,
+            directory=package / backend.value / operator.relative_directory,
             _runner=runner,
             _runner_factory=runner_factory,
             _metadata=dict(metadata),
@@ -163,7 +163,7 @@ class PythonImplementation(ImplementationDefinition):
             origin = (
                 "flashinfer.runtime.reference_kernels"
                 if backend == Backend.REFERENCE
-                else "flashinfer.%s.%s" % (backend.value, operator.domain)
+                else "flashinfer.%s.%s" % (backend.value, operator.package_parent)
             )
         super().__init__(
             kernel_id,

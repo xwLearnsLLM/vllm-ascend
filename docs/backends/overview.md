@@ -16,7 +16,7 @@
 
 ```python
 from flashinfer.runtime import get_global_registry
-cap = get_global_registry().get("cann/norm/rmsnorm_aclnn_v1").capability
+cap = get_global_registry().get("cann/gemm/matmul_v1").capability
 print(cap.to_dict())
 ```
 
@@ -75,8 +75,8 @@ print(cap.to_dict())
 | `attention.unpermute_qkv` | `ascendc` | bfloat16, float16 | Ascend910C | **Partial** — arch22 交叉编译，真机精度待验证 | [test_unpermute_qkv](../../tests/operators/test_unpermute_qkv.py) |
 | <a id="op-attention-dsa-sparse-prolog"></a>`attention.dsa_sparse_prolog` | `ascendc` | bfloat16, float16, float32 | Ascend910B | **Partial** — ND 权重的 TND/BS、FP16/BF16、显式或推导 scale；AOT-only；原生 dtype 组合数=2 | [test_dsa_sparse_prolog](../../tests/operators/test_dsa_sparse_prolog.py) |
 | `attention.dsa_sparse_prolog` | `ascendc` | bfloat16, float16, float32 | Ascend910C | **Partial** — 与 Ascend910B 共用 arch22 源码和 runner；AOT-only；原生 dtype 组合数=2 | [test_dsa_sparse_prolog](../../tests/operators/test_dsa_sparse_prolog.py) |
-| <a id="op-attention-sparse-flash-attention"></a>`attention.sparse_flash_attention` | `ascendc` | bfloat16, float16, float32, int32 | Ascend910B | **Partial** — 2 组完整能力组合；MLA D=512; KV head=1; 连续 ND；BSND/TND/分页；AOT-only；原生 dtype 组合数=2 | [test_sparse_flash_attention](../../tests/operators/test_sparse_flash_attention.py) |
-| `attention.sparse_flash_attention` | `ascendc` | bfloat16, float16, float32, int32 | Ascend910C | **Partial** — 共用 arch22 源码/runner；A3 真机数值未验证； 2 组完整能力组合；MLA D=512; KV head=1; 连续 ND；BSND/TND/分页；AOT-only；原生 dtype 组合数=2 | [test_sparse_flash_attention](../../tests/operators/test_sparse_flash_attention.py) |
+| <a id="op-deepseek-sparse-flash-attention"></a>`deepseek.sparse_flash_attention` | `ascendc` | bfloat16, float16, float32, int32 | Ascend910B | **Partial** — 2 组完整能力组合；MLA D=512; KV head=1; 连续 ND；BSND/TND/分页；AOT-only；原生 dtype 组合数=2 | [test_sparse_flash_attention](../../tests/operators/models/deepseek/test_sparse_flash_attention.py) |
+| `deepseek.sparse_flash_attention` | `ascendc` | bfloat16, float16, float32, int32 | Ascend910C | **Partial** — 共用 arch22 源码/runner；A3 真机数值未验证； 2 组完整能力组合；MLA D=512; KV head=1; 连续 ND；BSND/TND/分页；AOT-only；原生 dtype 组合数=2 | [test_sparse_flash_attention](../../tests/operators/models/deepseek/test_sparse_flash_attention.py) |
 | <a id="op-cascade-merge-state"></a>`cascade.merge_state` | `cann` | bfloat16, float16, float32 | Ascend910B, Ascend910C, Ascend950 | **Supported** — 使用公共 Tensor 契约及 runner 校验；存在目标后端数值测试定义 | 无（本仓不实现该 kernel） |
 | `cascade.merge_state` | `reference` | 由完整组合约束 | 未按 SoC 限制（仍受执行实现约束） | **Partial** — 显式参考；Host/数值对照测试不覆盖所有登记组合 | 无（本仓不实现该 kernel） |
 | <a id="op-cascade-merge-states"></a>`cascade.merge_states` | `cann` | bfloat16, float16, float32 | Ascend950 | **Supported** — 使用公共 Tensor 契约及 runner 校验；存在目标后端数值测试定义 | 无（本仓不实现该 kernel） |

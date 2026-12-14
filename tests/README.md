@@ -4,7 +4,7 @@
 
 ## 测什么，不测什么
 
-只测一件事：**算子数值正确性**。一个算子一个脚本，走公开 API 调用，和作者写在 `cases.py` 里的独立 CPU 参考按作者容差逐输出比对。
+只测一件事：**算子数值正确性**。一个算子一个脚本，走公开 API 调用，和作者写在 `cases.py` 里的独立 CPU 参考按作者容差逐输出比对。唯一的例外是 `test_model_namespace.py`，它钉住模型维度的目录结构和公共命名空间。
 
 API/元数据校验、路由选择、编译与缓存、AOT 打包、安装、图捕获、性能都**没有**自动化用例。测试全绿不代表这些面有证据。
 
@@ -15,6 +15,8 @@ API/元数据校验、路由选择、编译与缓存、AOT 打包、安装、图
 | `conftest.py` | 按芯片挑用例、选设备、隔离路由缓存。导入时不碰 Torch 和 NPU，所以没有卡也能 collect |
 | `operators/conftest.py` | 设备 fixture、本机芯片的 AOT 产物准备、共享比对逻辑 |
 | `operators/test_<算子>.py` | 一个算子：全部已声明实现 × 各自的全部用例 |
+| `operators/models/<model>/test_<算子>.py` | 同上，归模型所有的算子；走 `flashinfer.<model>.<算子>` |
+| `test_model_namespace.py` | 这里唯一不测数值的脚本：模型维度的目录结构与命名空间，含"新增一个模型不用改框架"这条 |
 
 `conftest.py` 决定**哪些用例跑**，`operators/conftest.py` 决定**怎么跑**。
 
@@ -84,28 +86,20 @@ python -B -m pytest -p no:cacheprovider -q tests
 
 ### 用已有产物跑
 
-已经构建过产物和桥时，用上面表里的变量指过去，可以跳过首次构建。以 A2 的 `sparse_flash_attention` 为例：
+不想为了一个算子构建整机全量时，按 kernel ID 单独编译一份产物，再用上面表里的变量指过去。以 A5 的 `matmul` 为例：
 
 ```bash
-FLASHINFER_OPERATOR_TEST_RELEASE="$PWD/build/sfa-aot" \
-FLASHINFER_OPERATOR_TEST_ADAPTER="$PWD/build/aclnn" \
-python -B tools/run_regression.py -k sparse_flash_attention tests/operators/test_sparse_flash_attention.py
-```
-
-多个算子可以共用一个产物目录和同一个桥。下面在 A2 上一次编译三个算子；A3 把 `soc` 换成 `Ascend910C`，在对应设备上跑同一组测试：
-
-```bash
-soc=Ascend910B
 python -B -m flashinfer.operators build \
-  --kernel-id "ascendc/attention/unpermute_qkv/native/$soc" \
-  --kernel-id "ascendc/fused_moe/histogram/native/$soc" \
-  --kernel-id "ascendc/fused_moe/merge_chunk2/native/$soc" \
-  --cache-dir build/aot-cache --output-dir "build/qkv-moe-$soc"
-FLASHINFER_OPERATOR_TEST_RELEASE="$PWD/build/qkv-moe-$soc" \
+  --kernel-id "ascendc/gemm/matmul/native/op_package/Ascend950" \
+  --cache-dir build/aot-cache --output-dir build/matmul-aot
+FLASHINFER_OPERATOR_TEST_RELEASE="$PWD/build/matmul-aot" \
 FLASHINFER_OPERATOR_TEST_ADAPTER="$PWD/build/aclnn" \
-python -B tools/run_regression.py \
-  -k "unpermute_qkv or histogram or merge_chunk2" tests/operators
+python -B tools/run_regression.py tests/operators/test_matmul.py
 ```
+
+产物和桥已经有了就只跑后半段。多个算子可以共用一个产物目录和同一个桥：`build` 每多一个算子就多一行 `--kernel-id`，测试侧把对应脚本一起列上。ID 和各自声明的 SoC 从 `python -m flashinfer list-kernels --all` 取，跨芯片的 ID 不能混进同一次构建。
+
+用 `-k` 过滤要留意它是子串匹配：`-k matmul` 会把 `grouped_matmul_k_dim` 这类名字一起选上，而它们不在这个产物目录里，按脚本路径列更准。归模型所有的算子脚本在 `tests/operators/models/<model>/` 下，用法相同，例如 `tests/operators/models/deepseek/test_sparse_flash_attention.py`。
 
 两条缓存路径不是一回事：`--cache-dir` 是 `build` 命令自己的编译缓存，表里的 `FLASHINFER_AOT_CACHE_DIR` 是 pytest fixture 构建产物时用的。构建命令本身见 [编译与交付](../docs/ascendc_aot.md)。
 

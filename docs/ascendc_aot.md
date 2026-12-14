@@ -24,6 +24,9 @@ recipe 和 spec 不替代 capability；编译通过不扩大硬件支持。修�
 flashinfer/operators/<domain>/<op>/       公共定义、数值 cases
 flashinfer/<backend>/<domain>/<op>/       实现声明、runner；Triton 还包含 kernel
 csrc/kernels/<domain>/<op>/               Ascend C host/device/tiling
+flashinfer/operators/models/<model>/<op>/ 归模型所有的算子，三棵树同样多一级 models/<model>
+flashinfer/<backend>/models/<model>/<op>/ 同上，每个后端一份
+csrc/kernels/models/<model>/<op>/         同上，设备源码
 csrc/cmake/operator/                      带额外构建文件或 aicpu 任务的 CANN 模板
 csrc/cmake/op_package/                    其余 op_package 产物的默认 CANN 模板
 build/generated/csrc/recipes/             生成 recipe
@@ -55,7 +58,7 @@ python -B -c 'import torch,torch_npu;print(torch.npu.is_available(),torch.npu.de
 ```bash
 python -B -m flashinfer.operators generate
 python -B -m flashinfer.operators check
-python -B -m flashinfer.operators build --kernel-id ascendc/attention/sparse_flash_attention/native/Ascend910B --output-dir build/sfa-aot
+python -B -m flashinfer.operators build --kernel-id ascendc/gemm/matmul/native/op_package/Ascend950 --output-dir build/matmul-aot
 ```
 
 `generate/check` 不调用设备编译器。`build` 在新 checkout 中冻结完整原生元数据目录，然后只编译并导出所选实现；因此仍需准备目录中声明的外部依赖，包括已有 CATLASS 项。它不把未选项目的二进制一起编译。

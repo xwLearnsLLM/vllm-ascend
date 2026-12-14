@@ -10,7 +10,7 @@
 | batch paged/ragged prefill | 对应 BatchPrefill wrapper 的 plan/run | 真实 Tensor 路径为 CANN；组合逐请求 gather/FIA/拼接，不等于完整 fused scheduler |
 | batch paged decode | BatchDecode wrapper 的 plan/run | CANN 路径，计划与 workspace 由 wrapper 持有；名字带 CUDAGraph 不扩大图能力 |
 | 独立 dense CATLASS | [`single_prefill_catlass`](attention/single_prefill_catlass.md) | Ascend910B/Ascend910C/Ascend950、本仓 AOT，允许声明范围内的缺包 JIT |
-| MLA sparse | [`sparse_flash_attention`](attention/sparse_flash_attention.md) | Ascend910B/Ascend910C 共用 arch22、本仓 AOT-only；没有同 op 的 CANN/Triton 生产实现 |
+| MLA sparse | [`sparse_flash_attention`](models/deepseek/sparse_flash_attention.md) | 归 DeepSeek 模型所有，入口是 `flashinfer.deepseek.sparse_flash_attention`；Ascend910B/Ascend910C 共用 arch22、本仓 AOT-only；没有同 op 的 CANN/Triton 生产实现 |
 | C4A4 分页 GQA | [`quant_flash_attn_metadata`](attention/quant_flash_attn_metadata.md)、[`quant_flash_attn`](attention/quant_flash_attn.md) | 面向 Ascend950 的 AICPU 调度与 Ascend C AOT 实现 |
 | INT8 分页 GQA | [`quant_flash_attn`](attention/quant_flash_attn.md#arch22-int8-分页模式) | Ascend910B/Ascend910C，使用 `quant_mode=12` |
 | 混合量化分页 GQA | [`mixed_quant_flash_attn_metadata`](attention/mixed_quant_flash_attn_metadata.md)、[`mixed_quant_flash_attn`](attention/mixed_quant_flash_attn.md) | 面向 Ascend950 的 AICPU 调度与 Ascend C AOT 实现，BF16 Q 和 FP4 KV |

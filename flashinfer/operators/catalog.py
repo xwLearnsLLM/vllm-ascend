@@ -31,6 +31,7 @@ def entries():
             != {
                 "name",
                 "domain",
+                "model",
                 "op",
                 "module",
                 "export",
@@ -41,7 +42,8 @@ def entries():
                 "runtime_files",
             }
             or record["op"] in identities
-            or record["module"] != "flashinfer.operators." + record["domain"] + "." + record["name"] + ".operator"
+            or record["module"] != module_path(record)
+            or record["model"] not in ("", record["domain"])
             or not isinstance(record["runtime_files"], dict)
             or not isinstance(record["export"], bool)
             or not isinstance(record["cases"], bool)
@@ -49,6 +51,17 @@ def entries():
             raise SchemaError("invalid or duplicate logical operator record")
         identities.add(record["op"])
     return records
+
+
+def module_path(record):
+    """Where a declaration lives: a model owns ``models/<model>/<name>/``."""
+    parent = "models." + record["model"] if record["model"] else record["domain"]
+    return "flashinfer.operators." + parent + "." + record["name"] + ".operator"
+
+
+def models():
+    """Model names that own at least one operator, in catalog order."""
+    return tuple(dict.fromkeys(r["model"] for r in entries() if r["model"]))
 
 
 def _record(name):
@@ -74,7 +87,8 @@ def definition(name):
     result = importlib.import_module(record["module"]).OPERATOR
     if (
         not isinstance(result, OperatorDefinition)
-        or (result.name, result.domain, result.op) != tuple(record[k] for k in ("name", "domain", "op"))
+        or (result.name, result.domain, result.model, result.op)
+        != tuple(record[k] for k in ("name", "domain", "model", "op"))
         or result.schema != record["schema"]
         or list(result.output_names) != record["output_names"]
     ):
@@ -101,7 +115,15 @@ def install_exports(namespace, *, domain=None):
     from .runtime import public_function
 
     for record in entries():
-        if not record["export"] or domain is not None and record["domain"] != domain:
+        if not record["export"]:
+            continue
+        # A model-owned operator is reachable only through its own
+        # ``flashinfer.<model>`` namespace, never from the flat top level: the
+        # model is what disambiguates two models' takes on the same operator.
+        if domain is None:
+            if record["model"]:
+                continue
+        elif record["domain"] != domain:
             continue
         name = record["name"]
         if name in namespace:

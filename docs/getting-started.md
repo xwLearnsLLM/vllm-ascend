@@ -81,10 +81,10 @@ for item in get_global_registry().descriptors(op="gemm.matmul"):
 
 AOT-only 算子需要匹配的预编译包和原生桥。公共函数首次调用自动注册 Torch/ACLNN 接口，无需启用开关。源码模式不提供二进制；缺包、损坏或目标不匹配不能通过手改指纹绕过。
 
-A2 上可对已安装的 SFA 单项执行：
+A5 上可对已安装的 Matmul 单项执行；其他算子按 `list-kernels` 给出的 ID 和本机芯片替换：
 
 ```bash
-python -B -m flashinfer selftest --kernel-id ascendc/attention/sparse_flash_attention/native/Ascend910B
+python -B -m flashinfer selftest --kernel-id ascendc/gemm/matmul/native/op_package/Ascend950
 ```
 
 不指定 ID 时，安装包 selftest 从 wheel 元数据选择实际 SoC 的条目，并打印本机项数及随包总数。可用 `python -m flashinfer list-kernels` 查看包里的原生 kernel ID。其他 SoC 不计为 PASS，A3 真机数值未验证；各目标需分别验收，所选范围必须零失败、零跳过。编译与 PREBUILT 打包见 [交付说明](ascendc_aot.md)，完整验收规则见 [测试规范](development/testing.md)。

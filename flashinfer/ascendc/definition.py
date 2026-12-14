@@ -161,7 +161,7 @@ class AscendCImplementation(ImplementationDefinition):
             name=build.recipe_id or operator.name,
             kernel_id=kernel_id,
             target_soc=target,
-            source_dir=source_dir or "csrc/kernels/%s/%s" % (operator.domain, operator.name),
+            source_dir=source_dir or "csrc/kernels/" + operator.relative_directory,
             capability=capability,
             build=build,
             tensors=binding.tensors,
@@ -194,7 +194,7 @@ class AscendCImplementation(ImplementationDefinition):
         from pathlib import Path
         from flashinfer.ascendc.authoring import prepare_native
 
-        directory = Path(root) / "flashinfer/ascendc" / self.operator.domain / self.operator.name
+        directory = Path(root) / "flashinfer/ascendc" / self.operator.relative_directory
         prepared = prepare_native(root, directory, self.native)
         suffix = getattr(self, "_recipe_target_suffix", None)
         if suffix is not None:

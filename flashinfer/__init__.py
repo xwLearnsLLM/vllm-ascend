@@ -161,5 +161,8 @@ __all__ = [
 
 
 from .operators.catalog import install_exports as _install_operator_exports
+from .models import install as _install_model_namespaces
 
 _install_operator_exports(globals())
+# Model-owned operators land in flashinfer.<model>, not in the flat namespace.
+__all__ += list(_install_model_namespaces(globals()))

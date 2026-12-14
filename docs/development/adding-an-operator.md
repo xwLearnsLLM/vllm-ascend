@@ -6,6 +6,12 @@
 
 新增计算语义，新增公共 `operator.py`；给已有算子增加后端，则复用其逻辑 op、参数和输出语义，只新增后端 implementation/runner 与计算实现。公共层不按 backend 复制一份接口，也不把 Ascend C 的原生参数顺序强加给 Triton/CANN。
 
+## 两种分类
+
+本仓的算子有两种分类方式。本页描述**通用族分类**：沿用原生 FlashInfer 的族划分（attention、gemm、fused_moe、norm 等），算子放 `<族>/<算子>/`，公共接口同时进 `flashinfer` 顶层和所在族模块。
+
+归某个模型所有的算子属于另一种分类：每一棵树里多一级 `models/<model>/`，公共接口是 `flashinfer.<model>.<算子>`，不进顶层。其归属判定、交付件清单与新增流程单独成页，见 [新增按模型划分的算子](adding-a-model-operator.md)。两页的公共定义写法、实现声明、设备入口与验收规则完全相同，本页以下内容对两类算子同样适用。
+
 ## 作者文件
 
 已有算子族的常规 PR 提交本算子的定义、实现、独立数值样例和一份审核记录。特有的输入约束或边界行为放在算子专项测试里，面向用户的新参数写入对应算子页。根 README、通用测试和发布检查只在框架行为变化时更新。
@@ -29,19 +35,19 @@ CANN runner 调用已有原生 API；reference 按相同后端声明协议提供
 
 ### AscendC
 
-范本：`ascendc/attention/permute_qkv/native/Ascend910B`（及其 `Ascend910C` 变体）。
+范本：`gemm.matmul`，本仓唯一同时有 Ascend C、CANN 和 Triton 三套实现的算子。下表是它的 Ascend C 这一份。
 
 | 交付件 | 文件 | 说明 |
 | --- | --- | --- |
-| kernel 代码 | [`csrc/kernels/attention/permute_qkv/op_kernel/`](../../csrc/kernels/attention/permute_qkv/op_kernel/) | `permute_qkv.cpp` 是具名 `__global__ __aicore__` 入口，按 `__CCE_AICORE__` 选择 `arch22/`、`arch35/` 或 `common/` 下的实现头 |
-| kernel 代码 | 同算子 [`op_host/`](../../csrc/kernels/attention/permute_qkv/op_host/) | `*_def.cpp`（OpDef）、`*_infershape.cpp`、`*_tiling.cpp` / `*_tiling.h`；共享 host/device 布局按需放 `include/` |
-| kernel 代码 | 同算子 `CMakeLists.txt` | 只在 `BuildConfig` 显式启用时生效，用于追加 host/kernel 编译选项 |
-| 接口注册 | [`flashinfer/ascendc/attention/permute_qkv/implementation.py`](../../flashinfer/ascendc/attention/permute_qkv/implementation.py) 的 `IMPLEMENTATIONS` | `AscendCImplementation.for_targets(...)`，填 `Support`、`BuildConfig`（`device`/`host`/`op_type`/`tiling`/`task_type`/`sync_policy`）、`NativeBinding`（Tensor 顺序、`dtype_signatures`、属性）与 `workspace_bound` |
-| 接口注册 | 同目录 `runner.py` | 可选。需要准入判断、常量或参数改写时提供（permute_qkv 的 `admission`）；纯标准 Tensor 适配可省略，框架用默认 runner，例如 `flashinfer/ascendc/fused_moe/histogram/` 只有 `implementation.py` |
-| 接口注册 | [`flashinfer/operators/attention/permute_qkv/operator.py`](../../flashinfer/operators/attention/permute_qkv/operator.py) 的 `OPERATOR` | 新语义才新增：`schema`、`output_names`、`tensor_shapes`、`infer` |
-| 测试脚本 | 逻辑 op 目录的 [`cases.py`](../../flashinfer/operators/attention/permute_qkv/cases.py) | 必需：`golden`（独立 CPU 参考）、`sample`、`CASE_PARAMETERS`、`TOLERANCES`。数值验收的全部输入与容差都来自这里 |
-| 测试脚本 | [`tests/operators/test_permute_qkv.py`](../../tests/operators/test_permute_qkv.py) | 必需，且各脚本形状一致，只有 `OP` 不同；硬件门控由实现声明带入，脚本不重复写 |
-| 算子文档 | [`docs/operators/attention/permute_qkv.md`](../operators/attention/permute_qkv.md) | 必需：一算子一页，章节固定为产品支持情况、功能说明、函数原型、参数说明、输出说明、实现、数值验证 |
+| kernel 代码 | [`csrc/kernels/gemm/matmul/op_kernel/`](../../csrc/kernels/gemm/matmul/op_kernel/) | `native.cpp` 定义具名 `__global__ __aicore__` 入口 `fi_matmul`，按 `__CCE_AICORE__` 选择 `arch22/`、`arch35/` 或 `common/` 下的实现头；matmul 只提供 `arch35/`，其他架构直接 `#error` |
+| kernel 代码 | 同算子 [`op_host/`](../../csrc/kernels/gemm/matmul/op_host/) | OpDef、推形与 host tiling。算子大时拆成 `*_def.cpp`、`*_infershape.cpp`、`*_tiling.cpp` / `*_tiling.h`，matmul 小到放在一个 `matmul.cpp` 里；host/device 共享的布局放 `include/`，matmul 的 tiling 结构在 [`include/flashinfer_ascend/matmul_tiling.h`](../../csrc/kernels/gemm/matmul/include/flashinfer_ascend/matmul_tiling.h) |
+| kernel 代码 | 同算子 `CMakeLists.txt` | 只在 `BuildConfig` 显式启用时生效，用于追加 host/kernel 编译选项；matmul 没有 |
+| 接口注册 | [`flashinfer/ascendc/gemm/matmul/implementation.py`](../../flashinfer/ascendc/gemm/matmul/implementation.py) 的 `IMPLEMENTATION` | 填 `Support`、`BuildConfig`（`device`/`host`/`op_type`/`tiling`/`task_type`/`sync_policy`）、`NativeBinding`（Tensor 顺序、`dtype_signatures`、属性）与 `workspace_bound`；ABI 相同的多目标改用 `AscendCImplementation.for_targets(...)` 一次声明全部 SoC |
+| 接口注册 | 同目录 [`runner.py`](../../flashinfer/ascendc/gemm/matmul/runner.py) | 可选。需要准入判断、常量或参数改写时提供；纯标准 Tensor 适配可省略，框架用默认 runner，例如 `flashinfer/ascendc/fused_moe/histogram/` 只有 `implementation.py` |
+| 接口注册 | [`flashinfer/operators/gemm/matmul/operator.py`](../../flashinfer/operators/gemm/matmul/operator.py) 的 `OPERATOR` | 新语义才新增：`schema`、`output_names`、`tensor_shapes`、`infer` |
+| 测试脚本 | 逻辑 op 目录的 [`cases.py`](../../flashinfer/operators/gemm/matmul/cases.py) | 必需：`golden`（独立 CPU 参考）、`sample`、`CASE_PARAMETERS`、`TOLERANCES`。数值验收的全部输入与容差都来自这里 |
+| 测试脚本 | [`tests/operators/test_matmul.py`](../../tests/operators/test_matmul.py) | 必需，且各脚本形状一致，只有 `OP` 不同；硬件门控由实现声明带入，脚本不重复写 |
+| 算子文档 | [`docs/operators/gemm/matmul.md`](../operators/gemm/matmul.md) | 必需：一算子一页，章节固定为产品支持情况、功能说明、函数原型、参数说明、输出说明、实现、数值验证 |
 | 算子文档 | [`docs/operators/README.md`](../operators/README.md) 对应族的表格 | 索引加一行：算子、SoC、一句话用途 |
 | 算子文档 | [`docs/backends/overview.md`](../backends/overview.md) | 逐 `op × backend × dtype × SoC` 一行，写明支持域与测试入口；多 SoC 分行 |
 | 算子文档 | 可选的 `csrc/kernels/<domain>/<op>/README.md` | 只有部分移植算子有，用于记录上游来源的参数表、约束和原工程构建命令 |
@@ -50,7 +56,7 @@ CANN runner 调用已有原生 API；reference 按相同后端声明协议提供
 
 ### catlass_dsl
 
-范本：`catlass_dsl/attention/single_prefill_catlass/Ascend950`，当前仓库唯一的 catlass_dsl 实现。
+范本：`catlass_dsl/attention/single_prefill_catlass/Ascend950`。matmul 没有 catlass_dsl 实现，而这是全仓唯一的一条 catlass_dsl 记录，所以本节用它。
 
 | 交付件 | 文件 | 说明 |
 | --- | --- | --- |
@@ -93,14 +99,7 @@ Ascend C 构建在 OpDef codegen 后强制校验 NativeBinding 与对应 ACLNN �
 
 作者在设备源码中直接定义具名的 `__global__ __aicore__` 函数，并在 `BuildConfig.device_entry` 中填写同一名称；默认值为 `fi_<算子名>`。构建强制核对它与 OpDef codegen 的 `opInterface.value` 一致，再由编译器检查真实定义。框架不使用 `FI_DEVICE_ENTRY` 重命名当前算子的源码入口。
 
-| 实现 | 源码入口 / device_entry |
-| --- | --- |
-| Matmul | `fi_matmul` |
-| MatmulBiasSiLU | `fi_matmul_bias_silu` |
-| CATLASS prefill | `fi_flash_attention` |
-| GroupedMatmulSwigluQuant | `fi_grouped_matmul_swiglu_quant` |
-| SparseFlashAttention | `fi_sparse_flash_attention` |
-| DsaSparseProlog | `dsa_sparse_prolog` |
+matmul 用的就是默认值：`csrc/kernels/gemm/matmul/op_kernel/native.cpp` 里定义 `fi_matmul`，`BuildConfig` 写 `device_entry="fi_matmul"`。其他实现的实际取值，用 `python -m flashinfer list-kernels --all` 选出 kernel 后读对应 `implementation.py` 的 `BuildConfig`。
 
 自定义名称需同步源码、`device_entry` 和 OpDef 的接口配置；失配终止构建。B/C 等多目标可以共享同一个源码入口，分别编译为各自的产物。源码入口、路由 `kernel_id`、ACLNN `host_entry` 各有用途；最终设备 ELF 符号由 CANN 按 OpType、摘要和 tiling key 生成，不等于源码函数名。
 
@@ -135,10 +134,10 @@ host hook 接收 CMake target，kernel hook 接收逻辑 handle。使用框架 h
 ```bash
 python -B -m flashinfer.operators generate
 python -B -m flashinfer.operators check
-python -B -m flashinfer.operators build --kernel-id ascendc/attention/sparse_flash_attention/native/Ascend910B --output-dir build/sfa-aot
+python -B -m flashinfer.operators build --kernel-id ascendc/gemm/matmul/native/op_package/Ascend950 --output-dir build/matmul-aot
 ```
 
-该 build 会冻结完整原生目录再只编译所选项，外部依赖要求见 [编译与交付](../ascendc_aot.md)。
+该 build 会冻结完整原生目录再只编译所选项，外部依赖要求见 [编译与交付](../ascendc_aot.md)。kernel ID 取自 `python -m flashinfer list-kernels --all`；matmul 的 Ascend C 实现只声明 Ascend950，其他算子按各自声明的 SoC 替换。
 
 
 通用测试用这些审核记录精确核对注册表、分 SoC 的 wheel 内容和 selftest 执行范围。运行 `python -m flashinfer list-kernels --all` 可查看当前环境的实际登记。
@@ -149,8 +148,8 @@ python -B -m flashinfer.operators build --kernel-id ascendc/attention/sparse_fla
 
 | 范本 | 公共定义 | 后端和源码 |
 | --- | --- | --- |
-| arch22 SFA | [operator/cases](../../flashinfer/operators/attention/sparse_flash_attention/) | [Ascend C 声明与 runner](../../flashinfer/ascendc/attention/sparse_flash_attention/)、[原生源码](../../csrc/kernels/attention/sparse_flash_attention/) |
-| GMM/SwiGLU/量化 | [operator/cases](../../flashinfer/operators/gemm/grouped_matmul_swiglu_quant/) | [原生适配](../../flashinfer/ascendc/gemm/grouped_matmul_swiglu_quant/)、[计算源码](../../csrc/kernels/gemm/grouped_matmul_swiglu_quant/) |
-| 三后端 Matmul | [逻辑定义](../../flashinfer/operators/gemm/matmul/operator.py) | [CANN](../../flashinfer/cann/gemm/matmul/)、[Ascend C](../../flashinfer/ascendc/gemm/matmul/)、[Triton](../../flashinfer/triton/gemm/matmul/) |
+| 三后端 Matmul | [operator/cases](../../flashinfer/operators/gemm/matmul/) | [CANN](../../flashinfer/cann/gemm/matmul/)、[Ascend C](../../flashinfer/ascendc/gemm/matmul/)、[Triton](../../flashinfer/triton/gemm/matmul/)、[原生源码](../../csrc/kernels/gemm/matmul/) |
+
+一份逻辑定义带三套后端声明：三者共享同一公共 schema、输出语义和 `out=`/`backend=`/`kernel_id=` 入口，各自只写本后端的 Support、runner 和计算实现。归模型所有的算子在此之上多一级 `models/<model>/`，参考实现见 [新增按模型划分的算子](adding-a-model-operator.md#参考实现)。
 
 公共协议代码：[definition](../../flashinfer/operators/definition.py)、[作者类型](../../flashinfer/operators/author_api.py)、[原生类型](../../flashinfer/ascendc/definition.py)、[生成](../../flashinfer/operators/authoring.py)、[执行编排](../../flashinfer/operators/runtime.py)。

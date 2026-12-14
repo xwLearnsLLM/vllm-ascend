@@ -29,15 +29,35 @@ def _load(path):
     return module
 
 
+MODELS = "models"
+
+
+def _authored(tree, filename):
+    """Generic ``<domain>/<op>/`` directories, then model-owned ones.
+
+    A model keeps its operators under ``models/<model>/<op>/`` in every tree
+    that carries them, so the model owns one directory per backend instead of
+    being scattered across the generic domains. The extra level is the only
+    difference; the yielded model name is empty for a generic operator.
+    """
+    for path in sorted(tree.glob("*/*/" + filename)):
+        if path.parent.parent.name == MODELS:
+            raise SchemaError("a model directory holds operators, not a declaration: " + str(path))
+        yield path, ""
+    for path in sorted((tree / MODELS).glob("*/*/" + filename)):
+        yield path, path.parent.parent.name
+
+
 def discover(source_root):
     root = Path(source_root).resolve()
     result, seen = [], set()
-    for path in sorted((root / "flashinfer/operators").glob("*/*/operator.py")):
+    for path, model in _authored(root / "flashinfer/operators", "operator.py"):
         operator = _load(path).OPERATOR
         if (
             not isinstance(operator, OperatorDefinition)
             or operator.name != path.parent.name
-            or operator.domain != path.parent.parent.name
+            or operator.model != model
+            or operator.domain != (model or path.parent.parent.name)
             or operator.op in seen
         ):
             raise SchemaError("logical operator directory/identity must be unique and match its declaration")
@@ -50,7 +70,7 @@ def discover_implementations(source_root):
     root = Path(source_root).resolve()
     result, seen = [], set()
     for backend in Backend:
-        for path in sorted((root / "flashinfer" / backend.value).glob("*/*/implementation.py")):
+        for path, _ in _authored(root / "flashinfer" / backend.value, "implementation.py"):
             module = _load(path)
             declarations = getattr(module, "IMPLEMENTATIONS", None)
             if declarations is None:
@@ -69,10 +89,21 @@ def discover_implementations(source_root):
 
 def _runtime_files(root, directory):
     paths = set(directory.rglob("*.py"))
-    # Shared primitives are authoritative inputs too, rather than untracked imports.
-    for parent in (directory.parent, directory.parent.parent):
+    # Shared primitives are authoritative inputs too, rather than untracked
+    # imports. The ``models/<model>/`` level would otherwise consume one step of
+    # this walk, so a model-owned operator climbs one further and pins the same
+    # tree-root primitives as a generic one.
+    parents = [directory.parent, directory.parent.parent]
+    if directory.parent.parent.name == MODELS:
+        parents.append(directory.parent.parent.parent)
+    for parent in parents:
         paths.update(parent.glob("_*.py"))
-    for domain in (root / "flashinfer/operators" / directory.parent.name,):
+    # The matching definition directory for a backend directory: one level
+    # deeper when the operator belongs to a model.
+    owner = root / "flashinfer/operators"
+    if directory.parent.parent.name == MODELS:
+        owner = owner / MODELS
+    for domain in (owner / directory.parent.name,):
         if domain.is_dir():
             paths.update(domain.glob("_*.py"))
     return {
@@ -86,6 +117,7 @@ def operator_record(root, directory, operator):
     return dict(
         name=operator.name,
         domain=operator.domain,
+        model=operator.model,
         op=operator.op,
         module=".".join((directory / "operator.py").relative_to(root).with_suffix("").parts),
         export=bool(operator.schema and operator.public_entry is None),

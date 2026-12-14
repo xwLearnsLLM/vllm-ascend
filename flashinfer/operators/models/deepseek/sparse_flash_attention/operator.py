@@ -9,7 +9,7 @@ import math
 from flashinfer.operators import Invocation, OperatorDefinition, OutputSpec
 from flashinfer.runtime import InferenceSpec
 
-OP = "attention.sparse_flash_attention"
+OP = "deepseek.sparse_flash_attention"
 INT64_MAX = 2**63 - 1
 INPUT_NAMES = (
     "query",
@@ -178,7 +178,8 @@ def validate_values(arguments):
 
 OPERATOR = OperatorDefinition(
     name="sparse_flash_attention",
-    domain="attention",
+    domain="deepseek",
+    model="deepseek",
     op=OP,
     schema="(Tensor query, Tensor key, Tensor value, Tensor sparse_indices, float scale_value, *, Tensor? block_table=None, Tensor? actual_seq_lengths_query=None, Tensor? actual_seq_lengths_kv=None, Tensor? query_rope=None, Tensor? key_rope=None, int sparse_block_size=1, str layout_query='BSND', str layout_kv='BSND', int sparse_mode=3, int pre_tokens=9223372036854775807, int next_tokens=9223372036854775807, int attention_mode=2, bool return_softmax_lse=False) -> (Tensor, Tensor, Tensor)",
     output_names=("attention_out", "softmax_max", "softmax_sum"),

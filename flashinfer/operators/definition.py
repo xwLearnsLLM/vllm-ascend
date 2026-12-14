@@ -69,6 +69,11 @@ class OperatorDefinition:
     name: str
     domain: str
     op: str
+    # Non-empty for an operator owned by a model rather than a generic domain.
+    # It names the directory level under ``models/`` in every tree that carries
+    # the operator (definition, each backend, and csrc), and it is also the
+    # domain, so the public namespace is ``flashinfer.<model>``.
+    model: str = ""
     schema: str = ""
     output_names: tuple = ()
     infer: object = None
@@ -82,6 +87,8 @@ class OperatorDefinition:
         if (
             not re.fullmatch(r"[a-z][a-z0-9_]*", self.name)
             or not re.fullmatch(r"[a-z][a-z0-9_]*", self.domain)
+            or self.model
+            and (not re.fullmatch(r"[a-z][a-z0-9_]*", self.model) or self.model != self.domain)
             or not isinstance(self.op, str)
             or not self.op
             or self.infer is not None
@@ -107,6 +114,16 @@ class OperatorDefinition:
             ):
                 raise SchemaError("operator schema/output names are inconsistent")
             signature(declarations)
+
+    @property
+    def package_parent(self):
+        """Dotted parent package of this operator inside any tree that carries it."""
+        return "models." + self.model if self.model else self.domain
+
+    @property
+    def relative_directory(self):
+        """Path of this operator below a tree root, as a posix string."""
+        return self.package_parent.replace(".", "/") + "/" + self.name
 
     @property
     def arguments(self):

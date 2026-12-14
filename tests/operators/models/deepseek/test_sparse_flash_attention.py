@@ -1,10 +1,10 @@
-"""Numerical acceptance for attention.sparse_flash_attention: the public call against the author's CPU golden."""
+"""Numerical acceptance for deepseek.sparse_flash_attention: flashinfer.deepseek.<op> against the author's CPU golden."""
 
 import pytest
 
 from tests.operators.conftest import check_public_case, public_cases
 
-OP = "attention.sparse_flash_attention"
+OP = "deepseek.sparse_flash_attention"
 
 
 @pytest.mark.parametrize("configuration", public_cases(OP))

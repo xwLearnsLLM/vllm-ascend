@@ -86,11 +86,13 @@ csrc/kernels/<domain>/<op>/
 build/generated/             生成 recipe、索引、Descriptor 与冻结 spec
 ```
 
+归某个模型所有而不是归通用族所有的算子，在上面每一棵树里都多一级 `models/<model>/`：`flashinfer/operators/models/<model>/<算子>/`、`flashinfer/<backend>/models/<model>/<算子>/`、`csrc/kernels/models/<model>/<算子>/`。公共接口相应是 `flashinfer.<model>.<算子>`，不进 `flashinfer` 顶层。框架里没有写死任何模型名，目录层级就是声明。两种分类的区别、交付件清单与现有实例见 [新增按模型划分的算子](../development/adding-a-model-operator.md)。
+
 目录发现、公共 schema 的 functional/out/FakeTensor、源摘要、生成资源、构建缓存、包验证和 wheel 收集由框架承担。计算本体、真实 ABI/能力、必要 runner、可选 CMake、独立 golden 由作者承担；原生绑定不自动推断硬件支持。
 
 源码从 Python 声明发现，安装包从 `flashinfer/data/` 校验索引与冻结身份。安装资源缺失或损坏不会偷偷扫描相邻源码。CANN/Triton/Ascend C 各自注册 Descriptor，共享逻辑 op，不把所有后端 ABI 塞进公共定义。
 
-代码：[OperatorDefinition](../../flashinfer/operators/definition.py#L80)、[generate](../../flashinfer/operators/authoring.py#L124)、[execute](../../flashinfer/operators/runtime.py#L84)、[AscendCImplementation](../../flashinfer/ascendc/definition.py#L76)、[data_root](../../flashinfer/_resources.py#L28)。
+代码：[OperatorDefinition](../../flashinfer/operators/definition.py#L80)、[generate](../../flashinfer/operators/authoring.py#L138)、[execute](../../flashinfer/operators/runtime.py#L84)、[AscendCImplementation](../../flashinfer/ascendc/definition.py#L76)、[data_root](../../flashinfer/_resources.py#L28)。
 
 ## 特殊路径
 

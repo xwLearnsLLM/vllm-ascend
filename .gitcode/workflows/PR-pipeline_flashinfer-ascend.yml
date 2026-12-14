@@ -15,7 +15,7 @@ on:
 
   pull_request_comment:
     types: [created]
-    branches: [ 'master' ]
+    branches: [ 'master', 'develop' ]
     comments: [ '^(?:/)?compile$' ]
 
 env:

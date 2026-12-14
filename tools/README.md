@@ -63,7 +63,7 @@ python -B -m tools.export_tuning_data --output-dir build/tuning-release
 ```bash
 python -B -m flashinfer.operators generate
 python -B -m flashinfer.operators check
-python -B -m flashinfer.operators build --kernel-id ascendc/attention/sparse_flash_attention/native/Ascend910B --output-dir build/sfa-aot
+python -B -m flashinfer.operators build --kernel-id ascendc/gemm/matmul/native/op_package/Ascend950 --output-dir build/matmul-aot
 ```
 
 多目标 AOT、原生桥和 wheel 配置见 [编译与交付](../docs/ascendc_aot.md)，数值与安装验收见 [测试说明](../tests/README.md)。
