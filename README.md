@@ -78,7 +78,7 @@ Mixed BatchAttention 的默认 NPU provider、完整 MLA/块稀疏 Attention、�
 | `cann` | 已安装的 Torch/TorchNPU/CANN API 或组合 | 本框架无设备编译步骤 |
 | `ascendc` | 本仓 Ascend C 原生实现，v2 ACLNN op-package | AOT；部分实现允许受控缺包 JIT |
 | `triton` | Matmul、Gemma fused Add RMSNorm 的 Triton kernel | JIT |
-| `catlass_dsl` | CATLASS DSL 写的 dense prefill kernel，仅 Ascend950 一条记录 | JIT；需可选依赖 `ascend-catlass-dsl` |
+| `catlass_dsl` | CATLASS DSL 写的 dense prefill kernel，仅 Ascend950 一条记录 | JIT；需可选依赖 `ascend-catlass` |
 | `reference` | 显式参考实现 | 随 Python 包提供 |
 
 | 产品系列 | 物理 SoC | 源码架构 | wheel 包名 | 原生 AOT 算子示例 |

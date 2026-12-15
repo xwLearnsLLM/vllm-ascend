@@ -178,7 +178,7 @@ class PythonImplementation(ImplementationDefinition):
         metadata = dict(self._metadata)
         if self.source is not None:
             metadata["source"] = self.source.source_ref(self.directory, Path(__file__).resolve().parents[1])
-        if self.BACKEND in (Backend.TRITON, Backend.CATLASS_DSL):
+        if self.BACKEND in (Backend.TRITON, Backend.CATLASS_DSL, Backend.TILELANG):
             metadata.setdefault("compile_mode", CompileMode.JIT)
         value = KernelDescriptor(
             self.kernel_id,
@@ -217,6 +217,10 @@ class TritonImplementation(PythonImplementation):
 
 class CatlassDslImplementation(PythonImplementation):
     BACKEND = Backend.CATLASS_DSL
+
+
+class TileLangImplementation(PythonImplementation):
+    BACKEND = Backend.TILELANG
 
 
 class ReferenceImplementation(PythonImplementation):

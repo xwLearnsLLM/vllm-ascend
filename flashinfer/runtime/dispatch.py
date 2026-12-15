@@ -86,6 +86,7 @@ _BACKEND_GROUPS = {
     Backend.ASCENDC: None,
     Backend.TRITON: None,
     Backend.CATLASS_DSL: None,
+    Backend.TILELANG: None,
     Backend.EXTERNAL: "external",
     Backend.CUSTOM: None,
     Backend.REFERENCE: "reference",

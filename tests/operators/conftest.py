@@ -110,7 +110,7 @@ def aot_runtime(local_aot_release, monkeypatch):
     monkeypatch.setenv("FLASHINFER_NPU_TUNING_DB", "")
 
 
-def public_cases(op):
+def public_cases(op, *, backend="ascendc"):
     """pytest params for one operator: every declared case of every implementation.
 
     ``aot_params`` already carries each implementation's ``requires_soc`` and
@@ -123,16 +123,16 @@ def public_cases(op):
     from flashinfer.operators.testing import case_parameters
 
     params = []
-    for param in aot_params(op):
+    for param in aot_params(op, backend=backend):
         (impl,) = param.values
         for index, configuration in enumerate(case_parameters(cases_module(op), impl.kernel_id)):
             params.append(pytest.param(configuration, marks=param.marks, id=f"{param.id}-case{index}"))
     if not params:
-        raise AssertionError("no declared implementation or numerical case for " + op)
+        raise AssertionError("no declared implementation or numerical case for %s on backend %s" % (op, backend))
     return params
 
 
-def check_public_case(npu_runtime, op, configuration):
+def check_public_case(npu_runtime, op, configuration, *, backend=None):
     """Call the exported public entry and compare every output to the golden.
 
     The call is the default route, not a pinned kernel id: that is the path a
@@ -164,6 +164,10 @@ def check_public_case(npu_runtime, op, configuration):
         call = getattr(owner, operator.name)
     cases = cases_module(op)
     args, options, expected = cases.sample(torch, torch_npu, **configuration)
+    if backend is not None:
+        # Without this the default route decides, which stops testing the
+        # backend the script is named after as soon as a second one is declared.
+        options = dict(options, backend=backend)
     if is_void_mutation(operator, cases):
         run_void_mutation(torch, call, cases, args, options, expected)
         return

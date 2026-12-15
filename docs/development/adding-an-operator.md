@@ -29,9 +29,9 @@
 
 CANN runner 调用已有原生 API；reference 按相同后端声明协议提供显式参考。全仓只有根目录 `LICENSE` 一份许可全文（CANN 开源许可）；移植源文件开头保留版权行与来源注释，不再逐文件写授权声明，也不在每个算子目录维护重复许可证或手填 provenance JSON。
 
-## 交付件清单：catlass_dsl 与 AscendC
+## 交付件清单：AscendC、catlass_dsl 与 tilelang
 
-本仓自研 kernel 有两种写法，交付件的数量和位置不同：AscendC 把计算写在 `csrc/` 的 C++ 源码里，走 AOT 编译和打包；catlass_dsl 把计算写在后端目录的 Python DSL 里，调用时 JIT 编译。下面两张表按 kernel 代码、接口注册、测试脚本、算子文档四项列出各自的实际文件，路径取自仓库现有算子。
+本仓自研 kernel 有两类写法，交付件的数量和位置不同：AscendC 把计算写在 `csrc/` 的 C++ 源码里，走 AOT 编译和打包；catlass_dsl 和 tilelang 把计算写在后端目录的 Python DSL 里，调用时 JIT 编译。下面三张表按 kernel 代码、接口注册、测试脚本、算子文档四项列出各自的实际文件，路径取自仓库现有算子。
 
 ### AscendC
 
@@ -64,11 +64,30 @@ CANN runner 调用已有原生 API；reference 按相同后端声明协议提供
 | 接口注册 | 同目录 [`implementation.py`](../../flashinfer/catlass_dsl/attention/single_prefill_catlass/implementation.py) 的 `IMPLEMENTATION` | `CatlassDslImplementation`，填 `kernel_id`、`target_soc`、`Support`、`KernelConstraints`、`source=PythonKernel(language="catlass_dsl")`、`runner_factory` |
 | 接口注册 | 同目录 [`runner.py`](../../flashinfer/catlass_dsl/attention/single_prefill_catlass/runner.py) | 必需：负责 `tla.compile`、`from_dlpack` 包装、block 数，以及按 `(device, dtype)` 缓存已编译结果 |
 | 接口注册 | 逻辑 op 的 `operator.py` | 已有逻辑 op 时复用，不新增 |
-| 测试脚本 | 当前没有 | `tests/operators/` 的参数化只展开 `backend="ascendc"` 的实现，catlass_dsl 记录不会被跑到。新增此类实现时，本仓目前没有现成的数值验收入口 |
+| 测试脚本 | 当前没有 | 入口已具备：`public_cases(OP, backend="catlass_dsl")` 配合 `check_public_case(..., backend="catlass_dsl")` 即可展开该后端的实现并在调用上钉住它。缺的是逻辑 op 的 `cases.py`，补上即可接入 |
 | 算子文档 | 对应的 [`docs/operators/<族>/<算子>.md`](../operators/) 的 `实现` 表 | 加一行 kernel ID，编译方式写 `jit`，并写明它不被默认路由选中 |
-| 算子文档 | [`docs/backends/overview.md`](../backends/overview.md) | 与 Ascend C 记录分行，注明依赖 `ascend-catlass-dsl`、须显式选择，以及是否有测试覆盖 |
+| 算子文档 | [`docs/backends/overview.md`](../backends/overview.md) | 与 Ascend C 记录分行，注明依赖 `ascend-catlass`、须显式选择，以及是否有测试覆盖 |
 
-框架按 `flashinfer/<backend>/<domain>/<op>/implementation.py` 的路径自动发现实现，目录名 `catlass_dsl` 即 `Backend.CATLASS_DSL` 的值，无需改动任何注册表。该后端依赖可选的 `ascend-catlass-dsl`（`pyproject.toml` 的 `catlass-dsl` extra），且 `FLASHINFER_NPU_JIT_DISABLE=1` 时不可用。
+框架按 `flashinfer/<backend>/<domain>/<op>/implementation.py` 的路径自动发现实现，目录名 `catlass_dsl` 即 `Backend.CATLASS_DSL` 的值，无需改动任何注册表。该后端依赖可选的 `ascend-catlass`（`pyproject.toml` 的 `catlass-dsl` extra），且 `FLASHINFER_NPU_JIT_DISABLE=1` 时不可用。
+
+### tilelang
+
+范本：`tilelang/deepseek/engram_gate_fwd/Ascend950`，全仓唯一一条 tilelang 记录，且是按模型划分的算子，所以路径带 `models/<model>/`。
+
+| 交付件 | 文件 | 说明 |
+| --- | --- | --- |
+| kernel 代码 | [`flashinfer/tilelang/models/deepseek/engram_gate_fwd/kernels.py`](../../flashinfer/tilelang/models/deepseek/engram_gate_fwd/kernels.py) | `@tilelang.jit` 装饰的工厂返回 `@T.prim_func`，`from tilelang.ascend import language as T` 与 `language.simd as S`。没有 `csrc/` 源码、没有 OpDef、没有 CMake |
+| 接口注册 | 同目录 [`implementation.py`](../../flashinfer/tilelang/models/deepseek/engram_gate_fwd/implementation.py) 的 `IMPLEMENTATION` | `TileLangImplementation`，填 `kernel_id`、`target_soc`、`Support`、`source=PythonKernel(language="tilelang")`、`runner_factory` |
+| 接口注册 | 同目录 [`runner.py`](../../flashinfer/tilelang/models/deepseek/engram_gate_fwd/runner.py) | 必需：拒绝 JIT 被禁的场景、给出缺依赖时的明确报错、从设备属性取 vector core 数，并按全部特化参数缓存已编译 kernel |
+| 接口注册 | 逻辑 op 的 [`operator.py`](../../flashinfer/operators/models/deepseek/engram_gate_fwd/operator.py) | 新语义才新增：`schema`、`output_names`、`tensor_shapes`、`infer` |
+| 测试脚本 | 逻辑 op 目录的 [`cases.py`](../../flashinfer/operators/models/deepseek/engram_gate_fwd/cases.py) | 必需，与 Ascend C 同一份协议 |
+| 测试脚本 | [`tests/operators/models/deepseek/test_engram_gate_fwd.py`](../../tests/operators/models/deepseek/test_engram_gate_fwd.py) | 必需。不取 `aot_runtime`：该 fixture 会设 `FLASHINFER_NPU_JIT_DISABLE=1`，使调用时编译的后端不可用。用 `public_cases(OP, backend="tilelang")` 展开，并在调用上钉住 backend |
+| 算子文档 | [`docs/operators/models/deepseek/engram_gate_fwd.md`](../operators/models/deepseek/engram_gate_fwd.md) | 必需：一算子一页 |
+| 算子文档 | [`docs/operators/README.md`](../operators/README.md) 与 [`docs/backends/overview.md`](../backends/overview.md) | 索引与逐 `op × backend × dtype × SoC` 各加一行 |
+
+发现方式同上，目录名 `tilelang` 即 `Backend.TILELANG` 的值。该后端依赖可选的 `tilelang`（`pyproject.toml` 的 `tilelang` extra，`tilelang.ascend` 方言随上游 wheel 提供），且 `FLASHINFER_NPU_JIT_DISABLE=1` 时不可用。
+
+声明上有两处与 Ascend C 不同，都来自框架构造签名的方式：缺席的可选张量在签名里 dtype 写作字面量 `"none"`，所以 `Support.dtypes` 要带上它；逐张量的 `physical_layouts` 对可选张量无法判定，改用 `contiguous=True` 配合 `infer` 里的布局校验。另外 `auxiliary_outputs` 是精确匹配而非可选集合，辅助输出随参数开关的算子要为每种取值各写一个 `CapabilityCase`。
 
 ## 公共定义
 

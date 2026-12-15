@@ -112,8 +112,11 @@ def test_a_new_model_is_directories_only(tmp_path):
         "flashinfer/operators/models/kimi/fused_attention",
         DECLARATION % ("fused_attention", "kimi", "kimi", "kimi.fused_attention"),
     )
-    # Every backend reads the same level, so the model owns one directory in each.
-    for backend in ("ascendc", "triton", "cann", "catlass_dsl"):
+    # Every backend reads the same level, so the model owns one directory in
+    # each. These are the backends whose directories hold implementations, not
+    # every Backend member: the enum also carries source and trust labels that
+    # own no tree.
+    for backend in ("ascendc", "triton", "cann", "catlass_dsl", "tilelang"):
         _declare(
             tmp_path,
             "flashinfer/%s/models/kimi/fused_attention" % backend,
@@ -123,7 +126,7 @@ def test_a_new_model_is_directories_only(tmp_path):
     assert (operator.model, operator.domain, operator.op) == ("kimi", "kimi", "kimi.fused_attention")
     assert operator.relative_directory == "models/kimi/fused_attention" and directory == expected
     declarations = discover_implementations(tmp_path)
-    assert {d.backend.value for _, _, d in declarations} == {"ascendc", "triton", "cann", "catlass_dsl"}
+    assert {d.backend.value for _, _, d in declarations} == {"ascendc", "triton", "cann", "catlass_dsl", "tilelang"}
     for _, _, declaration in declarations:
         assert isinstance(declaration, ImplementationDefinition) and declaration.op == operator.op
 

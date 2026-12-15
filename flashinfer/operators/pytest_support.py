@@ -23,10 +23,17 @@ def implementation_param(implementation):
     return pytest.param(implementation, id=descriptor.kernel_id, marks=marks)
 
 
-def aot_params(op=None):
+def aot_params(op=None, *, backend="ascendc"):
+    """Pytest params for one backend's implementations, optionally of one operator.
+
+    Ascend C is the default because the production AOT matrix is built from it.
+    A backend that compiles at call time passes its own name; the parameters it
+    gets carry the same requires_soc and real_compile marks, so a per-backend
+    acceptance script still inherits its hardware gating from the declaration.
+    """
     from .implementation import implementations
 
-    return [implementation_param(d) for d in implementations(backend="ascendc") if op is None or d.op == op]
+    return [implementation_param(d) for d in implementations(backend=backend) if op is None or d.op == op]
 
 
 def prepare_release(name, directory, *, kernel_id=None):

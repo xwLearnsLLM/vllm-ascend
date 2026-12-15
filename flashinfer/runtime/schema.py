@@ -39,6 +39,7 @@ class Backend(str, Enum):
     ASCENDC = "ascendc"
     TRITON = "triton"
     CATLASS_DSL = "catlass_dsl"
+    TILELANG = "tilelang"
     EXTERNAL = "external"
     CUSTOM = "custom"
     REFERENCE = "reference"

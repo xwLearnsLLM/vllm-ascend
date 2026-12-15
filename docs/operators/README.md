@@ -55,6 +55,7 @@
 
 | 算子 | SoC | 说明 |
 | --- | --- | --- |
+| [`engram_gate_fwd`](models/deepseek/engram_gate_fwd.md) | A5 | Engram 门控前向，RMSNorm 点积经钳位带符号开方与 sigmoid 成门 |
 | [`sparse_flash_attention`](models/deepseek/sparse_flash_attention.md) | A2、A3 | MLA 稀疏注意力，可选 RoPE 与分页 KV |
 
 ## GEMM

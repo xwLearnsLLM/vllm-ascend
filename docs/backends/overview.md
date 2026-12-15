@@ -25,7 +25,8 @@ print(cap.to_dict())
 | `cann` | 调用已安装的 Torch/TorchNPU/CANN 算子或组合 | 各算子单独限制 SoC、dtype 和布局 |
 | `ascendc` | 本仓 v2 op-package，ACLNN + TorchNPU 桥 | 每个原生实现绑定一个物理 SoC |
 | `triton` | 后端目录内的 Triton kernel，首次需要时 JIT | 例如 Matmul 与 Gemma fused Add RMSNorm |
-| `catlass_dsl` | 后端目录内的 CATLASS DSL（`catlass.tla`）kernel，调用时 JIT | 当前只有 `single_prefill_catlass` 的 Ascend950 一条记录；需要可选依赖 `ascend-catlass-dsl`，且 `FLASHINFER_NPU_JIT_DISABLE=1` 时不可用 |
+| `tilelang` | 后端目录内的 TileLang kernel，调用时 JIT | 当前只有 `deepseek.engram_gate_fwd` 的 Ascend950 一条记录；需要可选依赖 `tilelang`，且 `FLASHINFER_NPU_JIT_DISABLE=1` 时不可用 |
+| `catlass_dsl` | 后端目录内的 CATLASS DSL（`catlass.tla`）kernel，调用时 JIT | 当前只有 `single_prefill_catlass` 的 Ascend950 一条记录；需要可选依赖 `ascend-catlass`，且 `FLASHINFER_NPU_JIT_DISABLE=1` 时不可用 |
 | `reference` | 显式参考计算 | 由调用者显式选择 |
 
 `custom`、`external` 是运行时扩展入口，当前没有内建数学算子记录；`aclnn`、`ascendc_aot`、`ascendc_jit` 是代码接受的后端枚举，当前全局目录没有对应记录。枚举存在不等于后端已部署。
@@ -61,7 +62,7 @@ print(cap.to_dict())
 | <a id="op-ascendc-single-prefill-catlass"></a>`ascendc.single_prefill_catlass` | `ascendc` | bfloat16, float16 | Ascend950 | **Partial** — S=128..512 / 128; T=128..512 / 128; H=1..8 / 1; D=128..128 / 128；physical=ND；公共 Tensor 契约准入；原生 dtype 组合数=2；missing 后按策略 JIT | [test_single_prefill_catlass](../../tests/operators/test_single_prefill_catlass.py) |
 | `ascendc.single_prefill_catlass` | `ascendc` | bfloat16, float16 | Ascend910B | **Partial** — 相同 dense/NHD、非 causal envelope；S/T=128..512 / 128、H=1..8、D=128；独立 arch22 tiling/工作区；missing 后按策略 JIT | [test_single_prefill_catlass](../../tests/operators/test_single_prefill_catlass.py) |
 | `ascendc.single_prefill_catlass` | `ascendc` | bfloat16, float16 | Ascend910C | **Partial** — 共用 arch22 源码/runner；A3 真机数值未验证； 相同 dense/NHD、非 causal envelope；S/T=128..512 / 128、H=1..8、D=128；独立 arch22 tiling/工作区；missing 后按策略 JIT | [test_single_prefill_catlass](../../tests/operators/test_single_prefill_catlass.py) |
-| `ascendc.single_prefill_catlass` | `catlass_dsl` | bfloat16, float16 | Ascend950 | **Partial** — 同一公共入口的 JIT 实现，须显式选 `backend="catlass_dsl"` 或该 kernel ID，默认 auto 先命中同 op 的 `ascendc` 记录；S/T=128..512 / 128、H=1..8、D=128；physical=ND；要求可选依赖 `ascend-catlass-dsl` 且 JIT 未禁用 | 无：本仓测试不覆盖该实现 |
+| `ascendc.single_prefill_catlass` | `catlass_dsl` | bfloat16, float16 | Ascend950 | **Partial** — 同一公共入口的 JIT 实现，须显式选 `backend="catlass_dsl"` 或该 kernel ID，默认 auto 先命中同 op 的 `ascendc` 记录；S/T=128..512 / 128、H=1..8、D=128；physical=ND；要求可选依赖 `ascend-catlass` 且 JIT 未禁用 | [test_single_prefill_catlass_dsl](../../tests/operators/test_single_prefill_catlass_dsl.py) |
 | <a id="op-attention-batch-decode-paged"></a>`attention.batch_decode_paged` | `cann` | bfloat16, float16 | Ascend950 | **Partial** — logical=NHD,HND；head_dim 为 64 或 128 | 无（本仓不实现该 kernel） |
 | <a id="op-attention-batch-prefill-paged"></a>`attention.batch_prefill_paged` | `cann` | bfloat16, float16 | Ascend950 | **Partial** — logical=NHD,HND；head_dim 为 64 或 128 | 无（本仓不实现该 kernel） |
 | <a id="op-attention-batch-prefill-ragged"></a>`attention.batch_prefill_ragged` | `cann` | bfloat16, float16 | Ascend950 | **Partial** — logical=NHD,HND；head_dim 为 64 或 128 | 无（本仓不实现该 kernel） |
@@ -75,6 +76,7 @@ print(cap.to_dict())
 | `attention.unpermute_qkv` | `ascendc` | bfloat16, float16 | Ascend910C | **Partial** — arch22 交叉编译，真机精度待验证 | [test_unpermute_qkv](../../tests/operators/test_unpermute_qkv.py) |
 | <a id="op-attention-dsa-sparse-prolog"></a>`attention.dsa_sparse_prolog` | `ascendc` | bfloat16, float16, float32 | Ascend910B | **Partial** — ND 权重的 TND/BS、FP16/BF16、显式或推导 scale；AOT-only；原生 dtype 组合数=2 | [test_dsa_sparse_prolog](../../tests/operators/test_dsa_sparse_prolog.py) |
 | `attention.dsa_sparse_prolog` | `ascendc` | bfloat16, float16, float32 | Ascend910C | **Partial** — 与 Ascend910B 共用 arch22 源码和 runner；AOT-only；原生 dtype 组合数=2 | [test_dsa_sparse_prolog](../../tests/operators/test_dsa_sparse_prolog.py) |
+| <a id="op-deepseek-engram-gate-fwd"></a>`deepseek.engram_gate_fwd` | `tilelang` | bfloat16, float32, bool | Ascend950 | **Partial** — 2 组完整能力组合（随 save_for_backward 切换辅助输出）；hc_mult=4；hidden_size 为 128 的倍数，上限 8192；连续 ND；JIT-only | [test_engram_gate_fwd](../../tests/operators/models/deepseek/test_engram_gate_fwd.py) |
 | <a id="op-deepseek-sparse-flash-attention"></a>`deepseek.sparse_flash_attention` | `ascendc` | bfloat16, float16, float32, int32 | Ascend910B | **Partial** — 2 组完整能力组合；MLA D=512; KV head=1; 连续 ND；BSND/TND/分页；AOT-only；原生 dtype 组合数=2 | [test_sparse_flash_attention](../../tests/operators/models/deepseek/test_sparse_flash_attention.py) |
 | `deepseek.sparse_flash_attention` | `ascendc` | bfloat16, float16, float32, int32 | Ascend910C | **Partial** — 共用 arch22 源码/runner；A3 真机数值未验证； 2 组完整能力组合；MLA D=512; KV head=1; 连续 ND；BSND/TND/分页；AOT-only；原生 dtype 组合数=2 | [test_sparse_flash_attention](../../tests/operators/models/deepseek/test_sparse_flash_attention.py) |
 | <a id="op-cascade-merge-state"></a>`cascade.merge_state` | `cann` | bfloat16, float16, float32 | Ascend910B, Ascend910C, Ascend950 | **Supported** — 使用公共 Tensor 契约及 runner 校验；存在目标后端数值测试定义 | 无（本仓不实现该 kernel） |

@@ -34,7 +34,11 @@ def _vector_at(tensor, row, column, width):
 def _cast_contiguous(value, dtype, mask):
     narrow = value.to(
         dtype,
-        tla.params.CastParams(reg_slot=tla.params.RegSlot.ZERO, round_mode=tla.params.RoundMode.CAST_ROUND),
+        tla.params.CastParams(
+            reg_slot=tla.params.RegSlot.ZERO,
+            round_mode=tla.params.RoundMode.CAST_ROUND,
+            sat_mode=tla.params.SatMode.NOSAT,
+        ),
         mask=mask,
     )
     packed, _ = tla.deinterleave(narrow, narrow)
@@ -55,7 +59,7 @@ def _softmax_tile(scores, probs, maxima, sums, next_maxima, rescale, dtype, firs
             if not first:
                 prior_peak = _scalar_at(maxima, row_index).load(params=broadcast)
                 block_peak = tla.max(block_peak, prior_peak, mask=scalar)
-            _scalar_at(next_maxima, row_index).store(block_peak, tla.params.UnalignStoreParams(), mask=scalar)
+            _scalar_at(next_maxima, row_index).store(block_peak, tla.params.UnalignStoreParams())
         tla.local_mem_bar(tla.params.MemType.VEC_STORE, tla.params.MemType.VEC_LOAD)
         for r in tla.range(VECTOR_ROWS):
             score = _vector_at(scores, r, 0, KV_TILE).load()
@@ -69,9 +73,9 @@ def _softmax_tile(scores, probs, maxima, sums, next_maxima, rescale, dtype, firs
                 old_sum = _scalar_at(sums, r).load(params=broadcast)
                 correction = tla.exp(tla.sub(old_peak, peak, mask=full), mask=full)
                 total = tla.add(total, tla.mul(old_sum, correction, mask=full), mask=scalar)
-            _scalar_at(maxima, r).store(peak, tla.params.UnalignStoreParams(), mask=scalar)
-            _scalar_at(sums, r).store(total, tla.params.UnalignStoreParams(), mask=scalar)
-            _scalar_at(rescale, r).store(correction, tla.params.UnalignStoreParams(), mask=scalar)
+            _scalar_at(maxima, r).store(peak, tla.params.UnalignStoreParams())
+            _scalar_at(sums, r).store(total, tla.params.UnalignStoreParams())
+            _scalar_at(rescale, r).store(correction, tla.params.UnalignStoreParams())
             _vector_at(probs, r, 0, KV_TILE).store(_cast_contiguous(weights, dtype, full), mask=narrow)
 
 
@@ -117,10 +121,10 @@ def dense_prefill(
     qk_ready = tla.cross_flag("qk_ready")
     probs_ready = tla.cross_flag("probs_ready")
     pv_ready = tla.cross_flag("pv_ready")
-    l1_ready = tla.flag("l1_ready", tla.arch.MTE2, tla.arch.MTE1)
-    l0_ready = tla.flag("l0_ready", tla.arch.MTE1, tla.arch.CUBE)
-    cube_done = tla.flag("cube_done", tla.arch.CUBE, tla.arch.FIX)
-    vector_done = tla.flag("vector_done", tla.arch.VECTOR, tla.arch.MTE3)
+    l1_ready = tla.flag("l1_ready", tla.pipes.MTE2, tla.pipes.MTE1)
+    l0_ready = tla.flag("l0_ready", tla.pipes.MTE1, tla.pipes.CUBE)
+    cube_done = tla.flag("cube_done", tla.pipes.CUBE, tla.pipes.FIX)
+    vector_done = tla.flag("vector_done", tla.pipes.VECTOR, tla.pipes.MTE3)
     l1_q = tla.allocate(Q_TILE * HEAD_DIM, dtype, tla.AddressSpace.l1, 512)
     l1_k = tla.allocate(HEAD_DIM * KV_TILE, dtype, tla.AddressSpace.l1, 512)
     l1_v = tla.allocate(KV_TILE * HEAD_DIM, dtype, tla.AddressSpace.l1, 512)
@@ -196,9 +200,9 @@ def dense_prefill(
                 tla.set_flag(cube_done)
                 tla.wait_flag(cube_done)
                 tla.copy(score, score_l0c, split_rows)
-                tla.cross_core_set_flag(qk_ready, tla.arch.FIX)
+                tla.cross_core_set_flag(qk_ready, tla.pipes.FIX)
 
-                tla.cross_core_wait_flag(probs_ready, tla.arch.MTE1)
+                tla.cross_core_wait_flag(probs_ready, tla.pipes.MTE1)
                 tla.copy(p_l0a, l1_probs)
                 tla.set_flag(l0_ready)
                 tla.wait_flag(l0_ready)
@@ -206,10 +210,11 @@ def dense_prefill(
                 tla.set_flag(cube_done)
                 tla.wait_flag(cube_done)
                 tla.copy(pv, pv_l0c, split_rows)
-                tla.cross_core_set_flag(pv_ready, tla.arch.FIX)
+                tla.cross_core_set_flag(pv_ready, tla.pipes.FIX)
                 tla.pipe_barrier(tla.pipes.ALL)
 
             with tla.vector():
+                tla.arch.set_ctrl(tla.params.CTRLValue(saturation_strategy=tla.params.OverrideStrategy.USE_API))
                 scores = _row_major(ub_s, VECTOR_ROWS, KV_TILE)
                 probs = _row_major(ub_p, VECTOR_ROWS, KV_TILE)
                 result = _row_major(ub_out, VECTOR_ROWS, HEAD_DIM)
@@ -223,14 +228,14 @@ def dense_prefill(
                 l1_slice = tla.tile_view(l1_probs, tla.make_shape(VECTOR_ROWS, KV_TILE), tla.make_coord(subblock, 0))
                 first = tile == 0
                 last = tile == tiles - 1
-                tla.cross_core_wait_flag(qk_ready, tla.arch.VECTOR)
+                tla.cross_core_wait_flag(qk_ready, tla.pipes.VECTOR)
                 _softmax_tile(scores, probs, maxima, sums, next_maxima, rescale, dtype, first)
                 tla.set_flag(vector_done)
                 tla.wait_flag(vector_done)
                 tla.copy(l1_slice, probs)
-                tla.cross_core_set_flag(probs_ready, tla.arch.MTE3)
+                tla.cross_core_set_flag(probs_ready, tla.pipes.MTE3)
 
-                tla.cross_core_wait_flag(pv_ready, tla.arch.VECTOR)
+                tla.cross_core_wait_flag(pv_ready, tla.pipes.VECTOR)
                 _update_output(partial, accum, sums, rescale, result, dtype, first, last)
                 if last:
                     out_dst = tla.make_tensor(

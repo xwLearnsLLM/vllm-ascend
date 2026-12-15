@@ -21,7 +21,7 @@ class CatlassDslPrefillRunner:
         except ModuleNotFoundError as error:
             if error.name != "catlass":
                 raise
-            raise RuntimeError("CATLASS DSL requires ascend-catlass-dsl. Install the 'catlass-dsl' extra.") from error
+            raise RuntimeError("CATLASS DSL requires ascend-catlass. Install the 'catlass-dsl' extra.") from error
         from catlass.tla.runtime import from_dlpack
 
         from .kernels import Q_TILE, dense_prefill

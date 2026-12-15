@@ -22,7 +22,7 @@ from .core import _canonical_hash, _sha256
 from .aclnn_contract import AttributeParameter, TensorDtypeConversion
 
 
-CATLASS_REVISION = "6c0a3242b2effd861ac91aab1999f2226b643614"  # v2.2.0
+CATLASS_REVISION = "599d727990147bcfe8ebacc7ef01c849acc389d5"  # v2.3.0
 _LEGACY_CATLASS_REVISION = "41bf90da655bba3c66d0acd7e00abe33960ecfd6"
 _SYMBOL = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 _TENSOR_DTYPES = frozenset(

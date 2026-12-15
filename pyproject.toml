@@ -18,7 +18,8 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
-catlass-dsl = ["ascend-catlass-dsl==2.2.1"]
+catlass-dsl = ["ascend-catlass==2.3.0"]
+tilelang = ["tilelang==0.1.16"]
 
 [tool.setuptools]
 license-files = ["LICENSE"]
