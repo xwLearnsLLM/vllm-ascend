@@ -177,6 +177,38 @@ stages:
               pr-id: "${{ atomgit.event.pull_request.number }}"
               project-name: Ascend-CANN
 
+  stage_3:
+    name: Build
+    select: selected_by_default
+    jobs:
+      Build_910b_ubuntu_arm:
+        name: build-910b-ubuntu-arm
+        if: ${{ jobs.Detect_file_changes.outputs.need_build_ut == 'yes' }}
+        uses: .gitcode/workflows/build_job.yml
+        with:
+          docker_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.2.2-910b-ubuntu22.04-py3.12
+          soc: "Ascend910B"
+          artifact_name: flashinfer-aot-910b-ubuntu-arm
+
+      Build_910c_ubuntu_arm:
+        name: build-910c-ubuntu-arm
+        if: ${{ jobs.Detect_file_changes.outputs.need_build_ut == 'yes' }}
+        uses: .gitcode/workflows/build_job.yml
+        with:
+          docker_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.3.0-beta.2-a3-ubuntu22.04-py3.12
+          soc: "Ascend910C"
+          artifact_name: flashinfer-aot-910c-ubuntu-arm
+
+      Build_950_ubuntu_arm:
+        name: build-950-ubuntu-arm
+        if: ${{ jobs.Detect_file_changes.outputs.need_build_ut == 'yes' }}
+        uses: .gitcode/workflows/build_job.yml
+        with:
+          docker_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.2.2-950-ubuntu22.04-py3.12
+          soc: "Ascend950"
+          artifact_name: flashinfer-aot-950-ubuntu-arm
+          build_jobs: "8"
+
 post:
   jobs:
     query_pipeline:
