@@ -166,7 +166,18 @@ print(cap.to_dict())
 
 ## 安装与构建边界
 
-包的声明版本为 `0.1.0.dev0`、Python `>=3.9`。已验证的依赖版本组合见 [依赖版本](../getting-started.md#依赖版本)，该组合取自 A5 开发环境，不构成其他产品或版本组合的验证。
+包的声明版本取自 `pyproject.toml` 的 `project.version`（`setup.cfg` 保持同值），遵循 PEP 440：`主版本.次版本.修订号`，可带 `.devN` 开发版本段，该段表示尚未发布，排序早于同版本的预发布与正式版。版本号只描述源码版本，不编码芯片、Torch/TorchNPU 或 Python。
+
+交付 wheel 的文件名分四段，每段只说明一件事：
+
+| 分段 | 取值 | 说明 |
+| --- | --- | --- |
+| 包名 | `flashinfer_ascend_<芯片>` | 出包时选定的芯片，取值见下段 |
+| 版本 | `project.version` | 源码版本，规则见上 |
+| Python 与 ABI | `py3-none` | 包内不含 CPython 扩展模块，故不绑定解释器版本与 ABI；可用解释器的下限另由 `requires-python` 声明为 `>=3.10` |
+| 平台 | `manylinux_<glibc>_<架构>` | 由包内二进制实际要求的 glibc 推导，不低于 `2.17` |
+
+以上为 AOT 出包的结果；源码构建不走该路径，tag 保持构建后端的默认值。已验证的依赖版本组合见 [依赖版本](../getting-started.md#依赖版本)，该组合取自 A5 开发环境，不构成其他产品或版本组合的验证。
 
 普通 wheel 按本地芯片出包，一个芯片一个包：A2 为 `flashinfer_ascend_a2`，A3 为 `flashinfer_ascend_a3`，A5 为 `flashinfer_ascend_a5`。四种构建模式及其互斥关系见 [编译、产物与交付](../ascendc_aot.md#原生桥与-wheel)；源码模式不提供 AOT-only 二进制，PREBUILT 仍校验产物和桥的身份，原生登记仅保留实际交付项。
 

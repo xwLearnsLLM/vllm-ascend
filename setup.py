@@ -9,6 +9,13 @@ PREBUILT modes remain mutually exclusive. No installer runs.
 """
 
 import os
+
+# Torch loads every installed device backend on import, which starts the ACL
+# stack and ends at a driver library. Building reads version strings and link
+# paths only, so a build host should not need the driver, let alone a card.
+# This has to run before anything imports torch, so it stays above the rest.
+os.environ.setdefault("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
+
 import json
 from pathlib import Path
 import shutil
@@ -85,7 +92,14 @@ class AOTWheel(bdist_wheel):
 
     def get_tag(self):
         python, abi, platform = super().get_tag()
-        return ("py3", "none", platform) if aot_requested() else (python, abi, platform)
+        if not aot_requested():
+            return (python, abi, platform)
+        from flashinfer._wheel import platform_tag
+
+        # Called after the build command, so the staged payload is readable and
+        # the tag can state the glibc those binaries actually ask the loader for.
+        build = self.distribution.get_command_obj("build_py")
+        return ("py3", "none", platform_tag((self.bdist_dir, build.build_lib), platform))
 
 
 def build_inputs():

@@ -42,7 +42,6 @@
 | [`single_prefill_catlass`](attention/single_prefill_catlass.md) | A5、A2、A3 | 单请求稠密 prefill，CATLASS 实现 |
 | [`mla_prolog`](attention/mla_prolog.md) | A3 | DS4.1 MLA prolog 融合，含 KV cache 原地更新 |
 | [`dsa_sparse_prolog`](attention/dsa_sparse_prolog.md) | A2、A3 | DSA 稀疏注意力 prolog 投影与 RMSNorm |
-| [`index_region_score`](attention/index_region_score.md) | A5 | 按 region 打分并选 top-k |
 | [`block_indexer_rearrange`](attention/block_indexer_rearrange.md) | A2、A3 | TND 块级 TopK 索引展开 |
 | [`permute_qkv`](attention/permute_qkv.md) | A2、A3 | 按组重排并拼接 Q/K/V 头 |
 | [`unpermute_qkv`](attention/unpermute_qkv.md) | A2、A3 | 从打包头还原 Q/K/V |

@@ -38,6 +38,41 @@ def distribution_name(target):
     return DISTRIBUTIONS[canonical_target(target)]
 
 
+#: Lowest tag worth emitting: aarch64 has no glibc older than this.
+MANYLINUX_FLOOR = (2, 17)
+
+
+def platform_tag(roots, default):
+    """Name the glibc the built payload actually needs, instead of staying silent.
+
+    A plain ``linux_<arch>`` tag states no requirement, so pip installs the wheel
+    on any Linux and the mismatch only surfaces when the loader fails. Reading
+    the requirement back out of the binaries keeps the tag true to whatever
+    machine built them: a build host with an older glibc lowers the tag on its
+    own, and no one has to remember to edit it.
+    """
+    from .jit._elf import elf_glibc_requirement
+
+    if not default.startswith("linux_"):
+        return default
+    highest = None
+    found = ()
+    for root in roots:
+        found = sorted(Path(root).rglob("*.so")) if root and Path(root).is_dir() else ()
+        if found:
+            break
+    if not found:
+        raise SchemaError("release wheel carries no host ELF; refusing to guess a platform tag")
+    for path in found:
+        try:
+            version = elf_glibc_requirement(path.read_bytes())
+        except SchemaError:
+            continue  # Device images and stubs are not host ELFs.
+        if version is not None:
+            highest = version if highest is None else max(highest, version)
+    return "manylinux_%d_%d_%s" % (*max(highest or MANYLINUX_FLOOR, MANYLINUX_FLOOR), default[len("linux_") :])
+
+
 def prebuilt_packages(directory):
     root = Path(directory).resolve(strict=True)
     paths = (

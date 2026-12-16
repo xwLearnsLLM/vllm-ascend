@@ -40,7 +40,7 @@ build/generated/flashinfer/data/          生成索引、Descriptor、冻结 spe
 
 ## 源码环境准备
 
-源码构建使用 Python `>=3.9`，前提是已激活装有匹配 Torch/TorchNPU 的环境并加载了 CANN 的 `set_env.sh`；Ascend C 编译另需 CANN 开发工具、CMake 和 C++17 编译器。各依赖的匹配版本见 [开始使用](getting-started.md#依赖版本)。
+源码构建使用 Python `>=3.10`，前提是已激活装有匹配 Torch/TorchNPU 的环境并加载了 CANN 的 `set_env.sh`；Ascend C 编译另需 CANN 开发工具、CMake 和 C++17 编译器。各依赖的匹配版本见 [开始使用](getting-started.md#依赖版本)。
 
 ```bash
 python -m pip install 'setuptools>=61,<81' wheel 'pytest>=8.3.2,<9'
@@ -126,7 +126,7 @@ AOT 构建在写入 wheel 的同时，把 `op_packages/` 与 `aclnn/` 发布到 
 python -B -m flashinfer.aot.wheels --soc Ascend910B --soc Ascend910C --soc Ascend950 --output-dir dist
 ```
 
-包名为 `flashinfer_ascend_a2`、`flashinfer_ascend_a3`、`flashinfer_ascend_a5`，版本与平台 tag 仍由项目版本和构建主机决定，例如 `flashinfer_ascend_a2-0.1.0.dev0-py3-none-linux_aarch64.whl`。三个包导入名均为 `flashinfer`，同一环境只安装一个。原生 Descriptor、冻结 spec、recipe 与包内二进制保持精确一致。每个包只收集本芯片的目标条目：a2 收 Ascend910B，a3 收 Ascend910C，a5 收 Ascend950。上面的发布 CLI 按 `--soc` 逐个出包，三个 `--soc` 生成三个文件。包内 `data/wheel.json` 记录分组、物理 SoC 列表及精确 ID 集合；每个 Descriptor/recipe/spec/产物仍只绑定一个 SoC。
+包名为 `flashinfer_ascend_a2`、`flashinfer_ascend_a3`、`flashinfer_ascend_a5`，版本取自项目版本，平台 tag 由包内二进制实际要求的 glibc 决定，形如 `flashinfer_ascend_a2-<版本>-py3-none-manylinux_<glibc>_aarch64.whl`；各段含义见 [安装与构建边界](backends/overview.md#安装与构建边界)。三个包导入名均为 `flashinfer`，同一环境只安装一个。原生 Descriptor、冻结 spec、recipe 与包内二进制保持精确一致。每个包只收集本芯片的目标条目：a2 收 Ascend910B，a3 收 Ascend910C，a5 收 Ascend950。上面的发布 CLI 按 `--soc` 逐个出包，三个 `--soc` 生成三个文件。包内 `data/wheel.json` 记录分组、物理 SoC 列表及精确 ID 集合；每个 Descriptor/recipe/spec/产物仍只绑定一个 SoC。
 
 完整发布包含源码资源、Python 适配、索引及所选二进制。PREBUILT 子集不能当作全量算子包；默认 selftest 仅执行实际本机 SoC 的随包条目，打印本机项数/总项数；其他 SoC 不计为 PASS，需在对应设备另验。也可使用明确 ID 的 selftest，规则见 [开始使用](getting-started.md) 与 [测试规范](development/testing.md)。
 

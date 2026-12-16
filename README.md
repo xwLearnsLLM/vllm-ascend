@@ -57,7 +57,6 @@ flashinfer-ascend/
 | Attention | Prefill/Decode、Paged/Ragged KV、CATLASS dense prefill、受限 MLA 场景的 Sparse Flash Attention | [Attention](docs/operators/attention.md) |
 | GEMM | FP16/BF16/FP32 MM/BMM、FP8 BMM/分组 GEMM、分段 GEMM、Matmul、MatmulBiasSiLU、GMM + SwiGLU + 量化 | [GEMM](docs/operators/gemm.md) |
 | MoE | 融合专家计算、FP8 per-tensor 与 block-scale 实现 | [MoE](docs/operators/gemm.md) |
-| Sparse Indexer | Index Region Score 区域打分与 TopK 选择 | [Index Region Score](docs/operators/attention/index_region_score.md) |
 | Norm / Activation | RMSNorm、LayerNorm、Gemma 变体、SiLU/GELU 门控融合 | [Tensor 算子](docs/operators/tensor-ops.md) |
 | RoPE | 位置编码、position ID、cache 与 inplace 形式 | [RoPE](docs/operators/tensor-ops.md) |
 | Sampling | Top-K、Top-P、Min-P、联合采样及链式投机采样 | [Sampling](docs/operators/tensor-ops.md) |
@@ -96,7 +95,7 @@ A2/A3 共享 arch22 源码架构，但各自出包，产物严格绑定物理 So
 预编译包按目标芯片、主机平台和运行栈匹配选取。NPU 执行依赖匹配的 Torch/TorchNPU/CANN，Triton 实现另需 Triton Ascend；导入名均为 `flashinfer`，同一环境只安装一个芯片的包。
 
 ```bash
-python -m pip install ./flashinfer_ascend_a2-0.1.0.dev0-py3-none-linux_aarch64.whl
+python -m pip install ./flashinfer_ascend_a2-*-py3-none-manylinux_*_aarch64.whl
 python -m flashinfer show-config
 ```
 

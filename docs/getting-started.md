@@ -4,7 +4,7 @@
 
 ## 运行环境
 
-包声明 Python `>=3.9`。NPU 调用需要匹配的 Torch、TorchNPU 和 CANN；Triton 实现还需要匹配的 Triton Ascend 工具链。
+包声明 Python `>=3.10`，该下限来自 Torch 而非本项目源码。NPU 调用需要匹配的 Torch、TorchNPU 和 CANN；Triton 实现还需要匹配的 Triton Ascend 工具链。
 
 ## 依赖版本
 
@@ -12,7 +12,7 @@
 
 | 依赖 | 版本 | 用途 |
 | --- | --- | --- |
-| Python | 3.11（包本身声明 `>=3.9`） | 解释器 |
+| Python | `>=3.10` | 解释器；下限由 Torch 的 `Requires-Python` 决定，非本项目源码限制 |
 | torch | `2.10.0+cpu` | 张量与 dispatcher 基座 |
 | torch-npu | `2.10.0.post7` | NPU 后端与 ACLNN 桥所依赖的 Torch 扩展 |
 | triton-ascend | `3.6.0` | Triton 实现的编译与运行 |
@@ -57,7 +57,7 @@ python -B -c 'import torch,torch_npu;print(torch.npu.is_available(),torch.npu.de
 使用与芯片、主机平台和运行栈匹配的 wheel；A2 选择 `flashinfer_ascend_a2`，A3 选择 `flashinfer_ascend_a3`，A5 选择 `flashinfer_ascend_a5`。导入名均为 `flashinfer`，同一环境只安装一种；pip 不自动探测 NPU。以下示例对应 A2/aarch64：
 
 ```bash
-python -m pip install --force-reinstall ./flashinfer_ascend_a2-0.1.0.dev0-py3-none-linux_aarch64.whl
+python -m pip install --force-reinstall ./flashinfer_ascend_a2-*-py3-none-manylinux_*_aarch64.whl
 python -B -c 'import flashinfer;print(flashinfer.__file__)'
 python -B -m flashinfer --help
 python -B -m flashinfer show-config

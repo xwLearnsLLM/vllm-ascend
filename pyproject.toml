@@ -8,12 +8,15 @@ version = "0.1.0.dev0"
 description = "FlashInfer-Ascend: FlashInfer-style inference kernel library for Ascend NPU"
 readme = "README.md"
 license = {file = "LICENSE"}
-requires-python = ">=3.9"
+# The sources themselves parse on 3.9, but no release is usable without Torch,
+# and Torch has required 3.10 since 2.9. Claiming 3.9 only lets pip install a
+# package onto an interpreter that can never acquire its runtime.
+requires-python = ">=3.10"
 authors = [{name = "FlashInfer-Ascend Contributors"}]
 classifiers = [
   "Development Status :: 2 - Pre-Alpha",
   "Programming Language :: Python :: 3",
-  "Programming Language :: Python :: 3.9",
+  "Programming Language :: Python :: 3.10",
   "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 

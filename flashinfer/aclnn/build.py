@@ -1,4 +1,13 @@
-"""Explicit build of the Torch/ACLNN host adapter; never called by import/run."""
+"""Explicit build of the Torch/ACLNN host adapter; no build runs on import.
+
+Building reads Torch's version strings and link paths; it never runs an
+operator. torch_npu is therefore resolved, not imported, and callers that drive
+these functions themselves should set ``TORCH_DEVICE_BACKEND_AUTOLOAD=0``
+before importing torch, so a build host needs no driver and no card.
+
+The two resolvers below are the one part of this module the runtime also calls:
+whatever records a version here has to be what checks it there.
+"""
 
 import argparse
 import hashlib
@@ -10,11 +19,38 @@ import subprocess
 import tempfile
 
 
+def torch_npu_root():
+    """Locate the installed torch_npu without importing it.
+
+    Importing the package runs its native extension, which loads the whole ACL
+    stack and ends at a driver library. Building reads headers and link paths
+    off disk, so resolving the module is enough and keeps a build host free of
+    the driver. ``find_spec`` stops after the search phase, before any module
+    body executes.
+    """
+    import importlib.util
+
+    spec = importlib.util.find_spec("torch_npu")
+    if spec is None or not spec.origin:
+        raise RuntimeError("torch_npu is not installed")
+    return Path(spec.origin).resolve().parent
+
+
+def torch_npu_version():
+    """Read the installed version from package metadata rather than the module.
+
+    Every comparison against a recorded version has to come from here too, or a
+    build and the run that checks it could read the string from two sources.
+    """
+    import importlib.metadata
+
+    return importlib.metadata.version("torch_npu")
+
+
 def torch_abi():
     import torch
-    import torch_npu
 
-    return dict(torch=torch.__version__, torch_npu=torch_npu.__version__, cxx11_abi=torch.compiled_with_cxx11_abi())
+    return dict(torch=torch.__version__, torch_npu=torch_npu_version(), cxx11_abi=torch.compiled_with_cxx11_abi())
 
 
 def bundle_adapter(output_dir, *, directory=None):
@@ -38,13 +74,12 @@ def bundle_adapter(output_dir, *, directory=None):
 def _compile(source, library, includes, extra_sources=(), *, cann_root=None, compiler=None):
     import sysconfig
     import torch
-    import torch_npu
     from torch.utils.cpp_extension import include_paths, library_paths
 
     from .._cxx import cxx_standard
 
     cann = Path(cann_root or os.environ["ASCEND_HOME_PATH"]).resolve(strict=True)
-    npu = Path(torch_npu.__file__).resolve().parent
+    npu = torch_npu_root()
     compiler = compiler or shutil.which("c++")
     if compiler is None:
         raise RuntimeError("Building the ACLNN Torch adapter requires c++")
@@ -87,7 +122,6 @@ def build_package_call(source, destination, source_root, *, cann_root=None, comp
 
 def build_adapter(output_dir, *, source_root=None):
     import torch
-    import torch_npu
 
     root = Path(source_root) if source_root else Path(__file__).resolve().parents[2]
     source = root / "csrc/aclnn_torch_adapter/adapter.cpp"
@@ -105,7 +139,7 @@ def build_adapter(output_dir, *, source_root=None):
             submission="torch_npu_task_queue",
             sha256=hashlib.sha256(library.read_bytes()).hexdigest(),
             torch_version=torch.__version__,
-            torch_npu_version=torch_npu.__version__,
+            torch_npu_version=torch_npu_version(),
             source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
             call_header_sha256=hashlib.sha256((source.parent / "call.h").read_bytes()).hexdigest(),
         )
@@ -118,6 +152,8 @@ def build_adapter(output_dir, *, source_root=None):
 
 
 if __name__ == "__main__":
+    # Set before torch is imported anywhere below; see the module docstring.
+    os.environ.setdefault("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", required=True)
     options = parser.parse_args()
