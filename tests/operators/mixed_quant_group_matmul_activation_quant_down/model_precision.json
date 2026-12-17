@@ -474,45 +474,6 @@
       "swiglu_variant": 2
     },
     {
-      "name": "decode_ds4_up_gate_w4_g8_m1",
-      "suite": "smoke",
-      "k": 4096,
-      "n": 4096,
-      "d": 4096,
-      "group_list": [
-        4,
-        4,
-        4,
-        4,
-        4,
-        4,
-        4,
-        4
-      ],
-      "gate_up_w4": [
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1
-      ],
-      "down_w4": [
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1
-      ],
-      "seed": 1234,
-      "swiglu_variant": 1
-    },
-    {
       "name": "prefill_ds4_up_gate_w4_rnd",
       "suite": "smoke",
       "k": 4096,

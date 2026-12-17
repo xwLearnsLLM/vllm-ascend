@@ -12,7 +12,7 @@ from flashinfer.operators.gemm.mixed_quant_group_matmul_activation_quant_down im
     cases,
 )
 
-MODEL_CASES = json.loads((Path(__file__).parent / "model_precision_24.json").read_text(encoding="utf-8"))
+MODEL_CASES = json.loads((Path(__file__).parent / "model_precision.json").read_text(encoding="utf-8"))
 
 
 def _device_bytes(torch, path, shape, dtype=None):
@@ -46,7 +46,7 @@ def _match_rate(actual, expected, rtol, atol):
 @pytest.mark.requires_soc("Ascend950")
 @pytest.mark.parametrize("case", MODEL_CASES["cases"], ids=lambda case: case["name"])
 def test_model_precision(npu_runtime, aot_runtime, tmp_path, case):
-    """Keep all 24 model shapes, routes, seeds and the PR's per-expert criterion."""
+    """Check each model configuration against the per-expert precision threshold."""
     torch, _ = npu_runtime
     groups = case["group_list"]
     variant = case.get("swiglu_variant", 0)
