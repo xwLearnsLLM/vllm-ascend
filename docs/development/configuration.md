@@ -45,7 +45,7 @@ ALL、CONFIG、PREBUILT 互斥。原生构建与安装要求见 [编译交付](.
 | 名称 | 实际读取或管理方式 |
 | --- | --- |
 | `ASCEND_TOOLKIT_VERSION` | 旧 toolchain_fingerprint 的版本字符串，未设置为 none；不能代替当前 JitSpec 的完整构建身份 |
-| `ASCEND_CUSTOM_OPP_PATH` | op-package 加载器在首次激活前加入已验证 vendor 路径，并保留原有路径；不代替 FLASHINFER_AOT_PATHS 的发现和验证 |
+| `ASCEND_CUSTOM_OPP_PATH` | `import flashinfer` 时写入本机 SoC 的随装 vendor 路径，并保留原有路径——该变量在设备初始化时读取，更晚设置不生效；不代替 FLASHINFER_AOT_PATHS 的发现和验证 |
 | `TRITON_CACHE_DIR` | 通用 Triton 产物加载器在导入 launcher 时临时切换到该产物的缓存，随后恢复原值 |
 | `CPATH` / `CPLUS_INCLUDE_PATH` / `C_INCLUDE_PATH` / `CXXFLAGS` | host 标准头探测时移除，使用选定编译器的显式标准头根，不作为算子 CMake 配置入口 |
 | `FLASHINFER_TEST_NPU_DEVICE` | 测试工具选择的 NPU 索引，默认 0；不是生产路由策略 |

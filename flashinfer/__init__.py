@@ -162,7 +162,12 @@ __all__ = [
 
 from .operators.catalog import install_exports as _install_operator_exports
 from .models import install as _install_model_namespaces
+from .jit.vendors import publish_bundled_vendors as _publish_bundled_vendors
 
 _install_operator_exports(globals())
 # Model-owned operators land in flashinfer.<model>, not in the flat namespace.
 __all__ += list(_install_model_namespaces(globals()))
+
+# Importing this package does not initialise the NPU device, so the bundled
+# vendors are still in place when ASCEND_CUSTOM_OPP_PATH is read.
+_publish_bundled_vendors()

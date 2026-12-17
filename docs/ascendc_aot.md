@@ -86,7 +86,7 @@ CATLASS 固定为 [v2.2.0](https://gitcode.com/cann/catlass/tree/v2.2.0)，commi
 
 原生 runner 通过 `torch.ops.flashinfer_aclnn._execute` 进入 C++。调用线程按签名转换 Tensor、列表与属性，执行 `GetWorkspaceSize` 取得 executor，再分配工作区。第二阶段由 TorchNPU 的 `OpCommand` 提交到调用时的当前 NPU 流。回调持有下发所需的参数和工作区，调用方可以继续使用自己的 `out`。
 
-首次激活前可准备互不冲突的可信包集合并同进程使用。若进程已设置 `ASCEND_CUSTOM_OPP_PATH`，应在第一个原生 Torch 运算前将所需 vendor 一起加入。CANN 会缓存该集合，之后追加的 vendor 可能在 `GetWorkspaceSize` 报 561002、找不到 tiling。同名 generation 热替换或激活后追加 vendor 需要新进程。缓存字节替换不会改变已经绑定的 runner。
+首次激活前可准备互不冲突的可信包集合并同进程使用。**`ASCEND_CUSTOM_OPP_PATH` 的读取时点是 NPU 设备初始化，不是第一次执行自定义算子**：设备一旦初始化，之后追加的 vendor 一律不生效，按名请求该算子会在 `GetWorkspaceSize` 阶段失败，而自动调度则会静默改用其他实现、丢掉 AOT 产物。由于调用方总是先把张量搬上卡，op-package 加载器在首次用到算子时才设置该变量已经太晚，因此 `import flashinfer` 时就会把随安装分发的 vendor 路径写入该变量（见 `flashinfer/jit/vendors.py`）；只发布本机 SoC 的 vendor，所以一个 wheel 内多颗芯片的同名 vendor 不会相撞。在 `import flashinfer` 之前就初始化设备的进程仍然赶不上，需要自行在启动前设好该变量。同名 generation 热替换或激活后追加 vendor 需要新进程。缓存字节替换不会改变已经绑定的 runner。
 
 ## Triton 与 CANN
 
