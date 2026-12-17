@@ -176,7 +176,7 @@ python -B tools/run_regression.py
 
 ---
 
-协作规则见 [贡献约定](CONTRIBUTING.md)。全仓统一使用 [CANN 开源许可](LICENSE)，许可全文只有根目录这一份；移植代码片段在各自源文件开头保留版权行与来源注释。
+协作规则见 [贡献约定](CONTRIBUTING.md)。全仓统一使用 [CANN 开源许可](LICENSE)，许可全文只有根目录这一份；移植代码片段在各自源文件开头保留版权行与来源注释，第三方许可声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 本仓的 API 分类与调用风格参考 [FlashInfer](https://github.com/flashinfer-ai/flashinfer)。上游致谢：FlashInfer is inspired by [FlashAttention](https://github.com/dao-AILab/flash-attention/), [vLLM](https://github.com/vllm-project/vllm), [stream-K](https://arxiv.org/abs/2301.03598), [CUTLASS](https://github.com/nvidia/cutlass), and [AITemplate](https://github.com/facebookincubator/AITemplate).
 
