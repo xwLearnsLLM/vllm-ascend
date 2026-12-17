@@ -20,148 +20,60 @@ stages:
     jobs:
       Package_910b_arm:
         name: package-910b-arm
-        runs-on: [ self-hosted, npu=0, default ]
-        container:
-          image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.2.2-910b-ubuntu22.04-py3.12
-        steps:
-          - name: checkout
-            uses: checkout
-            with:
-              fetch-depth: 1
-          - name: init catlass submodule
-            run: |
-              set -e
-              git submodule update --init --recursive
-              test -f 3rdparty/catlass/CMakeLists.txt
-          - name: prepare python env
-            run: |
-              set -e
-              python -V
-              echo "ASCEND_HOME_PATH=$ASCEND_HOME_PATH"
-              echo "ATOMGIT_WORKSPACE=$ATOMGIT_WORKSPACE"
-              python -c "import setuptools, wheel, packaging" 2>/dev/null || \
-                python -m pip install --no-cache-dir setuptools wheel packaging
-              if ! python -c "import torch" 2>/dev/null; then
-                echo "torch not found in image, installing cpu wheel"
-                python -m pip install --no-cache-dir \
-                  --extra-index-url https://download.pytorch.org/whl/cpu \
-                  "torch==2.10.0+cpu" "packaging"
-              fi
-              if ! python -c "import torch_npu" 2>/dev/null; then
-                echo "torch_npu not found in image, installing"
-                python -m pip install --no-cache-dir "torch-npu==2.10.0.post7"
-              fi
-              python -c "import torch, torch_npu; print('torch', torch.__version__, 'torch_npu', torch_npu.__version__)"
-          - name: build wheel
-            run: |
-              set -e
-              python -B -m flashinfer.aot.wheels \
-                --soc Ascend910B \
-                --output-dir dist
-              ls -lh dist/flashinfer_ascend_a2-*_aarch64.whl
-          - name: upload artifact
-            uses: upload-artifact
-            with:
-              name: flashinfer-wheel-910b-arm
-              path: dist/flashinfer_ascend_a2-*_aarch64.whl
-              if-no-files-found: error
-              overwrite: true
+        uses: .gitcode/workflows/build_job.yml
+        with:
+          runs_on_pool: "version"
+          runs_on_arch: "arm"
+          docker_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.2.2-910b-ubuntu22.04-py3.12
+          soc: "Ascend910B"
+          wheel_path: dist/flashinfer_ascend_a2-*_aarch64.whl
 
       Package_910c_arm:
         name: package-910c-arm
-        runs-on: [ self-hosted, npu=0, default ]
-        container:
-          image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.3.0-beta.2-a3-ubuntu22.04-py3.12
-        steps:
-          - name: checkout
-            uses: checkout
-            with:
-              fetch-depth: 1
-          - name: init catlass submodule
-            run: |
-              set -e
-              git submodule update --init --recursive
-              test -f 3rdparty/catlass/CMakeLists.txt
-          - name: prepare python env
-            run: |
-              set -e
-              python -V
-              echo "ASCEND_HOME_PATH=$ASCEND_HOME_PATH"
-              echo "ATOMGIT_WORKSPACE=$ATOMGIT_WORKSPACE"
-              python -c "import setuptools, wheel, packaging" 2>/dev/null || \
-                python -m pip install --no-cache-dir setuptools wheel packaging
-              if ! python -c "import torch" 2>/dev/null; then
-                echo "torch not found in image, installing cpu wheel"
-                python -m pip install --no-cache-dir \
-                  --extra-index-url https://download.pytorch.org/whl/cpu \
-                  "torch==2.10.0+cpu" "packaging"
-              fi
-              if ! python -c "import torch_npu" 2>/dev/null; then
-                echo "torch_npu not found in image, installing"
-                python -m pip install --no-cache-dir "torch-npu==2.10.0.post7"
-              fi
-              python -c "import torch, torch_npu; print('torch', torch.__version__, 'torch_npu', torch_npu.__version__)"
-          - name: build wheel
-            run: |
-              set -e
-              python -B -m flashinfer.aot.wheels \
-                --soc Ascend910C \
-                --output-dir dist
-              ls -lh dist/flashinfer_ascend_a3-*_aarch64.whl
-          - name: upload artifact
-            uses: upload-artifact
-            with:
-              name: flashinfer-wheel-910c-arm
-              path: dist/flashinfer_ascend_a3-*_aarch64.whl
-              if-no-files-found: error
-              overwrite: true
+        uses: .gitcode/workflows/build_job.yml
+        with:
+          runs_on_pool: "version"
+          runs_on_arch: "arm"
+          docker_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.3.0-beta.2-a3-ubuntu22.04-py3.12
+          soc: "Ascend910C"
+          wheel_path: dist/flashinfer_ascend_a3-*_aarch64.whl
 
       Package_950_arm:
         name: package-950-arm
-        runs-on: [ self-hosted, npu=0, default ]
-        container:
-          image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.2.2-950-ubuntu22.04-py3.12
-        steps:
-          - name: checkout
-            uses: checkout
-            with:
-              fetch-depth: 1
-          - name: init catlass submodule
-            run: |
-              set -e
-              git submodule update --init --recursive
-              test -f 3rdparty/catlass/CMakeLists.txt
-          - name: prepare python env
-            run: |
-              set -e
-              python -V
-              echo "ASCEND_HOME_PATH=$ASCEND_HOME_PATH"
-              echo "ATOMGIT_WORKSPACE=$ATOMGIT_WORKSPACE"
-              python -c "import setuptools, wheel, packaging" 2>/dev/null || \
-                python -m pip install --no-cache-dir setuptools wheel packaging
-              if ! python -c "import torch" 2>/dev/null; then
-                echo "torch not found in image, installing cpu wheel"
-                python -m pip install --no-cache-dir \
-                  --extra-index-url https://download.pytorch.org/whl/cpu \
-                  "torch==2.10.0+cpu" "packaging"
-              fi
-              if ! python -c "import torch_npu" 2>/dev/null; then
-                echo "torch_npu not found in image, installing"
-                python -m pip install --no-cache-dir "torch-npu==2.10.0.post7"
-              fi
-              python -c "import torch, torch_npu; print('torch', torch.__version__, 'torch_npu', torch_npu.__version__)"
-          - name: build wheel
-            run: |
-              set -e
-              export FLASHINFER_NPU_BUILD_JOBS=8
-              python -B -m flashinfer.aot.wheels \
-                --soc Ascend950 \
-                --output-dir dist
-              ls -lh dist/flashinfer_ascend_a5-*_aarch64.whl
-          - name: upload artifact
-            uses: upload-artifact
-            with:
-              name: flashinfer-wheel-950-arm
-              path: dist/flashinfer_ascend_a5-*_aarch64.whl
-              if-no-files-found: error
-              overwrite: true
+        uses: .gitcode/workflows/build_job.yml
+        with:
+          runs_on_pool: "version"
+          runs_on_arch: "arm"
+          docker_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.2.2-950-ubuntu22.04-py3.12
+          soc: "Ascend950"
+          wheel_path: dist/flashinfer_ascend_a5-*_aarch64.whl
+
+      Package_910b_x86:
+        name: package-910b-x86
+        uses: .gitcode/workflows/build_job.yml
+        with:
+          runs_on_pool: "version"
+          runs_on_arch: "x86"
+          docker_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.2.2-910b-ubuntu22.04-py3.12
+          soc: "Ascend910B"
+          wheel_path: dist/flashinfer_ascend_a2-*_x86_64.whl
+
+      Package_910c_x86:
+        name: package-910c-x86
+        uses: .gitcode/workflows/build_job.yml
+        with:
+          runs_on_pool: "version"
+          runs_on_arch: "x86"
+          docker_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.3.0-beta.2-a3-ubuntu22.04-py3.12
+          soc: "Ascend910C"
+          wheel_path: dist/flashinfer_ascend_a3-*_x86_64.whl
+
+      Package_950_x86:
+        name: package-950-x86
+        uses: .gitcode/workflows/build_job.yml
+        with:
+          runs_on_pool: "version"
+          runs_on_arch: "x86"
+          docker_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.2.2-950-ubuntu22.04-py3.12
+          soc: "Ascend950"
+          wheel_path: dist/flashinfer_ascend_a5-*_x86_64.whl

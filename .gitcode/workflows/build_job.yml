@@ -7,6 +7,17 @@ on:
         required: false
         type: string
         default: ${{ atomgit.event.pull_request.number }}
+      runs_on_pool:
+        required: false
+        type: string
+        default: "default"
+      runs_on_arch:
+        required: true
+        type: string
+      runs_on_spec:
+        required: false
+        type: string
+        default: "cpu=16"
       docker_image:
         required: true
         type: string
@@ -14,8 +25,12 @@ on:
         required: true
         type: string
       artifact_name:
-        required: true
+        required: false
         type: string
+      wheel_path:
+        required: false
+        type: string
+        default: ""
       build_jobs:
         required: false
         type: string
@@ -25,11 +40,19 @@ jobs:
   build:
     name: build
     select: selected_by_default
-    runs-on: [ self-hosted, npu=0, default ]
+    runs-on: [ self-hosted, "${{ inputs.runs_on_pool }}", "${{ inputs.runs_on_arch }}", "${{ inputs.runs_on_spec }}" ]
     container:
       image: ${{ inputs.docker_image }}
+    env:
+      TORCH_DEVICE_BACKEND_AUTOLOAD: "0"
     steps:
-      - name: checkout
+      - name: checkout version
+        if: ${{ inputs.wheel_path != '' }}
+        uses: checkout
+        with:
+          fetch-depth: 1
+      - name: checkout PR
+        if: ${{ inputs.wheel_path == '' }}
         uses: checkout
         with:
           ref: refs/merge-requests/${{ inputs.pr_id }}/head
@@ -38,42 +61,62 @@ jobs:
       - name: init catlass submodule
         run: |
           set -e
-          git submodule update --init --recursive
+          git submodule update --init -- 3rdparty/catlass
           test -f 3rdparty/catlass/CMakeLists.txt
       - name: prepare python env
         run: |
           set -e
           python -V
           echo "ASCEND_HOME_PATH=$ASCEND_HOME_PATH"
-          echo "ATOMGIT_WORKSPACE=$ATOMGIT_WORKSPACE"
-          python -c "import setuptools, wheel" 2>/dev/null || \
+          python -c "import setuptools, wheel, packaging" 2>/dev/null || \
             python -m pip install --no-cache-dir setuptools wheel packaging
-          if ! python -c "import torch" 2>/dev/null; then
-            echo "torch not found in image, installing cpu wheel"
-            python -m pip install --no-cache-dir \
-              --extra-index-url https://download.pytorch.org/whl/cpu \
-              "torch==2.10.0+cpu" "packaging"
-          fi
-          if ! python -c "import torch_npu" 2>/dev/null; then
-            echo "torch_npu not found in image, installing"
+          python -c "import torch" 2>/dev/null || \
+            python -m pip install --no-cache-dir --extra-index-url https://download.pytorch.org/whl/cpu "torch==2.10.0+cpu"
+          python -m pip show torch-npu >/dev/null 2>&1 || \
             python -m pip install --no-cache-dir "torch-npu==2.10.0.post7"
-          fi
-          python -c "import torch, torch_npu; print('torch', torch.__version__, 'torch_npu', torch_npu.__version__)"
+          python -c "import torch; from importlib.metadata import version; print('torch', torch.__version__, 'torch-npu', version('torch-npu'))"
       - name: build
         env:
+          WHEEL_PATH: ${{ inputs.wheel_path }}
           FLASHINFER_AOT_SOCS: ${{ inputs.soc }}
-          BUILD_JOBS: ${{ inputs.build_jobs }}
+          FLASHINFER_NPU_BUILD_JOBS: ${{ inputs.build_jobs }}
         run: |
           set -e
-          if [ -n "$BUILD_JOBS" ]; then
-            export FLASHINFER_NPU_BUILD_JOBS="$BUILD_JOBS"
+          source .gitcode/scripts/setup_cann_env.sh
+          if [ -n "$WHEEL_PATH" ]; then
+            FLASHINFER_BUILD_DATE=$(TZ=Asia/Shanghai date +%Y%m%d)
+            export FLASHINFER_BUILD_DATE
+            set -- python -B -m flashinfer.aot.wheels --soc "$FLASHINFER_AOT_SOCS" --output-dir dist
+          else
+            set -- python setup.py build
           fi
-          python setup.py build
-          ls -l build
+          "$@" || {
+            status=$?
+            log_dir="${FLASHINFER_NPU_CACHE_DIR:-$HOME/.cache/flashinfer}/jit/.logs"
+            echo "Build failed (exit $status). Checking $log_dir"
+            for log in "$log_dir"/*.log; do
+              [ -f "$log" ] || continue
+              echo "===== $log ====="
+              grep -inE -m 8 -C 4 'OSError:|undefined symbol|cannot open shared object|GLIBC|wrong ELF|symbol lookup error' "$log" || tail -n 100 "$log" || true
+            done
+            exit "$status"
+          }
       - name: upload artifact
+        if: ${{ inputs.wheel_path == '' }}
         uses: upload-artifact
         with:
           name: ${{ inputs.artifact_name }}
           path: build/lib*/
           if-no-files-found: error
           overwrite: true
+      - name: Upload nightly wheels to OBS
+        if: ${{ inputs.wheel_path != '' }}
+        uses: obs-upload
+        with:
+          endpoint: https://obs.cn-north-4.myhuaweicloud.com
+          bucket: ascend-ci-artifacts-staging
+          access-key: ${{ secrets.CI_ARTIFACTS_STAGING_AK }}
+          secret-key: ${{ secrets.CI_ARTIFACTS_STAGING_SK }}
+          artifact-path: ${{ inputs.wheel_path }}
+          object-prefix: pypi/packages/ascend/repos/pypi/nightly/flashinfer-ascend/
+          if-no-files-found: error

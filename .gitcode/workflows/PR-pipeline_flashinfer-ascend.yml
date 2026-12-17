@@ -186,6 +186,7 @@ stages:
         if: ${{ jobs.Detect_file_changes.outputs.need_build_ut == 'yes' }}
         uses: .gitcode/workflows/build_job.yml
         with:
+          runs_on_arch: "arm"
           docker_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.2.2-910b-ubuntu22.04-py3.12
           soc: "Ascend910B"
           artifact_name: flashinfer-aot-910b-ubuntu-arm
@@ -195,6 +196,7 @@ stages:
         if: ${{ jobs.Detect_file_changes.outputs.need_build_ut == 'yes' }}
         uses: .gitcode/workflows/build_job.yml
         with:
+          runs_on_arch: "arm"
           docker_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.3.0-beta.2-a3-ubuntu22.04-py3.12
           soc: "Ascend910C"
           artifact_name: flashinfer-aot-910c-ubuntu-arm
@@ -204,10 +206,40 @@ stages:
         if: ${{ jobs.Detect_file_changes.outputs.need_build_ut == 'yes' }}
         uses: .gitcode/workflows/build_job.yml
         with:
+          runs_on_arch: "arm"
           docker_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.2.2-950-ubuntu22.04-py3.12
           soc: "Ascend950"
           artifact_name: flashinfer-aot-950-ubuntu-arm
-          build_jobs: "8"
+
+      Build_910b_ubuntu_x86:
+        name: build-910b-ubuntu-x86
+        if: ${{ jobs.Detect_file_changes.outputs.need_build_ut == 'yes' }}
+        uses: .gitcode/workflows/build_job.yml
+        with:
+          runs_on_arch: "x86"
+          docker_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.2.2-910b-ubuntu22.04-py3.12
+          soc: "Ascend910B"
+          artifact_name: flashinfer-aot-910b-ubuntu-x86
+
+      Build_910c_ubuntu_x86:
+        name: build-910c-ubuntu-x86
+        if: ${{ jobs.Detect_file_changes.outputs.need_build_ut == 'yes' }}
+        uses: .gitcode/workflows/build_job.yml
+        with:
+          runs_on_arch: "x86"
+          docker_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.3.0-beta.2-a3-ubuntu22.04-py3.12
+          soc: "Ascend910C"
+          artifact_name: flashinfer-aot-910c-ubuntu-x86
+
+      Build_950_ubuntu_x86:
+        name: build-950-ubuntu-x86
+        if: ${{ jobs.Detect_file_changes.outputs.need_build_ut == 'yes' }}
+        uses: .gitcode/workflows/build_job.yml
+        with:
+          runs_on_arch: "x86"
+          docker_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.2.2-950-ubuntu22.04-py3.12
+          soc: "Ascend950"
+          artifact_name: flashinfer-aot-950-ubuntu-x86
 
 post:
   jobs:
