@@ -8,7 +8,7 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  */
 
-#include "aclnn_fi_quant_flash_attn_int8_metadata.h"
+#include "../op_api/aclnn_quant_flash_attn_metadata.h"
 
 #include "opdev/aicpu/aicpu_task.h"
 #include "opdev/make_op_executor.h"
@@ -23,16 +23,16 @@
 using namespace op;
 
 namespace l0op {
-OP_TYPE_REGISTER(FiQuantFlashAttnInt8Metadata);
+OP_TYPE_REGISTER(FiQuantFlashAttnMetadata);
 
 aclError LaunchInt8Metadata(const aclTensor* cuSeqlensQ, const aclTensor* sequsedQ, const aclTensor* sequsedKv,
                             const aclTensor* metadata, int64_t batch, int64_t numHeadsQ, int64_t numHeadsKv,
                             int64_t headDim, const char* layoutKv, int64_t maskMode, int64_t maxSeqlenQ,
                             int64_t maxSeqlenKv, uint32_t aic, aclOpExecutor* executor)
 {
-    static internal::AicpuTaskSpace space("FiQuantFlashAttnInt8Metadata");
+    static internal::AicpuTaskSpace space("FiQuantFlashAttnMetadata");
     return ADD_TO_LAUNCHER_LIST_AICPU(
-        FiQuantFlashAttnInt8Metadata,
+        FiQuantFlashAttnMetadata,
         OP_ATTR_NAMES({"batch_size", "num_heads_q", "num_heads_kv", "head_dim", "layout_kv", "mask_mode",
                        "max_seqlen_q", "max_seqlen_kv", "aic_core_num"}),
         OP_INPUT(cuSeqlensQ, sequsedQ, sequsedKv), OP_OUTPUT(metadata),
@@ -41,18 +41,27 @@ aclError LaunchInt8Metadata(const aclTensor* cuSeqlensQ, const aclTensor* sequse
 }
 }  // namespace l0op
 
-extern "C" __attribute__((visibility("default"))) aclnnStatus aclnnFiQuantFlashAttnInt8MetadataGetWorkspaceSize(
-    const aclTensor* cuSeqlensQ, const aclTensor* sequsedQOptional, const aclTensor* sequsedKv, int64_t numHeadsQ,
-    int64_t numHeadsKv, int64_t headDim, const char* layoutKv, int64_t maskMode, int64_t maxSeqlenQ,
-    int64_t maxSeqlenKv, const aclTensor* metadata, uint64_t* workspaceSize, aclOpExecutor** executor)
+extern "C" __attribute__((visibility("default"))) aclnnStatus aclnnFiQuantFlashAttnMetadataGetWorkspaceSize(
+    const aclTensor* cuSeqlensQ, const aclTensor* cuSeqlensKvOptional, const aclTensor* sequsedQOptional,
+    const aclTensor* sequsedKv, int64_t batchSize, int64_t maxSeqlenQ, int64_t maxSeqlenKv, int64_t numHeadsQ,
+    int64_t numHeadsKv, int64_t headDim, int64_t headDimV, int64_t quantMode, int64_t maskMode, int64_t winLeft,
+    int64_t winRight, const char* layoutQ, const char* layoutQDescale, const char* layoutKv, const char* layoutOut,
+    bool isGradEnabled, const aclTensor* metadata, uint64_t* workspaceSize, aclOpExecutor** executor)
 {
-    L2_DFX_PHASE_1(aclnnFiQuantFlashAttnInt8Metadata,
-                   DFX_IN(cuSeqlensQ, sequsedQOptional, sequsedKv, numHeadsQ, numHeadsKv, headDim, layoutKv, maskMode,
-                          maxSeqlenQ, maxSeqlenKv),
+    L2_DFX_PHASE_1(aclnnFiQuantFlashAttnMetadata,
+                   DFX_IN(cuSeqlensQ, cuSeqlensKvOptional, sequsedQOptional, sequsedKv, batchSize, maxSeqlenQ,
+                          maxSeqlenKv, numHeadsQ, numHeadsKv, headDim, headDimV, quantMode, maskMode, winLeft, winRight,
+                          layoutQ, layoutQDescale, layoutKv, layoutOut, isGradEnabled),
                    DFX_OUT(metadata));
     if (cuSeqlensQ == nullptr || sequsedKv == nullptr || metadata == nullptr || layoutKv == nullptr ||
-        workspaceSize == nullptr || executor == nullptr) {
+        layoutQ == nullptr || layoutQDescale == nullptr || layoutOut == nullptr || workspaceSize == nullptr ||
+        executor == nullptr) {
         return ACLNN_ERR_PARAM_NULLPTR;
+    }
+    if (cuSeqlensKvOptional != nullptr || quantMode != 12 || headDimV != headDim || isGradEnabled || winLeft != -1 ||
+        winRight != -1 || std::string_view(layoutQ) != "TND" || std::string_view(layoutQDescale) != "NT" ||
+        std::string_view(layoutOut) != "TND") {
+        return ACLNN_ERR_PARAM_INVALID;
     }
     const auto &cuShape = cuSeqlensQ->GetViewShape(), &kvShape = sequsedKv->GetViewShape();
     const auto& outShape = metadata->GetViewShape();
@@ -67,7 +76,7 @@ extern "C" __attribute__((visibility("default"))) aclnnStatus aclnnFiQuantFlashA
         return ACLNN_ERR_PARAM_INVALID;
     }
     const int64_t batch = kvShape.GetDim(0);
-    if (batch <= 0 || batch > 256 || cuShape.GetDim(0) != batch + 1) {
+    if (batch <= 0 || batch > 256 || batchSize != batch || cuShape.GetDim(0) != batch + 1) {
         return ACLNN_ERR_PARAM_INVALID;
     }
     if (sequsedQOptional != nullptr) {
@@ -93,11 +102,11 @@ extern "C" __attribute__((visibility("default"))) aclnnStatus aclnnFiQuantFlashA
     return ACLNN_SUCCESS;
 }
 
-extern "C" __attribute__((visibility("default"))) aclnnStatus aclnnFiQuantFlashAttnInt8Metadata(void* workspace,
-                                                                                                uint64_t workspaceSize,
-                                                                                                aclOpExecutor* executor,
-                                                                                                aclrtStream stream)
+extern "C" __attribute__((visibility("default"))) aclnnStatus aclnnFiQuantFlashAttnMetadata(void* workspace,
+                                                                                            uint64_t workspaceSize,
+                                                                                            aclOpExecutor* executor,
+                                                                                            aclrtStream stream)
 {
-    L2_DFX_PHASE_2(aclnnFiQuantFlashAttnInt8Metadata);
+    L2_DFX_PHASE_2(aclnnFiQuantFlashAttnMetadata);
     return CommonOpExecutorRun(workspace, workspaceSize, executor, stream);
 }

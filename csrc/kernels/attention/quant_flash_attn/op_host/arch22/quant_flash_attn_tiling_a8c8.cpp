@@ -9,8 +9,8 @@
  */
 
 #include "quant_flash_attn_tiling_a8c8.h"
-#include "../qfa_tiling_info.h"
-#include "../host_checks.h"
+#include "qfa_tiling_info.h"
+#include "host_checks.h"
 #include "tiling/platform/platform_ascendc.h"
 #include "../../op_kernel/arch22/quant_flash_attn_a8_c8_kernel_tiling.h"
 #include "ascendc/host_api/tiling/template_argument.h"
@@ -26,7 +26,7 @@
 
 // The decode host also includes the Host tiling data class. Declare only the
 // shared seven-field key ABI here, without including the Kernel selector header.
-ASCENDC_TPL_ARGS_DECL(FiQuantFlashAttnInt8,
+ASCENDC_TPL_ARGS_DECL(FiQuantFlashAttn,
                       ASCENDC_TPL_UINT_DECL(InOutLayoutType, ASCENDC_TPL_8_BW, ASCENDC_TPL_UI_RANGE, 1, 0, 255),
                       ASCENDC_TPL_UINT_DECL(Config, 10, ASCENDC_TPL_UI_RANGE, 1, 0, 1023),
                       ASCENDC_TPL_UINT_DECL(QuantMode, 5, ASCENDC_TPL_UI_RANGE, 1, 0, 31),

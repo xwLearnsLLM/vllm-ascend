@@ -149,6 +149,8 @@ output, lse = flashinfer.quant_flash_attn(
 
 Ascend910B 和 Ascend910C 使用现有的 `flashinfer.quant_flash_attn_metadata` 和 `flashinfer.quant_flash_attn`，两处均传入 `quant_mode=12`。metadata 接口生成连续 INT32 `[2, 4096]` V6 调度表，主算子使用该调度表读取已写入的 INT8 KV cache，并要求传入 `p_scale`。Q 和 BF16 输出为 TND，Q descale 为 NT，K/V 支持 `PA_NZ`、`PA_BNBD` 和 `PA_BBND`。张量须连续，物理格式为 ND。省略 `quant_mode` 时沿用 Ascend950 C4A4 的默认值 `5` 和对应的调度表格式。
 
+原生主算子沿用 `aclnnFiQuantFlashAttnGetWorkspaceSize` 和 `aclnnFiQuantFlashAttn` 的参数顺序。INT8 模式下 `cu_seqlens_kv`、`sinks` 和 `attn_mask` 的参数位置传空指针。
+
 | 参数 | 形状或语义 |
 | --- | --- |
 | `q_descale` | FP32 `[Hq, T]`，按 token/head |

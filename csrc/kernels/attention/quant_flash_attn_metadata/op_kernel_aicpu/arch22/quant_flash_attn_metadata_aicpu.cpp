@@ -12,9 +12,9 @@
 #include "cpu_kernel.h"
 #include "cpu_tensor.h"
 #include "log.h"
-#include "../../common/op_kernel/aicpu_common.h"
-#include "../../quant_flash_attn_int8/op_host/arch22/quant_flash_attn_tiling_a8c8.h"
-#include "../../quant_flash_attn_int8/op_kernel/arch22/quant_flash_attn_metadata_paged.h"
+#include "../../../common/op_kernel/aicpu_common.h"
+#include "../../../quant_flash_attn/op_host/arch22/quant_flash_attn_tiling_a8c8.h"
+#include "../../../quant_flash_attn/op_kernel/arch22/quant_flash_attn_metadata_paged.h"
 
 #include <cstdint>
 #include <limits>
@@ -219,7 +219,7 @@ bool FiQuantFlashAttnInt8MetadataCpuKernel::GenPagedInt8MetaData()
     return true;
 }
 
-const char* kernelType = "FiQuantFlashAttnInt8Metadata";
+const char* kernelType = "FiQuantFlashAttnMetadata";
 REGISTER_CPU_KERNEL(kernelType, FiQuantFlashAttnInt8MetadataCpuKernel);
 }  // namespace
 }  // namespace aicpu

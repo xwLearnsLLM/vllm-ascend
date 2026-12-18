@@ -17,7 +17,7 @@
 
 // Preserve the seven-field ABI. Config uses 10 bits (pipeline, window and LSE), quant mode 5 bits,
 // and KV layout 2 bits. Each unsigned field declares one inclusive range from zero to its bit-width limit.
-ASCENDC_TPL_ARGS_DECL(FiQuantFlashAttnInt8,
+ASCENDC_TPL_ARGS_DECL(FiQuantFlashAttn,
                       ASCENDC_TPL_UINT_DECL(InOutLayoutType, ASCENDC_TPL_8_BW, ASCENDC_TPL_UI_RANGE, 1, 0, 255),
                       ASCENDC_TPL_UINT_DECL(Config, 10, ASCENDC_TPL_UI_RANGE, 1, 0, 1023),
                       ASCENDC_TPL_UINT_DECL(QuantMode, 5, ASCENDC_TPL_UI_RANGE, 1, 0, 31),

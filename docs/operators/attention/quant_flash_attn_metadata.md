@@ -8,6 +8,8 @@ Ascend950（A5）、Ascend910B（A2）、Ascend910C（A3）。后端为 `ascendc
 
 生成 C4A4 的 FA/FD 调度（`quant_mode=5`）或 INT8 V6 调度（`quant_mode=12`）。
 
+两种模式使用相同的原生 `aclnnFiQuantFlashAttnMetadataGetWorkspaceSize` 和 `aclnnFiQuantFlashAttnMetadata` 签名。C4A4 输出 INT32 `[1, C]`，A2/A3 INT8 输出 INT32 `[2, 4096]`。
+
 ## 函数原型
 
 ```text

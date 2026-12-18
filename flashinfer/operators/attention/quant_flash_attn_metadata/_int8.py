@@ -10,12 +10,10 @@ from flashinfer.operators.attention.quant_flash_attn._int8 import (
     check_tensor,
 )
 
-ATTRIBUTES = ("num_heads_q", "num_heads_kv", "head_dim", "layout_kv", "mask_mode", "max_seqlen_q", "max_seqlen_kv")
-
 
 def infer(args, layouts):
     check_options(args)
-    heads, kv_heads, dim = (args[name] for name in ATTRIBUTES[:3])
+    heads, kv_heads, dim = (args[name] for name in ("num_heads_q", "num_heads_kv", "head_dim"))
     if (
         not 0 < kv_heads <= heads <= MAX_LENGTH
         or heads % kv_heads
@@ -34,8 +32,25 @@ def infer(args, layouts):
     tensors = (cu_q, used_q, used_kv)
     check_storage(layouts, tensors)
     return Invocation(
-        tensors,
+        (cu_q, None, used_q, used_kv),
         (OutputSpec(METADATA_SHAPE, "int32", cu_q.device),),
-        {name: args[name] for name in ATTRIBUTES},
+        {
+            "batch_size": batch,
+            "max_seqlen_q": args["max_seqlen_q"],
+            "max_seqlen_kv": args["max_seqlen_kv"],
+            "num_heads_q": heads,
+            "num_heads_kv": kv_heads,
+            "head_dim": dim,
+            "head_dim_v": dim,
+            "quant_mode": args["quant_mode"],
+            "mask_mode": args["mask_mode"],
+            "win_left": -1,
+            "win_right": -1,
+            "layout_q": args["layout_q"],
+            "layout_q_descale": "NT",
+            "layout_kv": args["layout_kv"],
+            "layout_out": args["layout_out"],
+            "is_grad_enabled": False,
+        },
         inference=None,
     )

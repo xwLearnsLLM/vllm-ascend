@@ -15,14 +15,19 @@ namespace quant_flash_attn_host {
 ge::graphStatus InferShape(gert::InferShapeContext* context)
 {
     const auto* q = context->GetInputShape(Q);
-    const auto* v = context->GetInputShape(V);
     auto* output = context->GetOutputShape(0);
     auto* lse = context->GetOutputShape(1);
     const auto* attrs = context->GetAttrs();
-    if (q == nullptr || q->GetDimNum() != 3 || v == nullptr || (v->GetDimNum() != 4 && v->GetDimNum() != 5) ||
-        output == nullptr || lse == nullptr || attrs == nullptr) {
+    if (q == nullptr || q->GetDimNum() != 3 || output == nullptr || lse == nullptr || attrs == nullptr) {
         return ge::GRAPH_FAILED;
     }
+#if !defined(FLASHINFER_QFA_ARCH22)
+    // C4A4 paged V uses 4D ND layouts or the 5D PA_NZ layout.
+    const auto* v = context->GetInputShape(V);
+    if (v == nullptr || (v->GetDimNum() != 4 && v->GetDimNum() != 5)) {
+        return ge::GRAPH_FAILED;
+    }
+#endif
     const auto* returnLse = attrs->GetAttrPointer<bool>(RETURN_SOFTMAX_LSE);
     if (returnLse == nullptr) {
         return ge::GRAPH_FAILED;

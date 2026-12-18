@@ -13,11 +13,33 @@
  * \brief
  */
 
-#if (__CCE_AICORE__ != 310)
-#error "C4A4 QuantFlashAttn requires arch35 (Ascend950)"
-#else
-
 #include "kernel_operator.h"
+
+#if defined(__CCE_AICORE__) && __CCE_AICORE__ == 220
+
+#include "arch22/quant_flash_attn_template_tiling_key_arch22.h"
+#include "arch22/quant_flash_attn_entry_arch22.h"
+
+template <uint8_t inOutLayoutType, uint16_t rawConfig, uint8_t quantMode, bool hasAttenMask, uint8_t kvLayoutType,
+          bool isFd, bool hasVTail>
+__global__ __aicore__ void fi_quant_flash_attn(GM_ADDR query, GM_ADDR key, GM_ADDR value, GM_ADDR qDescale,
+                                               GM_ADDR kDescale, GM_ADDR vDescale, GM_ADDR blockTable, GM_ADDR pScale,
+                                               GM_ADDR cuSeqlensQ, GM_ADDR cuSeqlensKv, GM_ADDR sequsedQ,
+                                               GM_ADDR sequsedKv, GM_ADDR sinks, GM_ADDR attnMask, GM_ADDR metadata,
+                                               GM_ADDR output, GM_ADDR lse, GM_ADDR workspace, GM_ADDR tiling)
+{
+    (void)cuSeqlensKv;
+    (void)sinks;
+    (void)attnMask;
+    REGISTER_TILING_DEFAULT(optiling::QfaLaunchTilingPayload);
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+    quant_flash_attn_decode<rawConfig>(query, key, value, qDescale, kDescale, vDescale, blockTable, pScale, cuSeqlensQ,
+                                       nullptr, sequsedQ, sequsedKv, nullptr, nullptr, metadata, nullptr, nullptr,
+                                       nullptr, output, lse, workspace, tiling);
+}
+
+#elif defined(__CCE_AICORE__) && __CCE_AICORE__ == 310
+
 #include "kernel_operator_list_tensor_intf.h"
 #include "../../common/op_kernel/util.h"
 #include "../../common/op_kernel/vector_common.h"
@@ -137,4 +159,6 @@ __global__ __aicore__ void fi_quant_flash_attn(
     }
 }
 
+#else
+#error "Unsupported architecture for QuantFlashAttn"
 #endif

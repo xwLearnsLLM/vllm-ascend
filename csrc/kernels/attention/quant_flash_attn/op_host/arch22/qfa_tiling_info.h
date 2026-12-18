@@ -13,12 +13,29 @@ enum Input {
     BLOCK_TABLE,
     P_SCALE,
     CU_Q,
+    CU_KV,
     USED_Q,
     SEQUSED_KV_INDEX,
+    SINKS,
+    ATTN_MASK,
     METADATA_INDEX,
     INPUT_COUNT
 };
-enum Attribute { LAYOUT_KV, SOFTMAX_SCALE, MASK, MAX_Q, MAX_KV, LSE };
+enum Attribute {
+    QUANT_MODE,
+    SOFTMAX_SCALE,
+    MASK,
+    WIN_LEFT,
+    WIN_RIGHT,
+    MAX_Q,
+    MAX_KV,
+    LAYOUT_Q,
+    LAYOUT_Q_DESCALE,
+    LAYOUT_KV,
+    LAYOUT_OUT,
+    LSE,
+    QUANT_SCHEMA
+};
 enum class QfaLayout { TND, NT, PA_BBND, PA_BNBD, PA_NZ };
 enum class QfaQuantMode { A8C8_QK_INT8_PER_TOKEN_HEAD_V_INT8_PER_HEAD_P_INT8_PER_TENSOR };
 

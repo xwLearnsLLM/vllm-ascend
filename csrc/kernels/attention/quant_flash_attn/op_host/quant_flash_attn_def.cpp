@@ -9,16 +9,31 @@
  */
 
 #include "register/op_def_registry.h"
-#include "quant_flash_attn_host_contract.h"
 
-// Keep a single host translation unit for CANN codegen, as with SFA.
+#define FI_STRING_INNER(x) #x
+#define FI_STRING(x) FI_STRING_INNER(x)
+
+// CANN generates the ACLNN prototype from this shared OpDef for each SoC.
+#if defined(FLASHINFER_QFA_ARCH22)
+#include "arch22/quant_flash_attn_tiling.cpp"
+#else
 #include "arch35/quant_flash_attn_tiling_mxfp4.cpp"
+#endif
 #include "quant_flash_attn_infershape.cpp"
 
 namespace {
+#if defined(FLASHINFER_QFA_ARCH22)
+constexpr auto kQkvType = ge::DT_INT8;
+constexpr auto kDescaleType = ge::DT_FLOAT;
+constexpr auto kQuantMode = 12;
+constexpr char kQDescaleLayout[] = "NT";
+#else
 // GE wire values from ops-transformer's op_const_def_transformer.h.
-constexpr auto kE8M0 = static_cast<ge::DataType>(37);
-constexpr auto kE2M1 = static_cast<ge::DataType>(40);
+constexpr auto kQkvType = static_cast<ge::DataType>(40);      // E2M1
+constexpr auto kDescaleType = static_cast<ge::DataType>(37);  // E8M0
+constexpr auto kQuantMode = quant_flash_attn_host::kC4A4;
+constexpr char kQDescaleLayout[] = "TND";
+#endif
 }  // namespace
 
 namespace ops {
@@ -26,15 +41,15 @@ class FiQuantFlashAttn : public OpDef {
 public:
     explicit FiQuantFlashAttn(const char* name) : OpDef(name)
     {
-        Input("q").ParamType(REQUIRED).DataType({kE2M1}).FormatList({ge::FORMAT_ND}).AutoContiguous();
-        Input("k").ParamType(REQUIRED).DataType({kE2M1}).FormatList({ge::FORMAT_ND}).IgnoreContiguous();
-        Input("v").ParamType(REQUIRED).DataType({kE2M1}).FormatList({ge::FORMAT_ND}).IgnoreContiguous();
-        Input("q_descale").ParamType(REQUIRED).DataType({kE8M0}).FormatList({ge::FORMAT_ND}).AutoContiguous();
-        Input("k_descale").ParamType(REQUIRED).DataType({kE8M0}).FormatList({ge::FORMAT_ND}).IgnoreContiguous();
-        Input("v_descale").ParamType(REQUIRED).DataType({kE8M0}).FormatList({ge::FORMAT_ND}).IgnoreContiguous();
+        Input("q").ParamType(REQUIRED).DataType({kQkvType}).FormatList({ge::FORMAT_ND}).AutoContiguous();
+        Input("k").ParamType(REQUIRED).DataType({kQkvType}).FormatList({ge::FORMAT_ND}).IgnoreContiguous();
+        Input("v").ParamType(REQUIRED).DataType({kQkvType}).FormatList({ge::FORMAT_ND}).IgnoreContiguous();
+        Input("q_descale").ParamType(REQUIRED).DataType({kDescaleType}).FormatList({ge::FORMAT_ND}).AutoContiguous();
+        Input("k_descale").ParamType(REQUIRED).DataType({kDescaleType}).FormatList({ge::FORMAT_ND}).IgnoreContiguous();
+        Input("v_descale").ParamType(REQUIRED).DataType({kDescaleType}).FormatList({ge::FORMAT_ND}).IgnoreContiguous();
         Input("block_table").ParamType(REQUIRED).DataType({ge::DT_INT32}).FormatList({ge::FORMAT_ND}).AutoContiguous();
         // Keep the reserved inputs in the upstream device argument order.
-        Input("p_scale").ParamType(OPTIONAL).DataTypeList({ge::DT_FLOAT}).FormatList({ge::FORMAT_ND});
+        Input("p_scale").ParamType(OPTIONAL).DataTypeList({ge::DT_FLOAT}).FormatList({ge::FORMAT_ND}).AutoContiguous();
         Input("cu_seqlens_q").ParamType(REQUIRED).DataType({ge::DT_INT32}).FormatList({ge::FORMAT_ND}).AutoContiguous();
         Input("cu_seqlens_kv").ParamType(OPTIONAL).DataTypeList({ge::DT_INT32}).FormatList({ge::FORMAT_ND});
         Input("seqused_q")
@@ -49,15 +64,15 @@ public:
         Output("attn_out").ParamType(REQUIRED).DataType({ge::DT_BF16}).FormatList({ge::FORMAT_ND});
         Output("softmax_lse").ParamType(REQUIRED).DataType({ge::DT_FLOAT}).FormatList({ge::FORMAT_ND});
 
-        Attr("quant_compute_mode").AttrType(REQUIRED).Int(quant_flash_attn_host::kC4A4);
+        Attr("quant_compute_mode").AttrType(REQUIRED).Int(kQuantMode);
         Attr("softmax_scale").AttrType(OPTIONAL).Float(1.0F);
-        Attr("mask_mode").AttrType(OPTIONAL).Int(quant_flash_attn_host::kNoMask);
+        Attr("mask_mode").AttrType(OPTIONAL).Int(0);
         Attr("win_left").AttrType(OPTIONAL).Int(-1);
         Attr("win_right").AttrType(OPTIONAL).Int(-1);
         Attr("max_seqlen_q").AttrType(OPTIONAL).Int(-1);
         Attr("max_seqlen_kv").AttrType(OPTIONAL).Int(-1);
         Attr("layout_q").AttrType(OPTIONAL).String("TND");
-        Attr("layout_q_descale").AttrType(OPTIONAL).String("TND");
+        Attr("layout_q_descale").AttrType(OPTIONAL).String(kQDescaleLayout);
         Attr("layout_kv").AttrType(OPTIONAL).String("PA_BBND");
         Attr("layout_out").AttrType(OPTIONAL).String("TND");
         Attr("return_softmax_lse").AttrType(OPTIONAL).Bool(false);
@@ -75,7 +90,7 @@ public:
             .ExtendCfgInfo("coreType.value", "AiCore")
             .ExtendCfgInfo("opFile.value", "quant_flash_attn")
             .ExtendCfgInfo("opInterface.value", "fi_quant_flash_attn");
-        AICore().AddConfig("ascend950", config);
+        AICore().AddConfig(FI_STRING(FI_COMPUTE_UNIT), config);
     }
 };
 OP_ADD(FiQuantFlashAttn);

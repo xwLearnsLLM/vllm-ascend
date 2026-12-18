@@ -14,11 +14,26 @@ INPUTS = (
     "block_table",
     "p_scale",
     "cu_seqlens_q",
+    "cu_seqlens_kv",
     "seqused_q",
     "seqused_kv",
+    "sinks",
+    "attn_mask",
     "metadata",
 )
-ATTRIBUTES = ("layout_kv", "softmax_scale", "mask_mode", "max_seqlen_q", "max_seqlen_kv", "return_softmax_lse")
+SHARED_ATTRIBUTES = (
+    "softmax_scale",
+    "mask_mode",
+    "win_left",
+    "win_right",
+    "max_seqlen_q",
+    "max_seqlen_kv",
+    "layout_q",
+    "layout_kv",
+    "layout_out",
+    "return_softmax_lse",
+    "quant_schema",
+)
 LAYOUTS = ("PA_NZ", "PA_BNBD", "PA_BBND")
 MAX_LENGTH = 2**31 - 1
 METADATA_SHAPE = (2, 4096)
@@ -62,7 +77,7 @@ def infer(args, layouts):
     if not math.isfinite(scale) or not 0 < scale <= 3.4028234663852886e38:
         raise ValueError("softmax_scale must be positive and finite as float32")
 
-    q, k, v = (args[name] for name in INPUTS[:3])
+    q, k = args["q"], args["k"]
     layout = args["layout_kv"]
     if q.ndim != 3 or k.ndim != (5 if layout == "PA_NZ" else 4):
         raise ValueError("expected a TND query and a paged KV tensor")
@@ -102,14 +117,17 @@ def infer(args, layouts):
         check_tensor(args[name], name, dtype, shape)
     if args["seqused_q"] is not None:
         check_tensor(args["seqused_q"], "seqused_q", "int32", (batch,))
-    tensors = tuple(args[name] for name in INPUTS)
+    # Preserve the three unused input slots in the common ACLNN signature.
+    tensors = tuple(args.get(name) for name in INPUTS)
     check_storage(layouts, tensors, allowed_strided=STRIDED_INPUTS)
+    attributes = {name: args[name] for name in SHARED_ATTRIBUTES}
+    attributes.update(quant_compute_mode=args["quant_mode"], layout_q_descale="NT")
     return Invocation(
         tensors,
         (
             OutputSpec((tokens, q_heads, dim), "bfloat16", q.device),
             OutputSpec((q_heads, tokens) if args["return_softmax_lse"] else (0,), "float32", q.device),
         ),
-        {name: args[name] for name in ATTRIBUTES},
+        attributes,
         inference=None,
     )

@@ -2,8 +2,12 @@
 
 from dataclasses import replace
 
-from flashinfer.ascendc.definition import AscendCImplementation, BuildConfig, NativeBinding
 from flashinfer.ascendc.attention.quant_flash_attn.runner import admission, make_runner
+from flashinfer.ascendc.definition import (
+    AscendCImplementation,
+    BuildConfig,
+    NativeBinding,
+)
 from flashinfer.jit.aclnn_contract import AttributeParameter
 from flashinfer.jit.recipe import ShapeConstraint, TensorParameter
 from flashinfer.operators.attention.quant_flash_attn.operator import OPERATOR
@@ -35,21 +39,31 @@ TENSORS = (
     tensor("k_descale", "float32", ("Pages", "KvHeads", "PageSize"), allow_strided=True),
     tensor("v_descale", "float32", ("KvHeads",), allow_strided=True),
     tensor("block_table", "int32", ("Batch", "PageSlots")),
-    tensor("p_scale", "float32", (1,)),
+    tensor("p_scale", "float32", (1,), optional=True),
     tensor("cu_seqlens_q", "int32", ("BatchPlusOne",)),
+    tensor("cu_seqlens_kv", "int32", ("BatchPlusOne",), optional=True),
     tensor("seqused_q", "int32", ("Batch",), optional=True),
     tensor("seqused_kv", "int32", ("Batch",)),
+    tensor("sinks", "float32", ("Heads",), optional=True),
+    tensor("attn_mask", "int8", (2048, 2048), optional=True),
     tensor("metadata", "int32", (2, 4096)),
     TensorParameter("attn_out", "output", "bfloat16", ("Tokens", "Heads", "D")),
     TensorParameter("softmax_lse", "output", "float32", (1,), shape_alternatives=(("Heads", "Tokens"),)),
 )
 ATTRIBUTES = (
-    AttributeParameter("layout_kv", "string", "PA_NZ"),
+    AttributeParameter("quant_compute_mode", "int64", 12, 12, 12),
     AttributeParameter("softmax_scale", "float64", 1.0, 0.0, 3.4028234663852886e38),
     AttributeParameter("mask_mode", "int64", 0, 0, 3),
+    AttributeParameter("win_left", "int64", -1, -1, -1),
+    AttributeParameter("win_right", "int64", -1, -1, -1),
     AttributeParameter("max_seqlen_q", "int64", -1, -1, 2**31 - 1),
     AttributeParameter("max_seqlen_kv", "int64", -1, -1, 2**31 - 1),
+    AttributeParameter("layout_q", "string", "TND"),
+    AttributeParameter("layout_q_descale", "string", "NT"),
+    AttributeParameter("layout_kv", "string", "PA_BBND"),
+    AttributeParameter("layout_out", "string", "TND"),
     AttributeParameter("return_softmax_lse", "bool", False),
+    AttributeParameter("quant_schema", "int64", 2, 2, 2),
 )
 DIMENSIONS = sorted(
     {
@@ -64,7 +78,6 @@ UPSTREAM = "op_kernel/upstream"
 
 _IMPLEMENTATIONS = AscendCImplementation.for_targets(
     operator=OPERATOR,
-    source_dir="csrc/kernels/attention/quant_flash_attn_int8",
     support=Support(soc_models=ARCH22_SOCS, dtypes=("int8", "float32", "int32", "bfloat16", "none")),
     binding=NativeBinding(
         tensors=TENSORS,
@@ -72,12 +85,12 @@ _IMPLEMENTATIONS = AscendCImplementation.for_targets(
         dimensions=tuple(ShapeConstraint(name, 1, 2**31 - 1) for name in DIMENSIONS),
     ),
     build=BuildConfig(
-        recipe_id="quant_flash_attn_int8",
-        device="op_kernel/quant_flash_attn_int8.cpp",
-        host=("op_host/quant_flash_attn_int8_def.cpp",),
-        op_type="FiQuantFlashAttnInt8",
+        device="op_kernel/quant_flash_attn.cpp",
+        host=("op_host/quant_flash_attn_def.cpp",),
+        definitions=("FLASHINFER_QFA_ARCH22",),
+        op_type="FiQuantFlashAttn",
         tiling="FiQuantFlashAttnInt8Tiling",
-        device_entry="fi_quant_flash_attn_int8",
+        device_entry="fi_quant_flash_attn",
         cmake="CMakeLists.txt",
         includes=(
             "op_kernel",
