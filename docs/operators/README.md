@@ -41,7 +41,6 @@
 | [`mixed_quant_flash_attn_metadata`](attention/mixed_quant_flash_attn_metadata.md) | A5 | 为混合量化主算子生成 FA/FD 调度表 |
 | [`single_prefill_catlass`](attention/single_prefill_catlass.md) | A5、A2、A3 | 单请求稠密 prefill，CATLASS 实现 |
 | [`mla_prolog`](attention/mla_prolog.md) | A3 | DS4.1 MLA prolog 融合，含 KV cache 原地更新 |
-| [`dsa_sparse_prolog`](attention/dsa_sparse_prolog.md) | A2、A3 | DSA 稀疏注意力 prolog 投影与 RMSNorm |
 | [`block_indexer_rearrange`](attention/block_indexer_rearrange.md) | A2、A3 | TND 块级 TopK 索引展开 |
 | [`permute_qkv`](attention/permute_qkv.md) | A2、A3 | 按组重排并拼接 Q/K/V 头 |
 | [`unpermute_qkv`](attention/unpermute_qkv.md) | A2、A3 | 从打包头还原 Q/K/V |
@@ -56,6 +55,12 @@
 | --- | --- | --- |
 | [`engram_gate_fwd`](models/deepseek/engram_gate_fwd.md) | A5 | Engram 门控前向，RMSNorm 点积经钳位带符号开方与 sigmoid 成门 |
 | [`sparse_flash_attention`](models/deepseek/sparse_flash_attention.md) | A2、A3 | MLA 稀疏注意力，可选 RoPE 与分页 KV |
+
+### LongCat
+
+| 算子 | SoC | 说明 |
+| --- | --- | --- |
+| [`dsa_sparse_prolog`](models/longcat/dsa_sparse_prolog.md) | A2、A3 | DSA 前向预处理，包含 Query 和 KV 投影、RMSNorm、缩放与 RoPE |
 
 ## GEMM
 

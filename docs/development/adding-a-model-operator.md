@@ -35,7 +35,7 @@
 
 ## 参考实现
 
-全仓当前唯一的模型算子是 `deepseek.sparse_flash_attention`。下文所有模板路径均可对照其实际文件：
+下文以 `deepseek.sparse_flash_attention` 为例说明目录布局。跨模型对照可参考 [`longcat.dsa_sparse_prolog`](../operators/models/longcat/dsa_sparse_prolog.md)。
 
 ```text
 flashinfer/operators/models/__init__.py                              # 一行 docstring

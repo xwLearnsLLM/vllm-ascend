@@ -1,0 +1,1 @@
+"""LongCat logical operator definitions."""

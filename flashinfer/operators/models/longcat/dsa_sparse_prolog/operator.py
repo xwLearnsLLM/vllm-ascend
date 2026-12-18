@@ -5,7 +5,7 @@ import math
 from flashinfer.operators import Invocation, OperatorDefinition, OutputSpec
 from flashinfer.runtime import InferenceSpec
 
-OP = "attention.dsa_sparse_prolog"
+OP = "longcat.dsa_sparse_prolog"
 INPUT_NAMES = (
     "token_x",
     "weight_dq",
@@ -134,7 +134,8 @@ def validate_values(arguments):
 
 OPERATOR = OperatorDefinition(
     name="dsa_sparse_prolog",
-    domain="attention",
+    domain="longcat",
+    model="longcat",
     op=OP,
     schema=(
         "(Tensor token_x, Tensor weight_dq, Tensor weight_uq_qr, Tensor weight_dkv_kr, "

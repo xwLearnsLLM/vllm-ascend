@@ -4,7 +4,7 @@ from flashinfer.ascendc._runtime import native_admission
 from flashinfer.ascendc.definition import AscendCImplementation, BuildConfig, NativeBinding
 from flashinfer.jit.aclnn_contract import AttributeParameter
 from flashinfer.jit.recipe import ShapeConstraint, TensorParameter
-from flashinfer.operators.attention.dsa_sparse_prolog.operator import OPERATOR
+from flashinfer.operators.models.longcat.dsa_sparse_prolog.operator import OPERATOR
 from flashinfer.operators.author_api import Support
 from flashinfer.runtime.targets import ARCH22_SOCS
 from .runner import make_runner

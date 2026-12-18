@@ -231,6 +231,7 @@ __aicore__ inline void RotaryPosEmb_noQuant_rope_fusion(const GlobalTensor<T>& i
     uint8_t colBlkNum = static_cast<uint8_t>(col * sizeof(C) / 32);
     Mul<C>(xFp32, xFp32, cosLocal, col, static_cast<int32_t>(row), {1, 1, 1, colBlkNum, colBlkNum, 0});
     Mul<C>(xNewFp32, xNewFp32, sinLocal, col, static_cast<int32_t>(row), {1, 1, 1, colBlkNum, colBlkNum, 0});
+    PipeBarrier<PIPE_V>();
     Add<C>(xNewFp32, xNewFp32, xFp32, col, static_cast<int32_t>(row), {1, 1, 1, colBlkNum, colBlkNum, colBlkNum});
     PipeBarrier<PIPE_V>();
 
