@@ -6,7 +6,7 @@ second cache. Each vendor/op type retains one immutable identity per process;
 distinct operators can coexist, including lazy activation after NPU init.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -363,10 +363,9 @@ class OpPackageModule:
     recipe: _Recipe
     vendor_path: Path
     api: object
-    # Retain the directory descriptor backing CANN's dot-free /proc alias for
-    # the active module's process lifetime. No second copy/cache is created.
+    # The dot-free path this vendor was registered under; it names the same
+    # verified bytes as vendor_path. No second copy/cache is created.
     registration_path: Optional[Path] = None
-    _registration_fd: Optional[int] = field(default=None, repr=False, compare=False)
     call_path: Optional[Path] = None
 
 
@@ -424,22 +423,33 @@ def load_op_packages(directories, *, target_soc):
             # appending paths after the first custom execution is too late.
             for name, (directory, record, data, recipe) in pending.items():
                 vendor = _file(directory, data["vendor_path"])
-                registration_path, registration_fd = vendor, None
+                registration_path = vendor
                 if "." in str(vendor):
-                    # CANN 9.2 derives binary JSON paths from the first dot.
-                    # Retain a dot-free /proc alias to the SAME verified bytes.
-                    registration_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-                    registration_path = (
-                        Path("/proc") / str(os.getpid()) / "fd" / str(registration_fd) / data["vendor_path"]
-                    )
-                aliases[name] = vendor, registration_path, registration_fd
+                    # CANN 9.2 derives binary JSON paths from the first dot. A
+                    # stable dot-free alias names the SAME verified bytes and
+                    # reads the same in every process: this path also reaches
+                    # build tooling through ASCEND_CUSTOM_OPP_PATH, which
+                    # recompiles whatever it records once per distinct command.
+                    from .vendors import stable_vendor_alias
+
+                    alias = stable_vendor_alias(directory)
+                    if alias is None:
+                        raise SchemaError(
+                            "CANN op-package dotted paths require a private dot-free alias directory; "
+                            "set FLASHINFER_NPU_VENDOR_ALIAS_DIR to one"
+                        )
+                    registration_path = alias / data["vendor_path"]
+                aliases[name] = vendor, registration_path
                 if not registration_path.is_dir():
-                    raise SchemaError("CANN op-package dotted paths require Linux /proc directory fd access")
+                    raise SchemaError("CANN op-package vendor path does not resolve to a directory")
             if pending:
-                paths = [str(alias[1]) for alias in aliases.values()]
-                if previous:
-                    paths.append(previous)
-                os.environ["ASCEND_CUSTOM_OPP_PATH"] = os.pathsep.join(paths)
+                inherited = [path for path in previous.split(os.pathsep) if path] if previous else []
+                # A vendor this process already published registers under the
+                # same alias and keeps the place it was published in. Only a
+                # path that is not there yet goes in front, so the variable
+                # reads the same however this process reached its operators.
+                fresh = [str(path) for _, path in aliases.values() if str(path) not in inherited]
+                os.environ["ASCEND_CUSTOM_OPP_PATH"] = os.pathsep.join(dict.fromkeys(fresh + inherited))
             for name, (directory, record, data, recipe) in pending.items():
                 if data["schema_version"] == 2:
                     from flashinfer.aclnn.build import torch_abi_compatible
@@ -456,7 +466,7 @@ def load_op_packages(directories, *, target_soc):
                 # ctypes caches the two verified function objects on the library handle.
                 getattr(api, recipe.host_entry + "GetWorkspaceSize")
                 getattr(api, recipe.host_entry)
-                vendor, registration_path, registration_fd = aliases[name]
+                vendor, registration_path = aliases[name]
                 loaded[name] = (
                     record.fingerprint,
                     OpPackageModule(
@@ -464,14 +474,10 @@ def load_op_packages(directories, *, target_soc):
                         vendor,
                         api,
                         registration_path,
-                        registration_fd,
                         _file(directory, "fi_aclnn_submit.so") if recipe.schema_version == 2 else None,
                     ),
                 )
         except Exception:
-            for _, _, fd in aliases.values():
-                if fd is not None:
-                    os.close(fd)
             if previous is None:
                 os.environ.pop("ASCEND_CUSTOM_OPP_PATH", None)
             else:
