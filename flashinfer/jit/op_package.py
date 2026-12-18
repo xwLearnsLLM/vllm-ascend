@@ -442,10 +442,10 @@ def load_op_packages(directories, *, target_soc):
                 os.environ["ASCEND_CUSTOM_OPP_PATH"] = os.pathsep.join(paths)
             for name, (directory, record, data, recipe) in pending.items():
                 if data["schema_version"] == 2:
-                    from flashinfer.aclnn.build import torch_abi
+                    from flashinfer.aclnn.build import torch_abi_compatible
 
-                    if data["torch_abi"] != torch_abi():
-                        raise SchemaError("typed ACLNN package Torch/torch_npu build identity mismatch")
+                    if not torch_abi_compatible(data["torch_abi"]):
+                        raise SchemaError("typed ACLNN package Torch/torch_npu release line mismatch")
                 api = C.CDLL(str(_file(directory, data["api_library"])), mode=C.RTLD_LOCAL)
                 if data["schema_version"] == 2:
                     identity = api.fi_aclnn_binding_fingerprint

@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -51,6 +52,30 @@ def torch_abi():
     import torch
 
     return dict(torch=torch.__version__, torch_npu=torch_npu_version(), cxx11_abi=torch.compiled_with_cxx11_abi())
+
+
+def version_release(version):
+    """Leading numeric release of a version string: 1.2.3.post4+local -> (1, 2, 3)."""
+    head = re.match(r"\d+(?:\.\d+)*", str(version))
+    return tuple(int(part) for part in head.group().split(".")) if head else (str(version),)
+
+
+def torch_abi_compatible(recorded, current=None):
+    """Whether a recorded build identity still describes the running Torch stack.
+
+    Post, dev and local segments name rebuilds and vendor drops of one upstream
+    release and leave the linked C++ layout alone, so the release numbers and
+    the C++ string ABI flag decide. Another release line stays refused: the host
+    ELFs inline Torch accessors, so its object layout is built into them.
+    """
+    current = torch_abi() if current is None else current
+    if not isinstance(recorded, dict) or set(recorded) != set(current):
+        return False
+    return (
+        version_release(recorded["torch"]) == version_release(current["torch"])
+        and version_release(recorded["torch_npu"]) == version_release(current["torch_npu"])
+        and recorded["cxx11_abi"] == current["cxx11_abi"]
+    )
 
 
 def bundle_adapter(output_dir, *, directory=None):

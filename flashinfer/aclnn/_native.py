@@ -30,7 +30,7 @@ def verified_adapter(directory=None):
 
     # The recorded version came from package metadata, because the build host
     # must not import torch_npu; read it the same way or the two disagree.
-    from .build import torch_npu_version
+    from .build import torch_npu_version, version_release
 
     directory = adapter_directory() if directory is None else Path(directory)
     manifest = directory / "manifest.json"
@@ -49,10 +49,10 @@ def verified_adapter(directory=None):
     if (
         record.get("schema_version") != 1
         or record.get("library") != "libflashinfer_aclnn.so"
-        or record.get("torch_version") != torch.__version__
-        or record.get("torch_npu_version") != torch_npu_version()
+        or version_release(record.get("torch_version")) != version_release(torch.__version__)
+        or version_release(record.get("torch_npu_version")) != version_release(torch_npu_version())
     ):
-        raise RuntimeError("ACLNN Torch adapter Torch/torch_npu build identity mismatch")
+        raise RuntimeError("ACLNN Torch adapter Torch/torch_npu release line mismatch")
     library = directory / record["library"]
     if library.is_symlink():
         raise RuntimeError("ACLNN Torch adapter library must not be a symlink")
