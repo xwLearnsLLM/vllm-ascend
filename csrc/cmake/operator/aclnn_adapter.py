@@ -44,7 +44,7 @@ def workspace_signature(recipe, headers):
             raise ValueError("unsupported generated ACLNN argument: " + argument)
         arguments.append((match[1].strip(), match[2]))
     tensors = recipe["tensor_parameters"]
-    # CANN's C API appends Optional to optional input names and Out to each
+    # CANN's C API appends Optional to optional Tensor names and Out to each
     # output name when there are multiple outputs. Bind these exact aliases,
     # without accepting arbitrary names or reordering identical tensor types.
     expected = [
@@ -70,7 +70,10 @@ def workspace_signature(recipe, headers):
     expected += [(p["name"], types[p["dtype"]]) for p in recipe.get("attributes", ())]
     outputs = [p for p in tensors if p["role"] == "output"]
     expected += [
-        (p["name"] + ("Out" if len(outputs) > 1 else ""), "aclTensorList*" if p.get("tensor_list") else "aclTensor*")
+        (
+            p["name"] + ("Out" if len(outputs) > 1 else "") + ("Optional" if p.get("optional", False) else ""),
+            "aclTensorList*" if p.get("tensor_list") else "aclTensor*",
+        )
         for p in outputs
     ]
     expected += [("workspaceSize", "uint64_t*"), ("executor", "aclOpExecutor**")]
@@ -87,8 +90,10 @@ def workspace_signature(recipe, headers):
     wanted = [(_name(name), dtype) for name, dtype in expected]
     # CANN canonicalizes a single output's C parameter name to "out".
     # Its position and type remain exact; multiple outputs are never reordered.
-    if len(outputs) == 1 and len(actual) == len(wanted) and actual[-3][0] == "out":
-        actual[-3] = (wanted[-3][0], actual[-3][1])
+    if len(outputs) == 1 and len(actual) == len(wanted):
+        alias = "outoptional" if outputs[0].get("optional", False) else "out"
+        if actual[-3][0] == alias:
+            actual[-3] = (wanted[-3][0], actual[-3][1])
     # Optional string attributes are nullable pointers in CANN's C signature;
     # scalar optional attributes keep their ordinary parameter names.
     inputs = sum(p["role"] == "input" for p in tensors)

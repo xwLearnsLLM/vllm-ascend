@@ -77,6 +77,44 @@ def test_a_model_operator_is_not_reachable_from_the_flat_namespace():
     assert sparse_flash_attention is flashinfer.deepseek.sparse_flash_attention
 
 
+def test_custom_public_entry_is_only_exported_in_its_model_namespace():
+    import flashinfer
+    from flashinfer.step5 import index_region_score
+
+    assert not hasattr(flashinfer, "index_region_score")
+    assert "index_region_score" in flashinfer.step5.__all__
+    assert index_region_score is flashinfer.step5.index_region_score
+
+
+def test_step5_irs_has_no_legacy_ascendc_build():
+    irs = [
+        d
+        for _, _, d in discover_implementations(ROOT)
+        if d.backend is Backend.ASCENDC and d.op in {"attention.index_region_score", "step5.index_region_score"}
+    ]
+    assert sum(d.native.target_soc == "Ascend950" for d in irs) == 1
+    assert all(d.op == "step5.index_region_score" for d in irs)
+    assert all(d.native.source_dir == "csrc/kernels/models/step5/index_region_score" for d in irs)
+
+
+def test_step5_torch_registration_uses_the_model_namespace():
+    from flashinfer.operators.runtime import torch_declarations
+
+    declarations = {d.name: d for d in torch_declarations()}
+    assert "flashinfer::index_region_score" not in declarations
+    declaration = declarations["flashinfer::step5_index_region_score"]
+    for legacy in ("mask_mode", "cache_mode", "sort_mode", "max_region_len"):
+        assert legacy not in declaration.schema
+    assert "int max_num_regions" in declaration.schema
+
+    torch = pytest.importorskip("torch")
+    from flashinfer.aclnn._ops import ensure_registered
+
+    ensure_registered()
+    assert not hasattr(torch.ops.flashinfer, "index_region_score")
+    assert torch.ops.flashinfer.step5_index_region_score.default is not None
+
+
 DECLARATION = """
 from flashinfer.operators import OperatorDefinition
 

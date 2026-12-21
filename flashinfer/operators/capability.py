@@ -11,9 +11,13 @@ def direct_operator_binding(operator, capability, backend, kernel_id):
         # Handwritten facades can mutate inputs. Bind the same functional/out
         # schemas and write aliases that will be registered with Torch.
         declarations = tuple(operator.torch_declarations())
-        name = "flashinfer::" + operator.name
         names = tuple(d.name for d in declarations)
-        if len(set(names)) != len(names) or name not in names or set(names) - {name, name + "_out"}:
+        candidates = {"flashinfer::" + operator.name}
+        if operator.model:
+            candidates.add("flashinfer::" + operator.model + "_" + operator.name)
+        direct_names = candidates.intersection(names)
+        name = next(iter(direct_names)) if len(direct_names) == 1 else None
+        if len(set(names)) != len(names) or name is None or set(names) - {name, name + "_out"}:
             raise SchemaError("custom Torch declarations must identify the direct operator")
         schema = [(d.name, d.schema, d.mutates_args) for d in declarations]
     elif operator.schema and operator.public_entry is None:

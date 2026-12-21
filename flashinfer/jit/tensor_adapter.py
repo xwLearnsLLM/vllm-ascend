@@ -67,7 +67,7 @@ def _reject_output_overlap(parameters, tensors, *, layouts=None):
                 raise ValueError("ACLNN alias pair must be the exact same storage view")
             aliases[index] = input_index
     for output_index, (parameter, output) in enumerate(zip(parameters, tensors)):
-        if parameter.role != "output":
+        if parameter.role != "output" or output is None:
             continue
         out_lo, out_hi = spans[output_index]
         for tensor_index, tensor in enumerate(tensors):
