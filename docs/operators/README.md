@@ -68,6 +68,7 @@
 | 算子 | SoC | 说明 |
 | --- | --- | --- |
 | [`dsa_sparse_prolog`](models/longcat/dsa_sparse_prolog.md) | A2、A3 | DSA 前向预处理，包含 Query 和 KV 投影、RMSNorm、缩放与 RoPE |
+| [`lightning_indexer`](models/longcat/lightning_indexer.md) | A2、A3 | 稀疏注意力索引生成：为每个 token 选取 TopK 个相关 KV 块，支持 sink/滑窗强制保留 |
 
 ### DeepSeek V4.1
 
