@@ -176,8 +176,25 @@ using fa_base_matmul::Buffer;
 using fa_base_matmul::BufferManager;
 using fa_base_matmul::BufferType;
 using fa_base_matmul::SyncType;
-// Only the row coordinates and task boundaries are shared between Cube and Vector.
+// Fixpipe 按 Q16 步长（单位：FP32 元素）存放每个紧凑 DN score 列。
+constexpr uint32_t DN_COMPACT_SCORE_STRIDE = 16U;
+constexpr uint32_t DN_COMPACT_ROWS_PER_AIV = 4U;  // 两组打包的 FP4 Q 行对。
+constexpr uint32_t DN_COMPACT_MAX_ROWS = 8U;      // 两个 AIV 上各最多 4 个有效行。
+
+// ND 快速路径将整块 Q16 x S128 概率 tile 写入 L1。
+constexpr uint32_t ND_P_TILE_ROWS = 16U;
+constexpr uint32_t ND_P_TILE_TOKENS = 128U;
+
+constexpr uint32_t MXFP4_VALUES_PER_BYTE = 2U;  // 打包后的 FP4 payload 每字节存放 2 个 4-bit 数值。
+constexpr uint32_t MXFP4_UB_BLOCK_BYTES = 32U;
+constexpr uint32_t MXFP4_FP32_PER_UB_BLOCK = MXFP4_UB_BLOCK_BYTES / sizeof(float);
+// PV 在尾部追加一个行和，并将剩余列补齐到 32 字节 UB 块。
+constexpr uint32_t PV_OUTPUT_PAD_FLOATS = MXFP4_FP32_PER_UB_BLOCK;
+
+// Cube 与 Vector 之间仅共享行坐标和任务边界。
 struct Mxfp4TaskInfo {
+    uint32_t compactScoreTokens;  // 本 DN 任务从起点开始的完整紧凑子块覆盖的 KV token 数。
+    int64_t dnFirstRowVisibleEnd;  // AIV 拆分前首行 Q 在当前 batch 内的可见 KV 结束位置（左闭右开）。
     uint32_t loop;
     uint32_t bIdx;
     uint32_t realN2Idx;

@@ -13,7 +13,7 @@
 | DSA 稀疏注意力预处理 | [`dsa_sparse_prolog`](models/longcat/dsa_sparse_prolog.md) | 归 LongCat 模型所有，入口为 `flashinfer.longcat.dsa_sparse_prolog`。A2/A3 使用 Ascend C 预编译包，返回 Query、压缩 KV、单头 Key 位置分量和归一化中间量 |
 | MLA 前处理 | [`mla_prolog_opt`](attention/mla_prolog_opt.md) | Ascend950，CATLASS Python JIT，支持 MXFP8 投影、动态 token 数和分页 KV 缓存原地更新。与 [`mla_prolog`](attention/mla_prolog.md) 分别调用 |
 | MLA sparse | [`sparse_flash_attention`](models/deepseek/sparse_flash_attention.md) | 归 DeepSeek 模型所有，入口是 `flashinfer.deepseek.sparse_flash_attention`；Ascend910B/Ascend910C 共用 arch22、本仓 AOT-only；没有同 op 的 CANN/Triton 生产实现 |
-| C4A4 分页 GQA | [`quant_flash_attn_metadata`](attention/quant_flash_attn_metadata.md)、[`quant_flash_attn`](attention/quant_flash_attn.md) | 面向 Ascend950 的 AICPU 调度与 Ascend C AOT 实现 |
+| C4A4 分页 GQA | [`quant_flash_attn_metadata`](attention/quant_flash_attn_metadata.md)、[`quant_flash_attn`](attention/quant_flash_attn.md) | 面向 Ascend950 的 AICPU 调度与 Ascend C AOT 实现，支持分页和静态 V 反量化系数 |
 | INT8 分页 GQA | [`quant_flash_attn`](attention/quant_flash_attn.md#arch22-int8-分页模式) | Ascend910B/Ascend910C，使用 `quant_mode=12` |
 | 混合量化分页 GQA | [`mixed_quant_flash_attn_metadata`](attention/mixed_quant_flash_attn_metadata.md)、[`mixed_quant_flash_attn`](attention/mixed_quant_flash_attn.md) | 面向 Ascend950 的 AICPU 调度与 Ascend C AOT 实现，BF16 Q 和 FP4 KV |
 | 分组 QKV 重排 | [`permute_qkv`](attention/permute_qkv.md)、[`unpermute_qkv`](attention/unpermute_qkv.md) | Ascend910B/Ascend910C，arch22 向量核 AOT |

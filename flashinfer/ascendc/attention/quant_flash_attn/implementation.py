@@ -47,10 +47,13 @@ TENSORS = (
         ("Pages", "KvHeads", "PageTiles", "ScaleD", 16, 2),
         allow_strided=True,
     ),
-    _scale(
+    TensorParameter(
         "v_descale",
+        "input",
+        E8M0,
         ("Pages", "VScaleAxis1", "VScaleAxis2", "D", 2),
-        ("Pages", "KvHeads", "ChannelTiles", "PageScale", 16, 2),
+        shape_alternatives=(("Pages", "KvHeads", "ChannelTiles", "PageScale", 16, 2), ("KvHeads", "D", 2)),
+        native_conversions=(E8M0_CONVERSION,),
         allow_strided=True,
     ),
     _input("block_table", "int32", ("Batch", "PageSlots")),
@@ -80,6 +83,7 @@ ATTRIBUTES = (
     AttributeParameter("layout_out", "string", "TND"),
     AttributeParameter("return_softmax_lse", "bool", False),
     AttributeParameter("quant_schema", "int64", 2, 0, 2),
+    AttributeParameter("v_descale_mode", "string", "paged"),
 )
 dimensions = sorted(
     {

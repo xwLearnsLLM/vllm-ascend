@@ -45,6 +45,7 @@ struct TilingAttributes {
     uint8_t quantSchema;
     bool decode;
     PagedKvLayout kvLayout;
+    bool staticVScale;
 };
 
 struct QkvShapes {
@@ -165,6 +166,7 @@ ge::graphStatus ParseAttributes(gert::TilingContext* context, TilingAttributes& 
     const auto* outLayout = attrs->GetAttrPointer<char>(LAYOUT_OUT);
     const auto* returnLse = attrs->GetAttrPointer<bool>(RETURN_SOFTMAX_LSE);
     const auto* quantSchema = attrs->GetAttrPointer<int64_t>(QUANT_SCHEMA);
+    const auto* vDescaleMode = attrs->GetAttrPointer<char>(V_DESCALE_MODE);
 
     if (quantMode == nullptr || *quantMode != kC4A4 || scale == nullptr || !std::isfinite(*scale) || *scale <= 0 ||
         maskMode == nullptr || (*maskMode != kNoMask && *maskMode != kCausal) || winLeft == nullptr || *winLeft != -1 ||
@@ -177,6 +179,10 @@ ge::graphStatus ParseAttributes(gert::TilingContext* context, TilingAttributes& 
         std::strcmp(outLayout, "TND") != 0 || kvLayout == nullptr || qScaleLayout == nullptr) {
         return TilingError("expected TND query/output and a paged KV layout");
     }
+    const bool staticVScale = vDescaleMode != nullptr && std::strcmp(vDescaleMode, "static") == 0;
+    if (vDescaleMode != nullptr && !staticVScale && std::strcmp(vDescaleMode, "paged") != 0) {
+        return TilingError("v_descale_mode must be paged or static");
+    }
     const bool decodeLayout = std::strcmp(qScaleLayout, "N2TGD") == 0;
     if (!decodeLayout && std::strcmp(qScaleLayout, "TND") != 0) {
         return TilingError("expected TND or N2TGD query descale");
@@ -188,7 +194,8 @@ ge::graphStatus ParseAttributes(gert::TilingContext* context, TilingAttributes& 
         return TilingError("expected PA_BBND, PA_BNBD or PA_NZ KV");
     }
     const auto layout = nz ? PagedKvLayout::NZ : bnbd ? PagedKvLayout::BNBD : PagedKvLayout::BBND;
-    result = {*scale, *maskMode, *maxQ, *returnLse, static_cast<uint8_t>(*quantSchema), decodeLayout, layout};
+    result = {*scale,       *maskMode, *maxQ,       *returnLse, static_cast<uint8_t>(*quantSchema),
+              decodeLayout, layout,    staticVScale};
     return ge::GRAPH_SUCCESS;
 }
 
@@ -227,13 +234,17 @@ ge::graphStatus ParseQkvShapes(gert::TilingContext* context, const TilingAttribu
         nz ? ShapeIs(k, {pages, kvHeads, d / 64, pageSize, 64}) && ShapeIs(v, {pages, kvHeads, d / 64, pageSize, 64})
         : bnbd ? ShapeIs(k, {pages, kvHeads, pageSize, d}) && ShapeIs(v, {pages, kvHeads, pageSize, d})
                : ShapeIs(k, {pages, pageSize, kvHeads, d}) && ShapeIs(v, {pages, pageSize, kvHeads, d});
-    const bool validKvScale = nz ? ShapeIs(kScale, {pages, kvHeads, pageSize / 16, d / 64, 16, 2}) &&
-                                       ShapeIs(vScale, {pages, kvHeads, d / 16, pageSize / 64, 16, 2})
-                              : bnbd ? ShapeIs(kScale, {pages, kvHeads, pageSize, d / 64, 2}) &&
-                                           ShapeIs(vScale, {pages, kvHeads, pageSize / 64, d, 2})
-                                     : ShapeIs(kScale, {pages, pageSize, kvHeads, d / 64, 2}) &&
-                                           ShapeIs(vScale, {pages, pageSize / 64, kvHeads, d, 2});
-    if (!validKv || !validQScale || !validKvScale) {
+    const bool validKScale = nz     ? ShapeIs(kScale, {pages, kvHeads, pageSize / 16, d / 64, 16, 2})
+                             : bnbd ? ShapeIs(kScale, {pages, kvHeads, pageSize, d / 64, 2})
+                                    : ShapeIs(kScale, {pages, pageSize, kvHeads, d / 64, 2});
+    const bool validVScale = attrs.staticVScale ? ShapeIs(vScale, {kvHeads, d, 2})
+                             : nz               ? ShapeIs(vScale, {pages, kvHeads, d / 16, pageSize / 64, 16, 2})
+                             : bnbd             ? ShapeIs(vScale, {pages, kvHeads, pageSize / 64, d, 2})
+                                                : ShapeIs(vScale, {pages, pageSize / 64, kvHeads, d, 2});
+    if (!validVScale) {
+        return TilingError("v_descale shape does not match v_descale_mode and layout_kv");
+    }
+    if (!validKv || !validQScale || !validKScale) {
         return TilingError("invalid FP4 payload or E8M0 descale shape for the layout");
     }
     result = {k, v, kScale, vScale, tokens, d, pageSize, kvHeads, groups};
@@ -307,10 +318,17 @@ ge::graphStatus FillTilingData(gert::TilingContext* context, const TilingAttribu
 {
     auto& base = data.baseTiling.quantFlashAttnBaseParams;
     const bool headMajor = attrs.kvLayout != PagedKvLayout::BBND;
+    if (attrs.staticVScale && context->InputIsView(V_DESCALE)) {
+        const auto* strides = context->GetInputStride(V_DESCALE);
+        if (strides == nullptr || strides->GetDimNum() != 3 || strides->GetStride(2) != 1 ||
+            strides->GetStride(1) != 2 || (qkv.kvHeads > 1 && strides->GetStride(0) != 2 * qkv.headDim)) {
+            return TilingError("static v_descale must be contiguous [Hkv, D, 2]");
+        }
+    }
     if (!ReadPageStrides(context, K, *qkv.key, headMajor, base.keyStrides) ||
         !ReadPageStrides(context, V, *qkv.value, headMajor, base.valueStrides) ||
         !ReadPageStrides(context, K_DESCALE, *qkv.kDescale, headMajor, base.kDescaleStrides) ||
-        !ReadPageStrides(context, V_DESCALE, *qkv.vDescale, headMajor, base.vDescaleStrides)) {
+        (!attrs.staticVScale && !ReadPageStrides(context, V_DESCALE, *qkv.vDescale, headMajor, base.vDescaleStrides))) {
         return TilingError("expected contiguous page interiors, with paired strides on the page and head axes");
     }
     base.bSize = static_cast<uint32_t>(inputs.batch);
@@ -352,7 +370,8 @@ uint64_t GenTilingKey(const TilingAttributes& attrs, int64_t headDim)
     const uint64_t layout = attrs.kvLayout == PagedKvLayout::NZ     ? KvLayoutType_PA_NZ
                             : attrs.kvLayout == PagedKvLayout::BNBD ? KvLayoutType_PA_BNBD
                                                                     : KvLayoutType_PA_BBND;
-    return GET_TPL_TILING_KEY(InOutLayoutType_TND_TND, config, mode, attrs.maskMode == kCausal, layout, true);
+    return GET_TPL_TILING_KEY(InOutLayoutType_TND_TND, config, mode, attrs.maskMode == kCausal, layout, true,
+                              attrs.staticVScale);
 }
 }  // namespace
 

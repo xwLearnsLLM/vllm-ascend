@@ -52,7 +52,7 @@ using namespace optiling;
 
 // quant flash attn fullquant mxfp4
 template <uint8_t inOutLayoutType, uint16_t config, uint8_t quantMode, bool hasAttenMask, uint8_t KvLayoutType,
-          bool isFd, bool enableQf322F32Pre = false,
+          bool isFd, bool vDescaleMode, bool enableQf322F32Pre = false,
           BaseApi::QuantSchema QUANT_SCHEMA = BaseApi::QuantSchema::CX_DELTA_QUANT>
 __aicore__ inline void quant_flash_attn_mxfp4(__gm__ uint8_t* query, __gm__ uint8_t* key, __gm__ uint8_t* value,
                                               __gm__ uint8_t* dequantScaleQuery, __gm__ uint8_t* dequantScaleKey,
@@ -85,7 +85,7 @@ __aicore__ inline void quant_flash_attn_mxfp4(__gm__ uint8_t* query, __gm__ uint
 
     using CubeBlock = BaseApi::QuantFlashAttnBlockCubeMxfp4<INPUT_T, float, inputLayoutType, s1TemplateType,
                                                             s2TemplateType, dTemplateType, dVTemplateType, KvLayoutType,
-                                                            useDn, isDAligned, enableQf322F32Pre>;
+                                                            useDn, isDAligned, enableQf322F32Pre, vDescaleMode>;
     using VecFaBlock =
         BaseApi::QuantFlashAttnBlockVecMxfp4<INPUT_T, float, OUT_T, inputLayoutType, outputLayoutType, s1TemplateType,
                                              s2TemplateType, dTemplateType, dVTemplateType, hasAttenMask, KvLayoutType,
@@ -121,7 +121,7 @@ __aicore__ inline void quant_flash_attn_mxfp4(__gm__ uint8_t* query, __gm__ uint
 }
 
 template <uint8_t inOutLayoutType, uint16_t config, uint8_t quantMode, bool hasAttenMask, uint8_t KvLayoutType,
-          bool isFd>
+          bool isFd, bool vDescaleMode>
 __global__ __aicore__ void fi_quant_flash_attn(
     __gm__ uint8_t* query, __gm__ uint8_t* key, __gm__ uint8_t* value, __gm__ uint8_t* dequantScaleQuery,
     __gm__ uint8_t* dequantScaleKey, __gm__ uint8_t* dequantScaleValue, __gm__ uint8_t* blockTable,
@@ -139,19 +139,19 @@ __global__ __aicore__ void fi_quant_flash_attn(
         const auto quantSchema =
             static_cast<BaseApi::QuantSchema>(tilingData.baseTiling.quantFlashAttnBaseParams.quantSchema);
         if (quantSchema == BaseApi::QuantSchema::OCP_QUANT) {
-            quant_flash_attn_mxfp4<inOutLayoutType, config, quantMode, hasAttenMask, KvLayoutType, isFd, false,
-                                   BaseApi::QuantSchema::OCP_QUANT>(
+            quant_flash_attn_mxfp4<inOutLayoutType, config, quantMode, hasAttenMask, KvLayoutType, isFd, vDescaleMode,
+                                   false, BaseApi::QuantSchema::OCP_QUANT>(
                 query, key, value, dequantScaleQuery, dequantScaleKey, dequantScaleValue, blockTable, pScale,
                 cuSeqLensQ, cuSeqLensKv, sequsedQ, sequsedKv, sinks, attnMask, metadata, attnOut, softmaxLse, user,
                 tilingData);
         } else if (quantSchema == BaseApi::QuantSchema::CX_QUANT) {
-            quant_flash_attn_mxfp4<inOutLayoutType, config, quantMode, hasAttenMask, KvLayoutType, isFd, false,
-                                   BaseApi::QuantSchema::CX_QUANT>(
+            quant_flash_attn_mxfp4<inOutLayoutType, config, quantMode, hasAttenMask, KvLayoutType, isFd, vDescaleMode,
+                                   false, BaseApi::QuantSchema::CX_QUANT>(
                 query, key, value, dequantScaleQuery, dequantScaleKey, dequantScaleValue, blockTable, pScale,
                 cuSeqLensQ, cuSeqLensKv, sequsedQ, sequsedKv, sinks, attnMask, metadata, attnOut, softmaxLse, user,
                 tilingData);
         } else {
-            quant_flash_attn_mxfp4<inOutLayoutType, config, quantMode, hasAttenMask, KvLayoutType, isFd>(
+            quant_flash_attn_mxfp4<inOutLayoutType, config, quantMode, hasAttenMask, KvLayoutType, isFd, vDescaleMode>(
                 query, key, value, dequantScaleQuery, dequantScaleKey, dequantScaleValue, blockTable, pScale,
                 cuSeqLensQ, cuSeqLensKv, sequsedQ, sequsedKv, sinks, attnMask, metadata, attnOut, softmaxLse, user,
                 tilingData);

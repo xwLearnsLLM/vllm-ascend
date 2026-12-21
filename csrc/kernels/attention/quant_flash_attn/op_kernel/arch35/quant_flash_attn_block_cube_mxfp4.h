@@ -37,7 +37,7 @@ template <typename INPUT_T, typename T, LayOutTypeEnum layout = LayOutTypeEnum::
           S2TemplateType s2TemplateType = S2TemplateType::Aligned128,
           DTemplateType dTemplateType = DTemplateType::Aligned128,
           DTemplateType dVTemplateType = DTemplateType::Aligned128, uint8_t KvLayoutType = 0, bool useDn = false,
-          bool isDAligned = true, bool enableQf322F32Pre = false>
+          bool isDAligned = true, bool enableQf322F32Pre = false, bool vDescaleMode = false>
 class QuantFlashAttnBlockCubeMxfp4 {
 public:
     // 基本参数
@@ -61,6 +61,13 @@ public:
     static constexpr uint32_t s2SplitSize = 128U;
     static constexpr uint32_t MXFP_GROUP_SIZE = 32U;
     static constexpr uint32_t MXFP_DIVISOR_SIZE = 64U;
+    // Cube L0C 使用 16x16 分形；FP4 L1 NZ 每行步进一个 32 字节块。
+    static constexpr uint32_t FRACTAL_SIZE = 16U;
+    static constexpr uint32_t FP4_L1_NZ_ROW_BYTES = 32U;
+    static constexpr uint32_t MX_SCALE_ADDRESS_DIVISOR = 16U;  // L0 payload 与 scale 字节地址的比例因子。
+    static constexpr uint32_t BYTES_PER_KIB = 1024U;
+    static constexpr uint32_t L0_OPERAND_BUFFER_BYTES = 64U * BYTES_PER_KIB;  // L0A 或 L0B 容量。
+    static constexpr uint32_t L0_RESULT_BUFFER_BYTES = 256U * BYTES_PER_KIB;  // L0C 容量。
     // V 槽 D 之后补的常数 1 通道数;紧凑补列模板与 L0 目的分形都按这个宽度组织
     static constexpr uint32_t PADDING_CHANNEL_COUNT = 16U;
     // 一个 64 token 块的补列分形:64 token x 16 通道 FP4 = 512B
@@ -80,8 +87,9 @@ public:
     using SCALE_T = fp8_e8m0_t;
     using MM_T = T;
 
-    using CrossBufferType = CVCrossBuffer<20, useDn, s1TemplateType, s2TemplateType, dTemplateType, dVTemplateType>;
+    using CrossBufferType = CVCrossBuffer<20, s1TemplateType, s2TemplateType, dTemplateType, dVTemplateType>;
     static constexpr uint32_t QK_L0_SLOT_COUNT = dBaseSize == 256 ? 1U : 2U;
+    static constexpr uint32_t QK_LEFT_L0_SLOT_COUNT = USE_DN ? 2U : QK_L0_SLOT_COUNT;
 
     static constexpr bool IS_TND_LAYOUT =
         (LAYOUT == LayOutTypeEnum::LAYOUT_TND || LAYOUT == LayOutTypeEnum::LAYOUT_NTD);
@@ -124,22 +132,41 @@ public:
     BuffersPolicySingleBuffer<BufferType::L1> l1VPaddingBuffers_;  // rowsum需要的常数1
 
     // L0 buffers
-    std::conditional_t<QK_L0_SLOT_COUNT == 1, BuffersPolicySingleBuffer<BufferType::L0A>,
+    std::conditional_t<QK_LEFT_L0_SLOT_COUNT == 1, BuffersPolicySingleBuffer<BufferType::L0A>,
                        BuffersPolicyDB<BufferType::L0A>>
         mm1LeftBuffers_;                               // 在DN下，装K；在ND下，装Q
-    BuffersPolicyDB<BufferType::L0A> mm2LeftBuffers_;  // 在DN下，装V；在ND下，装P
-    // 每次矩乘的左右槽成对轮转，共用左槽的 MTE1<->M 事件。
-    // TPipe 在 C310 已保留 M_MTE1 的 0..2；四个成对槽只再申请 4 个事件。
+    BuffersPolicyDB<BufferType::L0A> mm2LeftBuffers_;  // P
+    // 左槽的 MTE1<->M 事件保护两侧操作数。D256 DN 的两个 K 槽共用一个 Q 槽。
+    // TPipe 在 C310 已保留 M_MTE1 的 0..2；四个左槽最多再申请 4 个事件。
     std::conditional_t<QK_L0_SLOT_COUNT == 1, BuffersPolicySingleBuffer<BufferType::L0B, SyncType::NO_SYNC>,
                        BuffersPolicyDB<BufferType::L0B, SyncType::NO_SYNC>>
         mm1RightBuffers_;                                                  // DN:Q，ND:K
-    BuffersPolicyDB<BufferType::L0B, SyncType::NO_SYNC> mm2RightBuffers_;  // DN:P，ND:V
+    BuffersPolicyDB<BufferType::L0B, SyncType::NO_SYNC> mm2RightBuffers_;  // V
     std::conditional_t<QK_L0_SLOT_COUNT == 1, BuffersPolicySingleBuffer<BufferType::L0C>,
                        BuffersPolicyDB<BufferType::L0C>>
         mm1ResBuffers_;  // 两槽分别用 FIX_M/M_FIX 保护，允许 M 与 FIX 重叠。
     BuffersPolicySingleBuffer<BufferType::L0C> mm2ResBuffers_;  // pv的结果使用单槽累积
 
     static constexpr uint32_t P_SLOT_COUNT = 20;
+    // 排空阶段中，连续的 PV Mmad 可能累加到同一个 L0C tile。
+    // DN 使用完整 M tile；ND 最小非空 tile 按 32 行对齐。
+    static constexpr uint32_t ND_MIN_ALIGNED_M_ROWS = 32U;
+    static constexpr uint32_t MIN_CONSECUTIVE_PV_FRACTALS = 10U;  // C310 上无 barrier 连续累加所需的最小 L0C 分形数。
+    static constexpr uint32_t MIN_PV_M_ROWS = USE_DN ? mBaseSize : ND_MIN_ALIGNED_M_ROWS;
+    static_assert((MIN_PV_M_ROWS / FRACTAL_SIZE) * ((dVBaseSize + PADDING_CHANNEL_COUNT) / FRACTAL_SIZE) >=
+                      MIN_CONSECUTIVE_PV_FRACTALS,
+                  "Consecutive PV Mmad without PIPE_M requires at least 10 L0C fractals");
+    static constexpr bool STREAM_QK_SCORE = USE_DN && dBaseSize == 256 && !ENABLE_QF322F32_PRE;
+    static constexpr uint32_t QK_WINDOW_BYTES = 64U * BYTES_PER_KIB;
+    static constexpr uint32_t QK_WINDOW_OVERLAP_BYTES = 8U * BYTES_PER_KIB;
+    // 56 KiB 偏移在 L0C 中为 PV 留出 136 KiB 空间；部分 tile 共用一个 FIX_M 事件。
+    static constexpr uint32_t QK_WINDOW_OFFSET = STREAM_QK_SCORE ? QK_WINDOW_BYTES - QK_WINDOW_OVERLAP_BYTES : 0U;
+    static constexpr uint8_t QK_STREAM_UNIT_FLAG = 3U;  // 完成并释放当前流式 QK 块。
+    // C310 Fixpipe 单/双 UB 目标控制硬件编码。
+    static constexpr uint8_t FIXPIPE_SINGLE_DST = 0U;
+    static constexpr uint8_t FIXPIPE_SPLIT_M = 1U;
+    static constexpr uint8_t FIXPIPE_SPLIT_N = 2U;
+    bool scoreStreaming_ = false;
     uint64_t scoreSequence_ = 0;
     uint32_t pvGroupTasks_ = 0;
     uint64_t pvGroupSequence_ = 0;  // Matches Vector nextGroupId_ across sections.
@@ -149,6 +176,10 @@ public:
     // PV alternates two dedicated V slots. MX padding depends on the aligned K length in each slot.
     uint32_t previousPvLength_ = 0;
     uint32_t olderPvLength_ = 0;
+    // V payload alternates every tile. Its two scale areas alternate only on KV head changes.
+    static constexpr uint32_t INVALID_KV_HEAD = 0xffffffffU;
+    uint32_t staticVScaleHead_ = INVALID_KV_HEAD;
+    uint32_t staticVScaleSlot_ = 0;
     const ConstInfo_t& constInfo_;
 
     /*=================================function============================================= */
@@ -179,6 +210,10 @@ public:
     // process循环之前，进行buffer初始化
     __aicore__ inline void InitBuffers()
     {
+        if constexpr (STREAM_QK_SCORE) {
+            // UnitFlag 配合 NZ2ND 要求 Mmad 按 N 方向优先遍历；在该特化分支发起任意 Mmad 前设置一次 Cube 方向。
+            SetMMRowMajor();
+        }
         // L1 上和 UB 上跨核同步的buffer
         l1BufferManager_.Init(tPipe_, 512 * 1024);  // L1 大小为 512KB;
         ubBufferManager_.Init(tPipe_, CrossBufferType::ubBmm1BufferBytes_ * CrossBufferType::SCORE_SLOT_COUNT +
@@ -186,7 +221,7 @@ public:
         crossBuffers_.InitBuffers(l1BufferManager_, ubBufferManager_);
 
         // L1 上的其他buffer
-        constexpr uint32_t mm1QSize = mBaseSize * dBaseSize / 2;
+        constexpr uint32_t mm1QSize = mBaseSize * dBaseSize / MXFP4_VALUES_PER_BYTE;
         constexpr uint32_t mm1QScaleSize = mBaseSize * dBaseSize / MXFP_GROUP_SIZE;
         constexpr uint32_t mmKVSize = dBaseSize * s2BaseSize / 2;
         constexpr uint32_t mmKVScaleSize = s2BaseSize * dBaseSize / MXFP_GROUP_SIZE;
@@ -203,25 +238,30 @@ public:
         l1VPaddingBuffers_.Init(l1BufferManager_, mmVPaddngSize + mmVPaddngScaleSize);
 
         // L0A B C 当前写死
-        l0aBufferManager_.Init(tPipe_, 64 * 1024);   // 64KB
-        l0bBufferManager_.Init(tPipe_, 64 * 1024);   // 64KB
-        l0cBufferManager_.Init(tPipe_, 256 * 1024);  // 256KB
+        l0aBufferManager_.Init(tPipe_, L0_OPERAND_BUFFER_BYTES);
+        l0bBufferManager_.Init(tPipe_, L0_OPERAND_BUFFER_BYTES);
+        l0cBufferManager_.Init(tPipe_, L0_RESULT_BUFFER_BYTES);
 
         // L0上的buffer
-        constexpr uint32_t mm1leftSize = USE_DN ? s2SplitSize * dBaseSize / 2 : mBaseSize * dBaseSize / 2;
-        constexpr uint32_t mm1RightSize = USE_DN ? mBaseSize * dBaseSize / 2 : s2SplitSize * dBaseSize / 2;
-        constexpr uint32_t mm2LeftSize = USE_DN ? s2BaseSize * (dBaseSize + 16) / 2 : mBaseSize * s2BaseSize / 2;
-        constexpr uint32_t mm2RightSize = USE_DN ? mBaseSize * s2BaseSize / 2 : s2BaseSize * (dBaseSize + 16) / 2;
+        constexpr uint32_t mm1LeftSize =
+            USE_DN ? s2SplitSize * dBaseSize / MXFP4_VALUES_PER_BYTE : mBaseSize * dBaseSize / MXFP4_VALUES_PER_BYTE;
+        constexpr uint32_t mm1RightSize =
+            USE_DN ? mBaseSize * dBaseSize / MXFP4_VALUES_PER_BYTE : s2SplitSize * dBaseSize / MXFP4_VALUES_PER_BYTE;
+        constexpr uint32_t mm2LeftSize = mBaseSize * s2BaseSize / MXFP4_VALUES_PER_BYTE;
+        constexpr uint32_t mm2RightSize = s2BaseSize * (dBaseSize + PADDING_CHANNEL_COUNT) / MXFP4_VALUES_PER_BYTE;
         constexpr uint32_t mm1ResSize = mBaseSize * s2SplitSize * sizeof(float);
-        constexpr uint32_t mm2ResSize = mBaseSize * (dBaseSize + 16) * sizeof(float);
-        static_assert(QK_L0_SLOT_COUNT * mm1leftSize + 2 * mm2LeftSize <= 64 * 1024, "MXFP4 L0A capacity exceeded");
-        static_assert(QK_L0_SLOT_COUNT * mm1RightSize + 2 * mm2RightSize <= 64 * 1024, "MXFP4 L0B capacity exceeded");
-        static_assert(QK_L0_SLOT_COUNT * mm1ResSize + mm2ResSize <= 256 * 1024, "MXFP4 L0C capacity exceeded");
-        mm1LeftBuffers_.Init(l0aBufferManager_, mm1leftSize);
+        constexpr uint32_t mm2ResSize = mBaseSize * (dBaseSize + PADDING_CHANNEL_COUNT) * sizeof(float);
+        static_assert(QK_LEFT_L0_SLOT_COUNT * mm1LeftSize + 2 * mm2LeftSize <= L0_OPERAND_BUFFER_BYTES,
+                      "MXFP4 L0A capacity exceeded");
+        static_assert(QK_L0_SLOT_COUNT * mm1RightSize + 2 * mm2RightSize <= L0_OPERAND_BUFFER_BYTES,
+                      "MXFP4 L0B capacity exceeded");
+        static_assert(QK_L0_SLOT_COUNT * (mm1ResSize + QK_WINDOW_OFFSET) + mm2ResSize <= L0_RESULT_BUFFER_BYTES,
+                      "MXFP4 L0C capacity exceeded");
+        mm1LeftBuffers_.Init(l0aBufferManager_, mm1LeftSize);
         mm1RightBuffers_.Init(l0bBufferManager_, mm1RightSize);
         mm2LeftBuffers_.Init(l0aBufferManager_, mm2LeftSize);
         mm2RightBuffers_.Init(l0bBufferManager_, mm2RightSize);
-        mm1ResBuffers_.Init(l0cBufferManager_, mm1ResSize);
+        mm1ResBuffers_.Init(l0cBufferManager_, mm1ResSize + QK_WINDOW_OFFSET);
         mm2ResBuffers_.Init(l0cBufferManager_, mm2ResSize);
 
         InitPaddingL1();
@@ -250,9 +290,8 @@ public:
         valuePaddingL1Buffer.Set<HardEvent::MTE2_MTE1>();
     }
 
-    // 只搬 D 之后的 16 个补列通道:payload 走 fp4 的 l12l0a/l12l0b C API,
-    // 直接以 V 槽内补列分形为目的地址;MX scale 与 payload 的 L0 地址是 /16 映射,
-    // 用 asc_copy_l12l0a_mx/asc_copy_l12l0b_mx 独立指定到补列的 scale 分形。
+    // 只搬 D 之后的 16 个补列通道。V 的 FP4 payload 和 MX scale 分别写入 L0B
+    // 中对应的补列分形，scale 地址按 FP4 payload 地址 / 16 映射。
     __aicore__ inline void InitPaddingL0(const LocalTensor<KV_T>& valueL0Tensor, uint32_t alignedKvTokenCount)
     {
         const uint32_t slotLength = olderPvLength_;
@@ -261,45 +300,54 @@ public:
         if (slotLength == alignedKvTokenCount) {
             return;  // LoadV2L0 only overwrites the data channels for this length.
         }
-        constexpr uint32_t padFractalIndex = dVBaseSize / 16;       // 补列所在 M 分形序号
-        constexpr uint32_t l0RowFractals = (dVBaseSize + 16) / 16;  // V 槽 M 方向分形高度
+        constexpr uint32_t padFractalIndex = dVBaseSize / FRACTAL_SIZE;  // L0B 的 N 方向补列分形序号
+        constexpr uint32_t l0RowFractals = (dVBaseSize + PADDING_CHANNEL_COUNT) / FRACTAL_SIZE;  // L0B 的 N 方向分形数
         constexpr uint32_t payloadBytes = s2BaseSize * PADDING_CHANNEL_COUNT / 2;
         const uint32_t kvBlocks = alignedKvTokenCount / 64;
         LocalTensor<uint8_t> valuePaddingL1Bytes = l1VPaddingBuffers_.Get().template GetTensor<uint8_t>();
-        if constexpr (USE_DN) {
-            asc_copy_l12l0a((__ca__ KV_T*)(valueL0Tensor.GetPhyAddr() + padFractalIndex * PAD_FRACTAL_BYTES),
-                            (__cbuf__ KV_T*)valuePaddingL1Bytes.GetPhyAddr(), 0, 0, 1, kvBlocks, 1, l0RowFractals);
-            asc_copy_l12l0a_mx(valueL0Tensor.GetPhyAddr() / 16 + padFractalIndex * kvBlocks * PAD_SCALE_BYTES,
-                               (__cbuf__ fp8_e8m0_t*)valuePaddingL1Bytes[payloadBytes].GetPhyAddr(), 0, 0, 1, kvBlocks,
-                               1, 1);
-        } else {
-            asc_copy_l12l0b((__cb__ KV_T*)(valueL0Tensor.GetPhyAddr() + padFractalIndex * PAD_FRACTAL_BYTES),
-                            (__cbuf__ KV_T*)valuePaddingL1Bytes.GetPhyAddr(), 0, 0, 1, kvBlocks, 1, l0RowFractals);
-            asc_copy_l12l0b_mx(valueL0Tensor.GetPhyAddr() / 16 + padFractalIndex * kvBlocks * PAD_SCALE_BYTES,
-                               (__cbuf__ fp8_e8m0_t*)valuePaddingL1Bytes[payloadBytes].GetPhyAddr(), 0, 0, 1, kvBlocks,
-                               1, 1);
-        }
+        asc_copy_l12l0b((__cb__ KV_T*)(valueL0Tensor.GetPhyAddr() + padFractalIndex * PAD_FRACTAL_BYTES),
+                        (__cbuf__ KV_T*)valuePaddingL1Bytes.GetPhyAddr(), 0, 0, 1, kvBlocks, 1, l0RowFractals);
+        asc_copy_l12l0b_mx(
+            valueL0Tensor.GetPhyAddr() / MX_SCALE_ADDRESS_DIVISOR + padFractalIndex * kvBlocks * PAD_SCALE_BYTES,
+            (__cbuf__ fp8_e8m0_t*)valuePaddingL1Bytes[payloadBytes].GetPhyAddr(), 0, 0, 1, kvBlocks, 1, 1);
         PipeBarrier<PIPE_MTE1>();
     }
 
     __aicore__ inline void ComputeBmm1(Mxfp4CubeTask& runInfo, uint32_t slot)
     {
-        if (runInfo.actMSize == mBaseSize && runInfo.actSingleLoopS2Size == s2BaseSize && qCached_ &&
-            queryL0ReadyCount_ == QK_L0_SLOT_COUNT) {
-            ComputeBmm1Tile<true>(runInfo, slot);
-        } else {
-            ComputeBmm1Tile<false>(runInfo, slot);
+        if (runInfo.actMSize == mBaseSize && runInfo.actSingleLoopS2Size == s2BaseSize) {
+            if (qCached_ && queryL0ReadyCount_ == QK_L0_SLOT_COUNT) {
+                ComputeBmm1Tile<true, true>(runInfo, slot);
+                return;
+            }
+            if constexpr (STREAM_QK_SCORE) {
+                ComputeBmm1Tile<true, false>(runInfo, slot);
+                return;
+            }
         }
+        ComputeBmm1Tile<false, false>(runInfo, slot);
     }
 
-    template <bool FullCached>
+    template <bool ReuseQuery>
+    __aicore__ inline Buffer<BufferType::L0A>& AcquireQkLeftSlot()
+    {
+        if constexpr (USE_DN && QK_L0_SLOT_COUNT == 1 && !ReuseQuery) {
+            // 单 Q 槽模式下，最后一个 K 槽的 M_MTE1 事件会在 MTE1 覆写前护住旧 Q；双 Q 槽保持常规配对轮转。
+            if (queryL0ReadyCount_ == 0 && scoreSequence_ != 0) {
+                return mm1LeftBuffers_.GetPre();
+            }
+        }
+        return mm1LeftBuffers_.Get();
+    }
+
+    template <bool FullTile, bool ReuseQuery>
     __aicore__ inline void ComputeBmm1Tile(Mxfp4CubeTask& runInfo, uint32_t slot)
     {
-        if (!FullCached && (runInfo.actMSize == 0 || runInfo.actSingleLoopS2Size == 0)) {
+        if (!FullTile && (runInfo.actMSize == 0 || runInfo.actSingleLoopS2Size == 0)) {
             return;
         }
         Buffer<BufferType::L1>& queryL1Buffer = l1QBuffers_.Get();
-        if (!FullCached && !qCached_) {
+        if (!ReuseQuery && !qCached_) {
             queryL0ReadyCount_ = 0;
             queryL1Buffer.template Wait<HardEvent::MTE1_MTE2>();
             if constexpr (USE_DN) {
@@ -307,7 +355,7 @@ public:
             } else {
                 CopyQGm2L1Nd(queryL1Buffer.template GetTensor<Q_T>(), runInfo);
             }
-            CopyQScaleGm2L1(queryL1Buffer.template GetTensor<uint8_t>(mBaseSize * dBaseSize / 2)
+            CopyQScaleGm2L1(queryL1Buffer.template GetTensor<uint8_t>(mBaseSize * dBaseSize / MXFP4_VALUES_PER_BYTE)
                                 .template ReinterpretCast<SCALE_T>(),
                             runInfo);
             queryL1Buffer.template Set<HardEvent::MTE2_MTE1>();
@@ -319,52 +367,77 @@ public:
         LocalTensor<SCALE_T> keyScaleL1Tensor =
             keyL1Buffer.template GetTensor<uint8_t>(s2BaseSize * dBaseSize / 2).template ReinterpretCast<SCALE_T>();
         keyL1Buffer.template Wait<HardEvent::MTE2_MTE1>();
-        const uint32_t rows = FullCached ? mBaseSize : runInfo.actMSize;
-        const uint32_t alignedRows = FullCached ? mBaseSize : runInfo.actMSizeAlign32;
-        const uint32_t tokens = FullCached ? s2BaseSize : runInfo.actSingleLoopS2Size;
+        const uint32_t alignedRows = FullTile ? mBaseSize : runInfo.actMSizeAlign32;
+        const uint32_t rows = (FullTile || !USE_DN) ? alignedRows : runInfo.actMSize;
+        const uint32_t tokens = FullTile ? s2BaseSize : runInfo.actSingleLoopS2Size;
         for (uint32_t subBlockS2Offset = 0; subBlockS2Offset < tokens; subBlockS2Offset += s2SplitSize) {
             const uint32_t validKvTokenCount = AttentionCommon::Min(s2SplitSize, tokens - subBlockS2Offset);
-            // 三组 Get 同步轮转；只等待本槽的 FIX 完成，不排空另一槽。
-            // 因而下一槽的 Mmad 可与本槽的 L0C -> UB Fixpipe 重叠。
-            Buffer<BufferType::L0A>& qkLeftL0ABuffer = mm1LeftBuffers_.Get();
+            // D256 DN 围绕单个常驻 Q 槽轮转两个 K 槽；D128 成对轮转两侧操作数。
+            Buffer<BufferType::L0A>& qkLeftL0ABuffer = AcquireQkLeftSlot<ReuseQuery>();
             Buffer<BufferType::L0B, SyncType::NO_SYNC>& qkRightL0BBuffer = mm1RightBuffers_.Get();
             Buffer<BufferType::L0C>& qkResultL0CBuffer = mm1ResBuffers_.Get();
             qkLeftL0ABuffer.template Wait<HardEvent::M_MTE1>();
             LocalTensor<Q_T> queryL1Tensor = queryL1Buffer.template GetTensor<Q_T>();
             LocalTensor<SCALE_T> queryScaleL1Tensor =
-                queryL1Buffer.template GetTensor<uint8_t>(mBaseSize * dBaseSize / 2)
+                queryL1Buffer.template GetTensor<uint8_t>(mBaseSize * dBaseSize / MXFP4_VALUES_PER_BYTE)
                     .template ReinterpretCast<SCALE_T>();
             if constexpr (USE_DN) {
                 LoadK2L0(qkLeftL0ABuffer.template GetTensor<KV_T>(), keyL1Tensor, keyScaleL1Tensor, subBlockS2Offset,
                          validKvTokenCount);
-                if (!FullCached && queryL0ReadyCount_ < QK_L0_SLOT_COUNT) {
+                if (!ReuseQuery && queryL0ReadyCount_ < QK_L0_SLOT_COUNT) {
                     LoadQ2L0(qkRightL0BBuffer.template GetTensor<Q_T>(), queryL1Tensor, queryScaleL1Tensor, runInfo);
                 }
             } else {
-                if (!FullCached && queryL0ReadyCount_ < QK_L0_SLOT_COUNT) {
+                if (!ReuseQuery && queryL0ReadyCount_ < QK_L0_SLOT_COUNT) {
                     LoadQ2L0(qkLeftL0ABuffer.template GetTensor<Q_T>(), queryL1Tensor, queryScaleL1Tensor, runInfo);
                 }
                 LoadK2L0(qkRightL0BBuffer.template GetTensor<KV_T>(), keyL1Tensor, keyScaleL1Tensor, subBlockS2Offset,
                          validKvTokenCount);
             }
-            if (!FullCached && queryL0ReadyCount_ < QK_L0_SLOT_COUNT) {
+            if (!ReuseQuery && queryL0ReadyCount_ < QK_L0_SLOT_COUNT) {
                 ++queryL0ReadyCount_;
             }
             qkLeftL0ABuffer.template Set<HardEvent::MTE1_M>();
             qkLeftL0ABuffer.template Wait<HardEvent::MTE1_M>();
-            qkResultL0CBuffer.template Wait<HardEvent::FIX_M>();
-            MatmulQK(qkResultL0CBuffer.template GetTensor<T>(), qkLeftL0ABuffer.template GetTensor<INPUT_T>(),
-                     qkRightL0BBuffer.template GetTensor<INPUT_T>(), validKvTokenCount, rows);
+            constexpr bool streamScore = FullTile && STREAM_QK_SCORE;
+            auto scoreL0 = qkResultL0CBuffer.template GetTensor<T>();
+            uint32_t scoreSlot;
+            if constexpr (STREAM_QK_SCORE) {
+                scoreSlot = scoreSequence_++ % CrossBufferType::SCORE_SLOT_COUNT;
+                if (scoreStreaming_ && !streamScore) {
+                    // 部分 tile 写入前必须等待 Fixpipe 读取完成。
+                    qkResultL0CBuffer.template Set<HardEvent::FIX_M>();
+                }
+                if (!streamScore || !scoreStreaming_) {
+                    qkResultL0CBuffer.template Wait<HardEvent::FIX_M>();
+                }
+                scoreStreaming_ = streamScore;
+                scoreL0 = scoreL0[scoreSlot * (QK_WINDOW_OFFSET / sizeof(T))];
+            } else {
+                qkResultL0CBuffer.template Wait<HardEvent::FIX_M>();
+            }
+            MatmulQK<streamScore>(scoreL0, qkLeftL0ABuffer.template GetTensor<INPUT_T>(),
+                                  qkRightL0BBuffer.template GetTensor<INPUT_T>(), validKvTokenCount,
+                                  USE_DN ? alignedRows : rows);
             qkLeftL0ABuffer.template Set<HardEvent::M_MTE1>();
-            qkResultL0CBuffer.template Set<HardEvent::M_FIX>();
-            qkResultL0CBuffer.template Wait<HardEvent::M_FIX>();
-            const uint32_t scoreSlot = scoreSequence_++ % CrossBufferType::SCORE_SLOT_COUNT;
+            if constexpr (!streamScore) {
+                qkResultL0CBuffer.template Set<HardEvent::M_FIX>();
+                qkResultL0CBuffer.template Wait<HardEvent::M_FIX>();
+            }
+            if constexpr (!STREAM_QK_SCORE) {
+                scoreSlot = scoreSequence_++ % CrossBufferType::SCORE_SLOT_COUNT;
+            }
             crossBuffers_.waitBmm1Buffer(scoreSlot);
-            FixpipeMm1(crossBuffers_.GetBmm1Slot(scoreSlot), qkResultL0CBuffer.template GetTensor<T>(), rows,
-                       alignedRows, validKvTokenCount);
+            const uint32_t scoreStride = USE_DN && CrossBufferType::UsesCompactDnScore(runInfo, subBlockS2Offset)
+                                             ? DN_COMPACT_SCORE_STRIDE
+                                             : (USE_DN ? mBaseSize / CV_RATIO : s2SplitSize);
+            FixpipeMm1<streamScore>(crossBuffers_.GetBmm1Slot(scoreSlot), scoreL0, rows, alignedRows, validKvTokenCount,
+                                    scoreStride);
             // Even an AIV with no valid query rows receives and acknowledges this event.
             crossBuffers_.setBmm1Buffer(scoreSlot);
-            qkResultL0CBuffer.template Set<HardEvent::FIX_M>();
+            if constexpr (!streamScore) {
+                qkResultL0CBuffer.template Set<HardEvent::FIX_M>();
+            }
         }
         keyL1Buffer.template Set<HardEvent::MTE1_MTE2>();
         if (runInfo.isLastS2Loop) {
@@ -398,36 +471,28 @@ public:
         }
         Buffer<BufferType::L1>& valueL1Buffer = l1KVBuffers_.Get(slot);
         LocalTensor<KV_T> valueL1Tensor = valueL1Buffer.template GetTensor<KV_T>();
-        LocalTensor<SCALE_T> valueScaleL1Tensor =
-            valueL1Buffer.template GetTensor<uint8_t>(s2BaseSize * dVBaseSize / 2).template ReinterpretCast<SCALE_T>();
+        uint32_t scaleSlot = slot;
+        if constexpr (vDescaleMode) {
+            // V prefetch leads PV by one task. A different prefetched head leaves this PV in the other slot.
+            scaleSlot = staticVScaleHead_ == runInfo.n2Idx ? staticVScaleSlot_ : (staticVScaleSlot_ ^ 2U);
+        }
+        LocalTensor<SCALE_T> valueScaleL1Tensor = GetKvScaleL1(scaleSlot);
         valueL1Buffer.template Wait<HardEvent::MTE2_MTE1>();
         const uint32_t alignedRows = FullTile ? mBaseSize : runInfo.actMSizeAlign32;
         const uint32_t alignedKvTokenCount = FullTile ? s2BaseSize : (runInfo.actSingleLoopS2Size + 63U) / 64U * 64U;
         Buffer<BufferType::L0A>& pvLeftL0ABuffer = mm2LeftBuffers_.Get();
         Buffer<BufferType::L0B, SyncType::NO_SYNC>& pvRightL0BBuffer = mm2RightBuffers_.Get();
         pvLeftL0ABuffer.template Wait<HardEvent::M_MTE1>();
-        if constexpr (USE_DN) {
-            InitPaddingL0(pvLeftL0ABuffer.template GetTensor<KV_T>(), alignedKvTokenCount);
-            LoadV2L0(pvLeftL0ABuffer.template GetTensor<KV_T>(), valueL1Tensor, valueScaleL1Tensor,
-                     alignedKvTokenCount);
-            LoadP2L0(pvRightL0BBuffer.template GetTensor<INPUT_T>(), runInfo.loop % P_SLOT_COUNT, alignedKvTokenCount,
-                     alignedRows);
-        } else {
-            LoadP2L0(pvLeftL0ABuffer.template GetTensor<INPUT_T>(), runInfo.loop % P_SLOT_COUNT, alignedKvTokenCount,
-                     alignedRows);
-            InitPaddingL0(pvRightL0BBuffer.template GetTensor<KV_T>(), alignedKvTokenCount);
-            LoadV2L0(pvRightL0BBuffer.template GetTensor<KV_T>(), valueL1Tensor, valueScaleL1Tensor,
-                     alignedKvTokenCount);
-        }
+        LoadP2L0(pvLeftL0ABuffer.template GetTensor<INPUT_T>(), runInfo.loop % P_SLOT_COUNT, alignedKvTokenCount,
+                 alignedRows);
+        InitPaddingL0(pvRightL0BBuffer.template GetTensor<KV_T>(), alignedKvTokenCount);
+        LoadV2L0(pvRightL0BBuffer.template GetTensor<KV_T>(), valueL1Tensor, valueScaleL1Tensor, alignedKvTokenCount);
         valueL1Buffer.template Set<HardEvent::MTE1_MTE2>();
         pvLeftL0ABuffer.template Set<HardEvent::MTE1_M>();
         pvLeftL0ABuffer.template Wait<HardEvent::MTE1_M>();
-        if (!isGroupFirst) {
-            PipeBarrier<PIPE_M>();  // Accumulation reuses the same L0C matrix.
-        }
+        ASSERT(alignedRows >= ND_MIN_ALIGNED_M_ROWS);
         MatmulPV(pvResultL0CBuffer.template GetTensor<T>(), pvLeftL0ABuffer.template GetTensor<INPUT_T>(),
-                 pvRightL0BBuffer.template GetTensor<INPUT_T>(), alignedKvTokenCount, isGroupFirst,
-                 runInfo.actMSizeAlign32);
+                 pvRightL0BBuffer.template GetTensor<INPUT_T>(), alignedKvTokenCount, isGroupFirst, alignedRows);
         pvLeftL0ABuffer.template Set<HardEvent::M_MTE1>();
         ++pvGroupTasks_;
         if (isGroupLast) {
@@ -466,8 +531,7 @@ public:
         Buffer<BufferType::L1>& kvL1Buffer = l1KVBuffers_.Get(slot);
         kvL1Buffer.template Wait<HardEvent::MTE1_MTE2>();
         LocalTensor<KV_T> kvL1Tensor = kvL1Buffer.template GetTensor<KV_T>();
-        LocalTensor<SCALE_T> kvScaleL1Tensor =
-            kvL1Buffer.template GetTensor<uint8_t>(s2BaseSize * dBaseSize / 2).template ReinterpretCast<SCALE_T>();
+        LocalTensor<SCALE_T> kvScaleL1Tensor = GetKvScaleL1(slot);
         if (CanCopyFullKvPage() && runInfo.actSingleLoopS2Size == s2BaseSize) {
             CopyFullKvPage<IsKey>(kvL1Tensor, kvScaleL1Tensor, runInfo);
         } else if constexpr (IsKey) {
@@ -475,7 +539,14 @@ public:
             CopyKScaleGm2L1(kvScaleL1Tensor, runInfo);
         } else {
             CopyVGm2L1(kvL1Tensor, runInfo);
-            CopyVScaleGm2L1(kvScaleL1Tensor, runInfo);
+            if constexpr (!vDescaleMode) {
+                CopyVScaleGm2L1(kvScaleL1Tensor, runInfo);
+            }
+        }
+        if constexpr (!IsKey && vDescaleMode) {
+            if (staticVScaleHead_ != runInfo.n2Idx) {
+                PrefetchStaticVScale(runInfo.n2Idx);
+            }
         }
         kvL1Buffer.template Set<HardEvent::MTE2_MTE1>();
     }
@@ -499,26 +570,38 @@ public:
         return static_cast<uint64_t>(runInfo.kvPageIdx[0]) * pageStride + runInfo.n2Idx * headStride;
     }
 
+    __aicore__ inline void CopyFullKvPayload(LocalTensor<KV_T> payload, const GlobalTensor<uint8_t>& src,
+                                             uint32_t headCount)
+    {
+        constexpr uint32_t rowBytes = dBaseSize / 2;
+        auto dst = payload.template ReinterpretCast<uint8_t>();
+        if constexpr (KvLayoutType == 3) {
+            DataCopy(dst, src, s2BaseSize * rowBytes);
+        } else {
+            CopyFp4RowsGm2L1<KvLayoutType == 1>(dst, src, s2BaseSize, rowBytes, rowBytes * headCount, s2BaseSize);
+        }
+    }
+
     template <bool IsKey>
     __aicore__ inline void CopyFullKvPage(LocalTensor<KV_T> payload, LocalTensor<SCALE_T> scale, Mxfp4CubeTask& runInfo)
     {
         constexpr uint32_t rowBytes = dBaseSize / 2;
         constexpr uint32_t payloadBytes = s2BaseSize * rowBytes;
-        constexpr uint32_t scalePairs = s2BaseSize * dBaseSize / 64;
         const auto& payloadStrides = IsKey ? constInfo_.keyStrides : constInfo_.valueStrides;
-        const auto& scaleStrides = IsKey ? constInfo_.kDescaleStrides : constInfo_.vDescaleStrides;
         auto src = (IsKey ? keyGm_ : valueGm_)[FullPageHeadOffset(payloadStrides, payloadBytes, rowBytes, runInfo)];
-        auto scaleSrc = (IsKey ? keyScaleGm_ : valueScaleGm_)[FullPageHeadOffset(
-            scaleStrides, scalePairs, IsKey ? dBaseSize / 64 : dVBaseSize, runInfo)];
-        auto dst = payload.template ReinterpretCast<uint8_t>();
-        auto scaleDst = scale.template ReinterpretCast<uint16_t>();
-        if constexpr (KvLayoutType == 3) {
-            DataCopy(dst, src, payloadBytes);
-            DataCopy(scaleDst, scaleSrc, scalePairs);
+        const uint32_t headCount = KvLayoutType == 1 ? constInfo_.n2Size : 1U;
+        if constexpr (!IsKey && vDescaleMode) {
+            CopyFullKvPayload(payload, src, headCount);
         } else {
-            const uint32_t headCount = KvLayoutType == 1 ? constInfo_.n2Size : 1U;
-            CopyFp4RowsGm2L1<KvLayoutType == 1>(dst, src, s2BaseSize, rowBytes, rowBytes * headCount, s2BaseSize);
-            if constexpr (IsKey) {
+            constexpr uint32_t scalePairs = s2BaseSize * dBaseSize / 64;
+            const auto& scaleStrides = IsKey ? constInfo_.kDescaleStrides : constInfo_.vDescaleStrides;
+            auto scaleSrc = (IsKey ? keyScaleGm_ : valueScaleGm_)[FullPageHeadOffset(
+                scaleStrides, scalePairs, IsKey ? dBaseSize / 64 : dVBaseSize, runInfo)];
+            auto scaleDst = scale.template ReinterpretCast<uint16_t>();
+            CopyFullKvPayload(payload, src, headCount);
+            if constexpr (KvLayoutType == 3) {
+                DataCopy(scaleDst, scaleSrc, scalePairs);
+            } else if constexpr (IsKey) {
                 Dn2NzParams params{};
                 params.dnNum = 1;
                 params.dValue = s2BaseSize;
@@ -563,10 +646,22 @@ public:
         mm2LeftBuffers_.Uninit(l0aBufferManager_);
         mm1RightBuffers_.Uninit(l0bBufferManager_);
         mm2RightBuffers_.Uninit(l0bBufferManager_);
+        if constexpr (STREAM_QK_SCORE) {
+            if (scoreStreaming_) {
+                // 释放前恢复两个窗口共享的 FIX_M 同步信号。
+                mm1ResBuffers_.Get().template Set<HardEvent::FIX_M>();
+                scoreStreaming_ = false;
+            }
+        }
         mm1ResBuffers_.Uninit(l0cBufferManager_);
         mm2ResBuffers_.Uninit(l0cBufferManager_);
+        if constexpr (STREAM_QK_SCORE) {
+            // 两份 L0C 缓冲区排空后恢复默认 Mmad 遍历方向。
+            SetMMColumnMajor();
+        }
     }
 
+    template <bool StreamScore>
     __aicore__ inline void MatmulQK(const LocalTensor<T>& scoreL0CTensor, const LocalTensor<INPUT_T>& qkLeftL0ATensor,
                                     const LocalTensor<INPUT_T>& qkRightL0BTensor, uint32_t validKvTokenCount,
                                     uint32_t validQueryRowCount)
@@ -575,10 +670,13 @@ public:
         // ND dual destination splits M equally into the two Q16-aligned AIV
         // shares. Mmad and Fixpipe must agree on the padded NZ row stride.
         const uint32_t queryRows =
-            (!USE_DN && !ENABLE_QF322F32_PRE) ? (validQueryRowCount + 31U) / 32U * 32U : validQueryRowCount;
+            (!USE_DN && !ENABLE_QF322F32_PRE)
+                ? (validQueryRowCount + ND_MIN_ALIGNED_M_ROWS - 1U) / ND_MIN_ALIGNED_M_ROWS * ND_MIN_ALIGNED_M_ROWS
+                : validQueryRowCount;
         qkMmadParams.m = USE_DN ? validKvTokenCount : queryRows;
         qkMmadParams.n = USE_DN ? validQueryRowCount : validKvTokenCount;
         qkMmadParams.k = dBaseSize;
+        qkMmadParams.unitFlag = StreamScore ? QK_STREAM_UNIT_FLAG : 0;
         qkMmadParams.cmatrixInitVal = true;
         qkMmadParams.cmatrixSource = false;
         qkMmadParams.disableGemv = true;
@@ -591,8 +689,9 @@ public:
                                     bool isGroupFirst, uint32_t alignedQueryRows)
     {
         MmadParams pvMmadParams{};
-        pvMmadParams.m = USE_DN ? dVBaseSize + 16 : alignedQueryRows;
-        pvMmadParams.n = USE_DN ? mBaseSize : dVBaseSize + 16;
+        // DN 保留完整 Q tile，以在同一 group 内维持固定的累加器布局。
+        pvMmadParams.m = USE_DN ? mBaseSize : alignedQueryRows;
+        pvMmadParams.n = dVBaseSize + PADDING_CHANNEL_COUNT;
         pvMmadParams.k = alignedKvTokenCount;
         pvMmadParams.cmatrixInitVal = isGroupFirst;
         pvMmadParams.cmatrixSource = false;
@@ -600,37 +699,46 @@ public:
         Mmad(pvResultL0CTensor, pvLeftL0ATensor, pvRightL0BTensor, pvMmadParams);
     }
 
+    template <bool StreamScore>
     __aicore__ inline void FixpipeMm1(const LocalTensor<float>& scoreUbTensor, const LocalTensor<T>& scoreL0CTensor,
-                                      uint32_t rows, uint32_t alignedRows, uint32_t validKvTokenCount)
+                                      uint32_t rows, uint32_t alignedRows, uint32_t validKvTokenCount,
+                                      uint32_t scoreStride)
     {
         if constexpr (!ENABLE_QF322F32_PRE) {
-            // Dual destination requires NoQuant. V1 applies the FP32 score
-            // scale exactly once. DN keeps the fixed Q64 split even for tails;
-            // padded Q columns stay inside this L0C slot and are not output.
+            // 双目标写回要求 NoQuant，V1 对 FP32 score 仅乘一次 scale；DN 在对齐后的 Q 维度中点拆分。
             FixpipeParamsC310<CO2Layout::ROW_MAJOR> scoreFixpipeParams{};
             scoreFixpipeParams.mSize = USE_DN ? validKvTokenCount : alignedRows;
-            scoreFixpipeParams.nSize = USE_DN ? mBaseSize : (validKvTokenCount + 7U) / 8U * 8U;
-            scoreFixpipeParams.srcStride = USE_DN ? (validKvTokenCount + 15U) / 16U * 16U : alignedRows;
-            scoreFixpipeParams.dstStride = USE_DN ? mBaseSize / CV_RATIO : s2SplitSize;
-            scoreFixpipeParams.dualDstCtl = USE_DN ? 2 : 1;
+            scoreFixpipeParams.nSize = USE_DN ? alignedRows
+                                              : (validKvTokenCount + MXFP4_FP32_PER_UB_BLOCK - 1U) /
+                                                    MXFP4_FP32_PER_UB_BLOCK * MXFP4_FP32_PER_UB_BLOCK;
+            scoreFixpipeParams.srcStride =
+                USE_DN ? (validKvTokenCount + FRACTAL_SIZE - 1U) / FRACTAL_SIZE * FRACTAL_SIZE : alignedRows;
+            scoreFixpipeParams.dstStride = scoreStride;
+            scoreFixpipeParams.unitFlag = StreamScore ? QK_STREAM_UNIT_FLAG : 0;
+            scoreFixpipeParams.dualDstCtl = USE_DN ? FIXPIPE_SPLIT_N : FIXPIPE_SPLIT_M;
             scoreFixpipeParams.quantPre = QuantMode_t::NoQuant;
             scoreFixpipeParams.params.ndNum = 1;
             Fixpipe<float, T, FIXPIPE_CONFIG>(scoreUbTensor, scoreL0CTensor, scoreFixpipeParams);
         } else {
-            const uint32_t l0cRowStride = ((USE_DN ? validKvTokenCount : rows) + 15U) / 16U * 16U;
+            const uint32_t l0cRowStride =
+                ((USE_DN ? validKvTokenCount : rows) + FRACTAL_SIZE - 1U) / FRACTAL_SIZE * FRACTAL_SIZE;
             for (uint32_t aivIndex = 0; aivIndex < CV_RATIO; ++aivIndex) {
-                const uint32_t rowsPerAiv = USE_DN ? mBaseSize / CV_RATIO : alignedRows / CV_RATIO;
+                const uint32_t rowsPerAiv = alignedRows / CV_RATIO;
                 const uint32_t firstQueryRow = aivIndex * rowsPerAiv;
-                if (firstQueryRow >= rows) {
+                const uint32_t logicalFirst = USE_DN ? aivIndex * ((rows + CV_RATIO - 1U) / CV_RATIO) : firstQueryRow;
+                if (logicalFirst >= rows) {
                     continue;
                 }
-                const uint32_t validQueryRowCount = AttentionCommon::Min(rowsPerAiv, rows - firstQueryRow);
+                const uint32_t validQueryRowCount =
+                    AttentionCommon::Min(USE_DN ? (rows + CV_RATIO - 1U) / CV_RATIO : rowsPerAiv, rows - logicalFirst);
                 FixpipeParamsC310<CO2Layout::ROW_MAJOR> scoreFixpipeParams{};
                 scoreFixpipeParams.mSize = USE_DN ? validKvTokenCount : validQueryRowCount;
-                scoreFixpipeParams.nSize = ((USE_DN ? validQueryRowCount : validKvTokenCount) + 7U) / 8U * 8U;
+                scoreFixpipeParams.nSize =
+                    ((USE_DN ? validQueryRowCount : validKvTokenCount) + MXFP4_FP32_PER_UB_BLOCK - 1U) /
+                    MXFP4_FP32_PER_UB_BLOCK * MXFP4_FP32_PER_UB_BLOCK;
                 scoreFixpipeParams.srcStride = l0cRowStride;
-                scoreFixpipeParams.dstStride = USE_DN ? mBaseSize / CV_RATIO : s2SplitSize;
-                scoreFixpipeParams.dualDstCtl = 0;
+                scoreFixpipeParams.dstStride = scoreStride;
+                scoreFixpipeParams.dualDstCtl = FIXPIPE_SINGLE_DST;
                 scoreFixpipeParams.subBlockId = aivIndex;
                 scoreFixpipeParams.quantPre = QuantMode_t::NoQuant;
                 if (CrossBufferType::CanScaleInFixpipe(constInfo_.scaleValue)) {
@@ -640,7 +748,7 @@ public:
                 }
 
                 scoreFixpipeParams.params.ndNum = 1;
-                const uint32_t l0cQueryOffset = USE_DN ? firstQueryRow * l0cRowStride : firstQueryRow * 16U;
+                const uint32_t l0cQueryOffset = USE_DN ? firstQueryRow * l0cRowStride : firstQueryRow * FRACTAL_SIZE;
                 Fixpipe<float, T, FIXPIPE_CONFIG>(scoreUbTensor, scoreL0CTensor[l0cQueryOffset], scoreFixpipeParams);
             }
         }
@@ -650,11 +758,12 @@ public:
                                       const LocalTensor<T>& pvResultL0CTensor, uint32_t alignedRows)
     {
         FixpipeParamsC310<CO2Layout::ROW_MAJOR> pvFixpipeParams{};
-        pvFixpipeParams.mSize = USE_DN ? dVBaseSize + 1 : alignedRows;
-        pvFixpipeParams.nSize = USE_DN ? mBaseSize : dVBaseSize + 8;
-        pvFixpipeParams.srcStride = USE_DN ? dVBaseSize + 16 : alignedRows;
-        pvFixpipeParams.dstStride = USE_DN ? mBaseSize / CV_RATIO : dVBaseSize + 8;
-        pvFixpipeParams.dualDstCtl = USE_DN ? 2 : 1;
+        const uint32_t pvRows = USE_DN ? mBaseSize : alignedRows;
+        pvFixpipeParams.mSize = pvRows;
+        pvFixpipeParams.nSize = dVBaseSize + PV_OUTPUT_PAD_FLOATS;
+        pvFixpipeParams.srcStride = pvRows;
+        pvFixpipeParams.dstStride = dVBaseSize + PV_OUTPUT_PAD_FLOATS;
+        pvFixpipeParams.dualDstCtl = FIXPIPE_SPLIT_M;
         pvFixpipeParams.quantPre = QuantMode_t::NoQuant;
         pvFixpipeParams.params.ndNum = 1;
         Fixpipe<float, T, FIXPIPE_CONFIG>(pvResultUbTensor, pvResultL0CTensor, pvFixpipeParams);
@@ -664,8 +773,7 @@ public:
                                     const LocalTensor<SCALE_T>& queryScaleL1Tensor, Mxfp4CubeTask& runInfo)
     {
         LoadData2DParamsV2 queryLoadParams{};
-        queryLoadParams.mStep =
-            (!USE_DN && !ENABLE_QF322F32_PRE) ? runInfo.actMSizeAlign32 / 16U : (runInfo.actMSize + 15U) / 16U;
+        queryLoadParams.mStep = runInfo.actMSizeAlign32 / FRACTAL_SIZE;
         queryLoadParams.kStep = dBaseSize / 64;
         queryLoadParams.srcStride = runInfo.actMSizeAlign32 / 16;
         queryLoadParams.dstStride = queryLoadParams.mStep;
@@ -724,7 +832,7 @@ public:
         valueLoadParams.mStep = alignedKvTokenCount / 16;
         valueLoadParams.kStep = dVBaseSize / 64;
         valueLoadParams.srcStride = s2BaseSize / 16;
-        valueLoadParams.dstStride = (dVBaseSize + 16) / 16;
+        valueLoadParams.dstStride = (dVBaseSize + PADDING_CHANNEL_COUNT) / FRACTAL_SIZE;
         valueLoadParams.ifTranspose = true;
         LoadData2DMxParams valueScaleLoadParams{};
         valueScaleLoadParams.xStep = dVBaseSize / 16;
@@ -819,28 +927,51 @@ public:
         // DN 已展开 head，realGSize == 1，realN2Idx 是 Q head（不是 KV head）。
         const uint64_t queryGmByteOffset =
             ((batchTokenBase + runInfo.gS1Idx) * queryHeadCount + runInfo.realN2Idx) * queryRowBytes;
+        if (NeedsQueryRowGap(runInfo)) {
+            const uint32_t firstRows = CrossBufferType::FirstAivRows(runInfo);
+            const uint64_t rowStride = queryHeadCount * queryRowBytes;
+            CopyFp4RowsGm2L1(queryL1Bytes, queryGm_[queryGmByteOffset], firstRows, queryRowBytes, rowStride,
+                             runInfo.actMSizeAlign32);
+            CopyFp4RowsGm2L1(queryL1Bytes[CrossBufferType::AlignedHalfRows(runInfo) * FP4_L1_NZ_ROW_BYTES],
+                             queryGm_[queryGmByteOffset + firstRows * rowStride], runInfo.actMSize - firstRows,
+                             queryRowBytes, rowStride, runInfo.actMSizeAlign32);
+            return;
+        }
         CopyFp4RowsGm2L1(queryL1Bytes, queryGm_[queryGmByteOffset], runInfo.actMSize, queryRowBytes,
                          queryHeadCount * queryRowBytes, runInfo.actMSizeAlign32);
     }
 
+    __aicore__ inline bool NeedsQueryRowGap(const Mxfp4CubeTask& task) const
+    {
+        return task.actMSize > 1U && CrossBufferType::FirstAivRows(task) != CrossBufferType::AlignedHalfRows(task);
+    }
+
     __aicore__ inline void CopyQGm2L1Nd(const LocalTensor<Q_T>& queryL1Tensor, Mxfp4CubeTask& runInfo)
     {
-        static_assert(LAYOUT == LayOutTypeEnum::LAYOUT_TND, "MXFP4 Q copy currently supports TND only");
-        if (runInfo.actMSize == 0) {
-            return;
+        LocalTensor<uint8_t> bytes = queryL1Tensor.template ReinterpretCast<uint8_t>();
+        if (NeedsQueryRowGap(runInfo)) {
+            const uint32_t firstRows = CrossBufferType::FirstAivRows(runInfo);
+            CopyQRowsNd(bytes, runInfo, runInfo.gS1Idx, firstRows);
+            CopyQRowsNd(bytes[CrossBufferType::AlignedHalfRows(runInfo) * FP4_L1_NZ_ROW_BYTES], runInfo,
+                        runInfo.gS1Idx + firstRows, runInfo.actMSize - firstRows);
+        } else {
+            CopyQRowsNd(bytes, runInfo, runInfo.gS1Idx, runInfo.actMSize);
         }
+    }
 
-        LocalTensor<uint8_t> queryL1Bytes = queryL1Tensor.template ReinterpretCast<uint8_t>();
+    __aicore__ inline void CopyQRowsNd(const LocalTensor<uint8_t>& queryL1Bytes, const Mxfp4CubeTask& runInfo,
+                                       uint32_t firstMergedRow, uint32_t remainingQueryRows)
+    {
+        static_assert(LAYOUT == LayOutTypeEnum::LAYOUT_TND, "MXFP4 Q copy currently supports TND only");
         constexpr uint32_t queryRowBytes = dBaseSize / 2;
         const uint32_t groupSize = constInfo_.realGSize;
         const uint64_t tokenByteStride = static_cast<uint64_t>(constInfo_.realN2Size) * groupSize * queryRowBytes;
         const uint64_t batchTokenBase = qSeqParserPtr_->GetTBase(runInfo.bIdx);
-        const uint32_t firstGroupHead = runInfo.gS1Idx % groupSize;
+        const uint32_t firstGroupHead = firstMergedRow % groupSize;
         uint64_t queryGmByteOffset =
-            (batchTokenBase + runInfo.gS1Idx / groupSize) * tokenByteStride +
+            (batchTokenBase + firstMergedRow / groupSize) * tokenByteStride +
             (static_cast<uint64_t>(runInfo.realN2Idx) * groupSize + firstGroupHead) * queryRowBytes;
         uint32_t copiedRows = 0;
-        uint32_t remainingQueryRows = runInfo.actMSize;
         // 只有一个 KV head 时，GM 中 T、G 本来就是连续的。
         if (constInfo_.realN2Size == 1) {
             CopyFp4RowsGm2L1(queryL1Bytes, queryGm_[queryGmByteOffset], remainingQueryRows, queryRowBytes,
@@ -920,6 +1051,17 @@ public:
         queryScaleCopyParams.srcDValue = USE_DN ? queryHeadCount * scalePairsPerQueryRow : scalePairsPerQueryRow;
         queryScaleCopyParams.dstNzC0Stride = scalePairsPerQueryRow;
         queryScaleCopyParams.dstNzNStride = 1;
+        if (NeedsQueryRowGap(runInfo)) {
+            const uint32_t firstRows = CrossBufferType::FirstAivRows(runInfo);
+            queryScaleCopyParams.dValue = firstRows;
+            DataCopy<uint16_t>(queryScaleL1Pairs, queryScaleGm_[queryScaleGmPairOffset], queryScaleCopyParams);
+            queryScaleCopyParams.dValue = runInfo.actMSize - firstRows;
+            DataCopy<uint16_t>(queryScaleL1Pairs[CrossBufferType::AlignedHalfRows(runInfo) * scalePairsPerQueryRow],
+                               queryScaleGm_[queryScaleGmPairOffset +
+                                             static_cast<uint64_t>(firstRows) * queryScaleCopyParams.srcDValue],
+                               queryScaleCopyParams);
+            return;
+        }
         DataCopy<uint16_t>(queryScaleL1Pairs, queryScaleGm_[queryScaleGmPairOffset], queryScaleCopyParams);
     }
 
@@ -1046,6 +1188,40 @@ public:
                 Fill(valuePaddingL1Tensor, paddingFillParams);
             }
         }
+    }
+
+    __aicore__ inline LocalTensor<SCALE_T> GetKvScaleL1(uint32_t slot)
+    {
+        return l1KVBuffers_.Get(slot)
+            .template GetTensor<uint8_t>(s2BaseSize * dBaseSize / 2)
+            .template ReinterpretCast<SCALE_T>();
+    }
+
+    __aicore__ inline void PrefetchStaticVScale(uint32_t kvHead)
+    {
+        if (staticVScaleHead_ != INVALID_KV_HEAD) {
+            staticVScaleSlot_ ^= 2U;
+        }
+        CopyStaticVScaleGm2L1(GetKvScaleL1(staticVScaleSlot_), kvHead);
+        staticVScaleHead_ = kvHead;
+    }
+
+    // GM [Hkv,Dv,2] contains one E8M0 pair per channel. Repeat the same head for each S64 group.
+    // Pair (d,g) lands at ((d / 16) * groups + g) * 16 + d % 16 in the existing V scale slot.
+    __aicore__ inline void CopyStaticVScaleGm2L1(const LocalTensor<SCALE_T>& scale, uint32_t kvHead)
+    {
+        constexpr uint32_t groups = s2BaseSize / MXFP_DIVISOR_SIZE;
+        Nd2NzParams params{};
+        params.ndNum = groups;
+        params.nValue = 1;
+        params.dValue = dVBaseSize;
+        params.srcDValue = dVBaseSize;
+        params.srcNdMatrixStride = 0;
+        params.dstNzC0Stride = groups;  // 32-byte blocks
+        params.dstNzNStride = 1;
+        params.dstNzMatrixStride = FRACTAL_SIZE;  // 16 uint16_t pairs per block
+        auto dst = scale.template ReinterpretCast<uint16_t>();
+        DataCopy<uint16_t>(dst, valueScaleGm_[kvHead * dVBaseSize], params);
     }
 
     __aicore__ inline void CopyVScaleGm2L1(const LocalTensor<SCALE_T>& valueScaleL1Tensor, Mxfp4CubeTask& runInfo)

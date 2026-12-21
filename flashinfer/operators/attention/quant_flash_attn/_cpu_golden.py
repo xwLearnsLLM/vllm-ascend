@@ -51,7 +51,10 @@ def generate_data(p):
     v = torch.randint(0, 256, k.shape, dtype=torch.uint8, generator=gen)
     qs = torch.randint(122, 126, (total, heads, dimension // 64, 2), dtype=torch.uint8, generator=gen)
     ks = torch.randint(122, 126, (pages, page, kv_heads, dimension // 64, 2), dtype=torch.uint8, generator=gen)
-    vs = torch.randint(124, 128, (pages, page // 64, kv_heads, dimension, 2), dtype=torch.uint8, generator=gen)
+    if p.get('v_descale_mode') == 'static':
+        vs = torch.randint(123, 129, (kv_heads, dimension), dtype=torch.uint8, generator=gen)
+    else:
+        vs = torch.randint(124, 128, (pages, page // 64, kv_heads, dimension, 2), dtype=torch.uint8, generator=gen)
     if p['q_scale_layout'] == 'N2TGD':
         qs = qs.reshape(total, kv_heads, heads // kv_heads, dimension // 64, 2).permute(1, 0, 2, 3, 4).contiguous()
     table = torch.zeros((p['B'], max(1, max(counts))), dtype=torch.int32)
@@ -89,8 +92,11 @@ def decode_inputs(data, p):
         ks = decode_scale(data['dequant_scale_k'][ids]).reshape(count, page, kv_heads, dimension // 32)
         keys.append((k * ks.repeat_interleave(32, -1)).reshape(count * page, kv_heads, dimension)[:length])
         v = unpack_fp4(data['v_fp4'][ids])
-        vs = decode_scale(data['v_descale'][ids]).permute(0, 1, 4, 2, 3)
-        vs = vs.reshape(count, page // 32, kv_heads, dimension).repeat_interleave(32, 1)
+        if p.get('v_descale_mode') == 'static':
+            vs = decode_scale(data['v_descale'])  # [Hkv, D] broadcasts over pages and tokens.
+        else:
+            vs = decode_scale(data['v_descale'][ids]).permute(0, 1, 4, 2, 3)
+            vs = vs.reshape(count, page // 32, kv_heads, dimension).repeat_interleave(32, 1)
         values.append((v * vs).reshape(count * page, kv_heads, dimension)[:length])
     return query, keys, values
 

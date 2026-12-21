@@ -23,7 +23,7 @@
 
 namespace BaseApi {
 // common class cv buffers
-template <uint32_t PRELOAD_N = 20, bool useDn = false, S1TemplateType s1TemplateType = S1TemplateType::Aligned128,
+template <uint32_t PRELOAD_N = 20, S1TemplateType s1TemplateType = S1TemplateType::Aligned128,
           S2TemplateType s2TemplateType = S2TemplateType::Aligned128,
           DTemplateType dTemplateType = DTemplateType::Aligned128,
           DTemplateType dVTemplateType = DTemplateType::Aligned128>
@@ -40,7 +40,6 @@ public:
     static constexpr uint16_t CROSS_CORE_SYNC_V2_C2 = 5;
     static constexpr uint16_t CROSS_CORE_SYNC_C2_V2 = 6;
 
-    static constexpr bool USE_DN = useDn;
     static constexpr uint32_t mBaseSize = (uint32_t)s1TemplateType;
     static constexpr uint32_t s2BaseSize = (uint32_t)s2TemplateType;
     static constexpr uint32_t dBaseSize = (uint32_t)dTemplateType;
@@ -48,6 +47,22 @@ public:
     static constexpr uint32_t s2SplitSize = 128U;
 
     static constexpr uint32_t SCORE_SLOT_COUNT = 2;
+
+    // 两个 AIV 各自持有独立 Q16 对齐物理半区中的连续逻辑行。
+    static __aicore__ inline uint32_t FirstAivRows(const Mxfp4TaskInfo& task)
+    {
+        return (task.actMSize + CV_RATIO - 1U) / CV_RATIO;
+    }
+
+    static __aicore__ inline uint32_t AlignedHalfRows(const Mxfp4TaskInfo& task)
+    {
+        return task.actMSizeAlign32 / CV_RATIO;
+    }
+
+    static __aicore__ inline bool UsesCompactDnScore(const Mxfp4TaskInfo& task, uint32_t chunkOffset)
+    {
+        return chunkOffset < task.compactScoreTokens;
+    }
 
     static __aicore__ inline bool CanScaleInFixpipe(float scale)
     {
@@ -70,11 +85,9 @@ public:
     Buffer<BufferType::UB, SyncType::NO_SYNC> ubBmm1Buffers_;  // qk
     Buffer<BufferType::UB, SyncType::NO_SYNC> ubBmm2Buffers_;  // pv
     static constexpr uint32_t ubBmm1BufferBytes_ = mBaseSize / CV_RATIO * s2SplitSize * sizeof(float);
-    // 对于pv结果，因为我们要使用cube计算rowsum，所以需要进行对齐
-    // 对于 DN，我们计算的是(PV)^T = [D, M]，所以补齐一行为 [D+1, M]，而ND的结果是[M, D]，本来是[M,
-    // D+1]，但是为了让每行都32B对齐，所以增加7个float padding，变成 [M, D+8]
-    static constexpr uint32_t ubBmm2BufferBytes_ = USE_DN ? mBaseSize / CV_RATIO * (dVBaseSize + 1) * sizeof(float)
-                                                          : mBaseSize / CV_RATIO * (dVBaseSize + 8) * sizeof(float);
+    // PV 写出 Q 行结果，并附加一个行和且补齐到下一个 32 字节块。
+    static constexpr uint32_t ubBmm2BufferBytes_ =
+        mBaseSize / CV_RATIO * (dVBaseSize + PV_OUTPUT_PAD_FLOATS) * sizeof(float);
 
     /*============================function============================================*/
     __aicore__ inline CVCrossBuffer() {}

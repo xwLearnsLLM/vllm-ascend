@@ -77,6 +77,7 @@ public:
         Attr("layout_out").AttrType(OPTIONAL).String("TND");
         Attr("return_softmax_lse").AttrType(OPTIONAL).Bool(false);
         Attr("quant_schema").AttrType(OPTIONAL).Int(2);
+        Attr("v_descale_mode").AttrType(OPTIONAL).String("paged");
 
         SetInferShape(quant_flash_attn_host::InferShape).SetInferDataType(quant_flash_attn_host::InferDataType);
         OpAICoreConfig config;

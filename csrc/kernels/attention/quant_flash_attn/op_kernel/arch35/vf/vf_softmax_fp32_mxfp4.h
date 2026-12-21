@@ -17,217 +17,241 @@ using BaseApi::QuantSchema;
 using namespace AscendC;
 using namespace AscendC::Reg;
 
-constexpr uint32_t VEC1_ROWS = 64;
-constexpr uint32_t QUANT_GROUP_SIZE = 32;
+// 单个 FP32 向量寄存器包含 64 个通道，DN 将其作为固定 Q 步长。
+constexpr uint32_t VEC1_ROWS = 64U;
+constexpr uint32_t QUANT_GROUP_SIZE = 32U;           // 共用一个 MXFP4 scale 的 KV 元素数。
+constexpr int16_t QUANT_GROUP_LANE_SHIFT = 5;        // 将通道下标除以 S32 对应的右移位数。
+constexpr uint32_t DN_FULL_CHUNK_N = 128U;           // KV 维度上一个完整的 QK/Fixpipe score 子块长度。
+constexpr uint32_t DN_HALF_CHUNK_N = 64U;            // 因果 S128 对角块的一半长度。
+constexpr uint32_t WIDE_TASK_N = 256U;               // D128 每个任务包含两个 S128 子块。
+constexpr uint32_t DN_REDUCE_COLUMNS_PER_STEP = 4U;  // MaxDnFour 每次归约 4 个相邻 KV 列。
+constexpr uint32_t DN_COLUMNS_PER_PAIR = 2U;         // 解交织加载一次读取 1 个偶数列与 1 个奇数列。
+constexpr uint32_t DN_SMALL_ROW_PAIR_ROWS = 2U;      // 紧凑 VF 寄存器容纳 2 个 S32 查询行。
+// 一对紧凑 Q 行占用低/高半字节，第二对行占用独立字节。
+constexpr int16_t FP4_NIBBLE_BITS = 4;
+constexpr int16_t PACKED_BYTE_BITS = 8;
+constexpr uint32_t DN_PACKED_WORD_STRIDE = VEC1_ROWS / (BaseApi::MXFP4_VALUES_PER_BYTE * sizeof(uint32_t));
+
+// 两个 S64 score 寄存器覆盖每行 4 个 S32 分组，一个 Q16 批次填满一个指数寄存器。
+constexpr uint32_t ND_SCORE_REGISTER_KEYS = VEC1_ROWS;
+constexpr uint32_t ND_BATCH_ROWS = BaseApi::ND_P_TILE_ROWS;
+constexpr uint32_t ND_GROUPS_PER_ROW = BaseApi::ND_P_TILE_TOKENS / QUANT_GROUP_SIZE;
+constexpr uint32_t ND_GROUPS_PER_SCORE_REGISTER = ND_SCORE_REGISTER_KEYS / QUANT_GROUP_SIZE;
+constexpr int16_t ND_GROUPS_PER_ROW_SHIFT = 2;  // 将连续的 4*r+g 指数通道映射回行 r。
+constexpr uint32_t ND_PACKED_HALF_ROW_BYTES = ND_SCORE_REGISTER_KEYS / BaseApi::MXFP4_VALUES_PER_BYTE;
+
+// 不可见分组没有概率，也不参与运行时最大值归约。
 constexpr float INVALID_GROUP_EXPONENT = -3.402823466e+38F;
+// 在自然对数与以 2 为底对数之间转换 score 和二进制指数参考值。
 constexpr float MXFP4_LN2 = 0.6931471805599453F;
 constexpr float MXFP4_INV_LN2 = 1.4426950408889634F;
-constexpr float MXFP4_NEG_LOG2_CX_DELTA = -2.273018494406416F;  // -log2(7.25/1.5)
-constexpr float MXFP4_NEG_LOG2_CX = -2.8579809951275723F;       // -log2(7.25)
-constexpr float MXFP4_CX_SCALE_SHIFT = 3.0F;                    // ceil(log2(7.25))，ceil(log2(7.25/1.5))
-constexpr float MXFP4_CX_PSCALE_BIAS = 127.0F - MXFP4_CX_SCALE_SHIFT;
-constexpr float MXFP4_NEG_LN_DELTA = -0.4054651081081644F;  // -ln(1.5)
-constexpr float MXFP4_NEG_TWO_VALUE = -2.0F;
+constexpr float MXFP4_NEG_LOG2_CX_DELTA = -2.273018494406416F;         // -log2(7.25/1.5)
+constexpr float MXFP4_NEG_LOG2_CX = -2.8579809951275723F;              // -log2(7.25)
+constexpr float MXFP4_CX_SCALE_SHIFT = 3.0F;                           // ceil(log2(7.25))，ceil(log2(7.25/1.5))
+constexpr float MXFP4_CX_PSCALE_BIAS = 127.0F - MXFP4_CX_SCALE_SHIFT;  // E8M0 偏置减去 CX 缩放位移。
+constexpr float MXFP4_NEG_LN_DELTA = -0.4054651081081644F;             // -ln(1.5)
+constexpr float MXFP4_OCP_REFERENCE_EXPONENT_OFFSET = -2.0F;           // OCP FP4 参考值的二进制指数偏移。
 // 输出归一化使用默认硬件除法，精度按既有门限验收。
 constexpr DivSpecificMode MXFP4_OUTPUT_DIV = {MaskMergeMode::ZEROING, false};
 
+// 饱和就近舍入类型转换的通道放置配置，非激活通道清零。
 constexpr CastTrait MXFP4_CAST_ZERO = {RegLayout::ZERO, SatMode::SAT, MaskMergeMode::ZEROING, RoundMode::CAST_ROUND};
 constexpr CastTrait MXFP4_CAST_ONE = {RegLayout::ONE, SatMode::SAT, MaskMergeMode::ZEROING, RoundMode::CAST_ROUND};
 
 constexpr CastTrait MXFP4_CAST_TWO = {RegLayout::TWO, SatMode::SAT, MaskMergeMode::ZEROING, RoundMode::CAST_ROUND};
 constexpr CastTrait MXFP4_CAST_THREE = {RegLayout::THREE, SatMode::SAT, MaskMergeMode::ZEROING, RoundMode::CAST_ROUND};
 
+// 写入偶数 BF16 通道，同时保留首次转换已写入的奇数通道。
+constexpr CastTrait DN_MERGE_EVEN = {RegLayout::ZERO, SatMode::SAT, MaskMergeMode::MERGING, RoundMode::CAST_ROUND};
+
 struct SoftmaxFp32Mxfp4Params {
-    uint32_t validRows;    // ND 使用有效 Q 行数；DN 固定计算全部 64 行。
+    uint32_t validRows;    // 本 AIV 的有效 Q 行数；DN 完整可见的 1–4 行块可按 KV 向量化。
     uint32_t validN;       // 当前 score 子块的有效 KV 数。
     uint32_t s2Offset;     // 当前子块在整个 task 中的 KV 偏移。
     uint64_t qGs1Start;    // 当前 AIV 第一行在当前 batch 的合轴位置。
     uint32_t qGroupSize;   // DN 为 1，ND 为实际 G。
     uint64_t kvStart;      // 当前子块在当前 batch 中的 KV 起点。
     int64_t causalOffset;  // 右下 causal 偏移：KV 长度减 Q 长度，允许负值。
-    float scoreScale;      // attention scale，只应用一次。
+    bool compactDnScore;
+    float scoreScale;  // attention scale，只应用一次。
 };
 
-// Full DN chunks retain only the last eight columns during the S32 max pass.
-// Tail/causal chunks use the general path; this path has no additional UB.
-template <uint32_t ChunkN, QuantSchema QUANT_SCHEMA, bool ScorePreScaled>
-__simd_vf__ inline void SoftmaxDnResidentEightVf(__ubuf__ uint8_t* packedPUb, __ubuf__ float* groupMaxUb,
-                                                 __ubuf__ float* globalMaxUb, __ubuf__ float* scoreUb, float scoreScale)
+// 功能：在 DN 布局（Q64 步长）下，对全部 64 个查询行连续加载 4 个相邻 KV 列并归约最大值。
+// 输入：src 为当前 KV 列起始 UB 地址（按值步进更新）；all 为全激活掩码。
+// 输出：src 前进 4 * VEC1_ROWS 个 float；maximum 原地更新为逐行最大值。
+__simd_callee__ inline void MaxDnFour(__ubuf__ float*& src, RegTensor<float>& maximum, MaskReg& all)
 {
-    MaskReg preg_135 = CreateMask<float, MaskPattern::ALL>();
-    MaskReg preg_all_16bit = CreateMask<uint16_t, MaskPattern::ALL>();
-    MaskReg group_hasvalid = CreateMask<float, MaskPattern::ALL>();
-    RegTensor<float> src0, src1, src2, src3, src4, src5, src6, src7;
-    RegTensor<float> maximum0, maximum1, maximum2, maximum3, curr_group_max, global_group_max;
-    RegTensor<bfloat16_t> src_bf16_0, src_bf16_1, src_bf16_2, src_bf16_3;
-    RegTensor<float4_e2m1x2_t> quant_0, quant_1, quant_2, quant_3;
-    LoadAlign(global_group_max, globalMaxUb);
-    __ubuf__ float* maxPtr = scoreUb;
-    for (uint16_t group = 0; group < ChunkN / 32; ++group) {
-        Duplicate(curr_group_max, INVALID_GROUP_EXPONENT);
-        for (uint16_t block = 0; block < 4; ++block) {
-            LoadAlign<float, PostLiteral::POST_MODE_UPDATE>(src0, maxPtr, VEC1_ROWS);
-            LoadAlign<float, PostLiteral::POST_MODE_UPDATE>(src1, maxPtr, VEC1_ROWS);
-            LoadAlign<float, PostLiteral::POST_MODE_UPDATE>(src2, maxPtr, VEC1_ROWS);
-            LoadAlign<float, PostLiteral::POST_MODE_UPDATE>(src3, maxPtr, VEC1_ROWS);
-            LoadAlign<float, PostLiteral::POST_MODE_UPDATE>(src4, maxPtr, VEC1_ROWS);
-            LoadAlign<float, PostLiteral::POST_MODE_UPDATE>(src5, maxPtr, VEC1_ROWS);
-            LoadAlign<float, PostLiteral::POST_MODE_UPDATE>(src6, maxPtr, VEC1_ROWS);
-            LoadAlign<float, PostLiteral::POST_MODE_UPDATE>(src7, maxPtr, VEC1_ROWS);
-            Max(maximum0, src0, src1, preg_135);
-            Max(maximum1, src2, src3, preg_135);
-            Max(maximum2, src4, src5, preg_135);
-            Max(maximum3, src6, src7, preg_135);
-            Max(maximum0, maximum0, maximum1, preg_135);
-            Max(maximum2, maximum2, maximum3, preg_135);
-            Max(maximum0, maximum0, maximum2, preg_135);
-            Max(curr_group_max, curr_group_max, maximum0, preg_135);
-        }
-        if constexpr (!ScorePreScaled) {
-            Muls(curr_group_max, curr_group_max, scoreScale, preg_135);
-        }
-        Muls(curr_group_max, curr_group_max, MXFP4_INV_LN2, preg_135);
-        if constexpr (QUANT_SCHEMA != QuantSchema::OCP_QUANT) {
-            Adds(curr_group_max, curr_group_max,
-                 QUANT_SCHEMA == QuantSchema::CX_DELTA_QUANT ? MXFP4_NEG_LOG2_CX_DELTA : MXFP4_NEG_LOG2_CX, preg_135);
-            Truncate<float, RoundMode::CAST_CEIL>(curr_group_max, curr_group_max, preg_135);
-        } else {
-            Truncate<float, RoundMode::CAST_FLOOR>(curr_group_max, curr_group_max, preg_135);
-        }
-        Max(global_group_max, global_group_max, curr_group_max, preg_135);
-        StoreAlign(groupMaxUb + group * 64, curr_group_max, preg_135);
-        if constexpr (QUANT_SCHEMA != QuantSchema::OCP_QUANT) {
-            Muls(curr_group_max, curr_group_max, MXFP4_LN2, preg_135);
-            if constexpr (QUANT_SCHEMA == QuantSchema::CX_DELTA_QUANT) {
-                Adds(curr_group_max, curr_group_max, MXFP4_NEG_LN_DELTA, preg_135);
-            }
-        } else {
-            Adds(curr_group_max, curr_group_max, MXFP4_NEG_TWO_VALUE, preg_135);
-            Muls(curr_group_max, curr_group_max, MXFP4_LN2, preg_135);
-        }
-        if constexpr (!ScorePreScaled) {
-            Muls(src0, src0, scoreScale, preg_135);
-            Muls(src1, src1, scoreScale, preg_135);
-            Muls(src2, src2, scoreScale, preg_135);
-            Muls(src3, src3, scoreScale, preg_135);
-            Muls(src4, src4, scoreScale, preg_135);
-            Muls(src5, src5, scoreScale, preg_135);
-            Muls(src6, src6, scoreScale, preg_135);
-            Muls(src7, src7, scoreScale, preg_135);
-        }
-        AscendC::Reg::ExpSub(src0, src0, curr_group_max, preg_135);
-        AscendC::Reg::ExpSub(src1, src1, curr_group_max, preg_135);
-        AscendC::Reg::ExpSub(src2, src2, curr_group_max, preg_135);
-        AscendC::Reg::ExpSub(src3, src3, curr_group_max, preg_135);
-        AscendC::Reg::ExpSub(src4, src4, curr_group_max, preg_135);
-        AscendC::Reg::ExpSub(src5, src5, curr_group_max, preg_135);
-        AscendC::Reg::ExpSub(src6, src6, curr_group_max, preg_135);
-        AscendC::Reg::ExpSub(src7, src7, curr_group_max, preg_135);
-        // 压缩4bit， 先转成 bf16
-        Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(src_bf16_0, src0, preg_135);
-        Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(src_bf16_1, src1, preg_135);
-        DeInterleave(src_bf16_0, src_bf16_1, src_bf16_0, src_bf16_1);
-        Cast<float4_e2m1x2_t, bfloat16_t, MXFP4_CAST_ZERO>(quant_0, src_bf16_0, preg_all_16bit);
-
-        Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(src_bf16_2, src2, preg_135);
-        Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(src_bf16_3, src3, preg_135);
-        DeInterleave(src_bf16_2, src_bf16_3, src_bf16_2, src_bf16_3);
-        Cast<float4_e2m1x2_t, bfloat16_t, MXFP4_CAST_ZERO>(quant_1, src_bf16_2, preg_all_16bit);
-
-        Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(src_bf16_0, src4, preg_135);
-        Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(src_bf16_1, src5, preg_135);
-        DeInterleave(src_bf16_0, src_bf16_1, src_bf16_0, src_bf16_1);
-        Cast<float4_e2m1x2_t, bfloat16_t, MXFP4_CAST_ZERO>(quant_2, src_bf16_0, preg_all_16bit);
-
-        Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(src_bf16_2, src6, preg_135);
-        Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(src_bf16_3, src7, preg_135);
-        DeInterleave(src_bf16_2, src_bf16_3, src_bf16_2, src_bf16_3);
-        Cast<float4_e2m1x2_t, bfloat16_t, MXFP4_CAST_ZERO>(quant_3, src_bf16_2, preg_all_16bit);
-
-        __ubuf__ int8_t* blockP = reinterpret_cast<__ubuf__ int8_t*>(packedPUb + (group * 32 + 24) * 32);
-        StoreAlign<int8_t, PostLiteral::POST_MODE_UPDATE, StoreDist::DIST_PACK4_B32>(
-            blockP, reinterpret_cast<RegTensor<int8_t>&>(quant_0), 64, preg_135);
-        StoreAlign<int8_t, PostLiteral::POST_MODE_UPDATE, StoreDist::DIST_PACK4_B32>(
-            blockP, reinterpret_cast<RegTensor<int8_t>&>(quant_1), 64, preg_135);
-        StoreAlign<int8_t, PostLiteral::POST_MODE_UPDATE, StoreDist::DIST_PACK4_B32>(
-            blockP, reinterpret_cast<RegTensor<int8_t>&>(quant_2), 64, preg_135);
-        StoreAlign<int8_t, PostLiteral::POST_MODE_UPDATE, StoreDist::DIST_PACK4_B32>(
-            blockP, reinterpret_cast<RegTensor<int8_t>&>(quant_3), 64, preg_135);
-        // Match the even/odd Q rows of both columns returned by each dual load.
-        RegTensor<float> evenRowRef, oddRowRef;
-        DeInterleave(evenRowRef, oddRowRef, curr_group_max, curr_group_max);
-        __ubuf__ int8_t* frontP = reinterpret_cast<__ubuf__ int8_t*>(packedPUb + group * 32 * 32);
-        __ubuf__ float* pairPtr = scoreUb + group * 32 * VEC1_ROWS;
-        for (uint16_t block = 0; block < 3; ++block) {
-            LoadAlign<float, PostLiteral::POST_MODE_UPDATE, LoadDist::DIST_DINTLV_B32>(src0, src1, pairPtr,
-                                                                                       2 * VEC1_ROWS);
-            LoadAlign<float, PostLiteral::POST_MODE_UPDATE, LoadDist::DIST_DINTLV_B32>(src2, src3, pairPtr,
-                                                                                       2 * VEC1_ROWS);
-            LoadAlign<float, PostLiteral::POST_MODE_UPDATE, LoadDist::DIST_DINTLV_B32>(src4, src5, pairPtr,
-                                                                                       2 * VEC1_ROWS);
-            LoadAlign<float, PostLiteral::POST_MODE_UPDATE, LoadDist::DIST_DINTLV_B32>(src6, src7, pairPtr,
-                                                                                       2 * VEC1_ROWS);
-            if constexpr (!ScorePreScaled) {
-                Muls(src0, src0, scoreScale, preg_135);
-                Muls(src1, src1, scoreScale, preg_135);
-                Muls(src2, src2, scoreScale, preg_135);
-                Muls(src3, src3, scoreScale, preg_135);
-                Muls(src4, src4, scoreScale, preg_135);
-                Muls(src5, src5, scoreScale, preg_135);
-                Muls(src6, src6, scoreScale, preg_135);
-                Muls(src7, src7, scoreScale, preg_135);
-            }
-            AscendC::Reg::ExpSub(src0, src0, evenRowRef, preg_135);
-            AscendC::Reg::ExpSub(src1, src1, oddRowRef, preg_135);
-            AscendC::Reg::ExpSub(src2, src2, evenRowRef, preg_135);
-            AscendC::Reg::ExpSub(src3, src3, oddRowRef, preg_135);
-            AscendC::Reg::ExpSub(src4, src4, evenRowRef, preg_135);
-            AscendC::Reg::ExpSub(src5, src5, oddRowRef, preg_135);
-            AscendC::Reg::ExpSub(src6, src6, evenRowRef, preg_135);
-            AscendC::Reg::ExpSub(src7, src7, oddRowRef, preg_135);
-            // 压缩4bit， 先转成 bf16
-            Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(src_bf16_0, src0, preg_135);
-            Cast<bfloat16_t, float, MXFP4_CAST_ONE>(src_bf16_1, src1, preg_135);
-            Or(reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_0), reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_0),
-               reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_1), preg_all_16bit);
-            Cast<float4_e2m1x2_t, bfloat16_t, MXFP4_CAST_ZERO>(quant_0, src_bf16_0, preg_all_16bit);
-
-            Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(src_bf16_2, src2, preg_135);
-            Cast<bfloat16_t, float, MXFP4_CAST_ONE>(src_bf16_3, src3, preg_135);
-            Or(reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_2), reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_2),
-               reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_3), preg_all_16bit);
-            Cast<float4_e2m1x2_t, bfloat16_t, MXFP4_CAST_ZERO>(quant_1, src_bf16_2, preg_all_16bit);
-
-            Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(src_bf16_0, src4, preg_135);
-            Cast<bfloat16_t, float, MXFP4_CAST_ONE>(src_bf16_1, src5, preg_135);
-            Or(reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_0), reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_0),
-               reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_1), preg_all_16bit);
-            Cast<float4_e2m1x2_t, bfloat16_t, MXFP4_CAST_ZERO>(quant_2, src_bf16_0, preg_all_16bit);
-
-            Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(src_bf16_2, src6, preg_135);
-            Cast<bfloat16_t, float, MXFP4_CAST_ONE>(src_bf16_3, src7, preg_135);
-            Or(reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_2), reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_2),
-               reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_3), preg_all_16bit);
-            Cast<float4_e2m1x2_t, bfloat16_t, MXFP4_CAST_ZERO>(quant_3, src_bf16_2, preg_all_16bit);
-
-            StoreAlign<int8_t, PostLiteral::POST_MODE_UPDATE, StoreDist::DIST_PACK4_B32>(
-                frontP, reinterpret_cast<RegTensor<int8_t>&>(quant_0), 64, preg_135);
-            StoreAlign<int8_t, PostLiteral::POST_MODE_UPDATE, StoreDist::DIST_PACK4_B32>(
-                frontP, reinterpret_cast<RegTensor<int8_t>&>(quant_1), 64, preg_135);
-            StoreAlign<int8_t, PostLiteral::POST_MODE_UPDATE, StoreDist::DIST_PACK4_B32>(
-                frontP, reinterpret_cast<RegTensor<int8_t>&>(quant_2), 64, preg_135);
-            StoreAlign<int8_t, PostLiteral::POST_MODE_UPDATE, StoreDist::DIST_PACK4_B32>(
-                frontP, reinterpret_cast<RegTensor<int8_t>&>(quant_3), 64, preg_135);
-        }
-    }
-    StoreAlign(globalMaxUb, global_group_max, preg_135);
+    RegTensor<float> x0, x1, x2, x3;
+    LoadAlign<float, PostLiteral::POST_MODE_UPDATE>(x0, src, VEC1_ROWS);
+    LoadAlign<float, PostLiteral::POST_MODE_UPDATE>(x1, src, VEC1_ROWS);
+    LoadAlign<float, PostLiteral::POST_MODE_UPDATE>(x2, src, VEC1_ROWS);
+    LoadAlign<float, PostLiteral::POST_MODE_UPDATE>(x3, src, VEC1_ROWS);
+    Max(x0, x0, x1, all);
+    Max(x2, x2, x3, all);
+    Max(x0, x0, x2, all);
+    Max(maximum, maximum, x0, all);
 }
 
+// 功能：在 DN 全可见路径下，一次解交织读取相邻 2 列 score，完成缩放、exp(x - ref) 与 MXFP4 打包写回。
+// 输入：src 为当前偶/奇 KV 列起始 UB 地址；evenRef/oddRef 为偶/奇通道对数参考值；
+//       scale 为 attention 缩放系数（ScorePreScaled 为 true 时跳过乘法）；all/halves 为全激活与半宽掩码。
+// 输出：src 与 dst 按步进更新；dst 写出 2 列打包后的 FP4 概率字节。
+template <bool ScorePreScaled>
+__simd_callee__ inline void QuantizeDnPair(__ubuf__ float*& src, __ubuf__ int8_t*& dst, RegTensor<float>& evenRef,
+                                           RegTensor<float>& oddRef, float scale, MaskReg& all, MaskReg& halves)
+{
+    RegTensor<float> even, odd;
+    RegTensor<bfloat16_t> lo;
+    RegTensor<float4_e2m1x2_t> prob;
+    LoadAlign<float, PostLiteral::POST_MODE_UPDATE, LoadDist::DIST_DINTLV_B32>(even, odd, src,
+                                                                               DN_COLUMNS_PER_PAIR * VEC1_ROWS);
+    if constexpr (!ScorePreScaled) {
+        Muls(even, even, scale, all);
+        Muls(odd, odd, scale, all);
+    }
+    AscendC::Reg::ExpSub(even, even, evenRef, all);
+    AscendC::Reg::ExpSub(odd, odd, oddRef, all);
+    // 将解交织读取的数据重新配对打包为连续 FP4 输出。
+    Cast<bfloat16_t, float, MXFP4_CAST_ONE>(lo, odd, all);
+    Cast<bfloat16_t, float, DN_MERGE_EVEN>(lo, even, all);
+    Cast<float4_e2m1x2_t, bfloat16_t, MXFP4_CAST_ZERO>(prob, lo, halves);
+    StoreAlign<int8_t, PostLiteral::POST_MODE_UPDATE, StoreDist::DIST_PACK4_B32>(
+        dst, reinterpret_cast<RegTensor<int8_t>&>(prob), VEC1_ROWS, all);
+}
+
+// 功能：根据量化模式（OCP / CX / CX_DELTA）将分组最大 score 换算为以 2 为底的整数分组指数。
+// 输入：exponent 为分组最大原始 score（或已缩放 score）；scale 为缩放系数；all 为全激活掩码。
+// 输出：exponent 原地更新为分组二进制指数。
+template <QuantSchema QUANT_SCHEMA, bool ScorePreScaled>
+__simd_callee__ inline void GetDnGroupExponent(RegTensor<float>& exponent, float scale, MaskReg& all)
+{
+    if constexpr (!ScorePreScaled) {
+        Muls(exponent, exponent, scale, all);
+    }
+    Muls(exponent, exponent, MXFP4_INV_LN2, all);
+    if constexpr (QUANT_SCHEMA == QuantSchema::OCP_QUANT) {
+        Truncate<float, RoundMode::CAST_FLOOR>(exponent, exponent, all);
+    } else {
+        constexpr float offset =
+            QUANT_SCHEMA == QuantSchema::CX_DELTA_QUANT ? MXFP4_NEG_LOG2_CX_DELTA : MXFP4_NEG_LOG2_CX;
+        Adds(exponent, exponent, offset, all);
+        Truncate<float, RoundMode::CAST_CEIL>(exponent, exponent, all);
+    }
+}
+
+// 功能：将分组二进制指数转换为自然对数域的 ExpSub 参考值，并解交织为偶/奇通道寄存器。
+// 输入：exponent 为分组二进制指数；all 为全激活掩码。
+// 输出：exponent 原地转为自然对数参考值；even/odd 输出供相邻两列解交织计算使用的参考值。
+template <QuantSchema QUANT_SCHEMA>
+__simd_callee__ inline void GetDnReferences(RegTensor<float>& exponent, RegTensor<float>& even, RegTensor<float>& odd,
+                                            MaskReg& all)
+{
+    if constexpr (QUANT_SCHEMA == QuantSchema::OCP_QUANT) {
+        Adds(exponent, exponent, MXFP4_OCP_REFERENCE_EXPONENT_OFFSET, all);
+    }
+    Muls(exponent, exponent, MXFP4_LN2, all);
+    if constexpr (QUANT_SCHEMA == QuantSchema::CX_DELTA_QUANT) {
+        Adds(exponent, exponent, MXFP4_NEG_LN_DELTA, all);
+    }
+    DeInterleave(even, odd, exponent, exponent);
+}
+
+// 功能：计算单个 S32 分组的二进制指数、更新历史运行时最大值、落盘分组指数并准备偶/奇 ExpSub 参考值。
+// 输入：exponent 为该组最大 score；history 为历史运行时最大指数；scale 为缩放系数；all 为全激活掩码。
+// 输出：history 原地更新；groupExp 写入该组 64 行二进制指数；even/odd 输出偶/奇通道参考值。
+template <QuantSchema QUANT_SCHEMA, bool ScorePreScaled>
+__simd_callee__ inline void PrepareDnReferences(RegTensor<float>& exponent, RegTensor<float>& history,
+                                                RegTensor<float>& even, RegTensor<float>& odd, __ubuf__ float* groupExp,
+                                                float scale, MaskReg& all)
+{
+    GetDnGroupExponent<QUANT_SCHEMA, ScorePreScaled>(exponent, scale, all);
+    Max(history, history, exponent, all);
+    StoreAlign(groupExp, exponent, all);
+    GetDnReferences<QUANT_SCHEMA>(exponent, even, odd, all);
+}
+
+// 功能：在分组参考值就绪后，按 KV 顺序将一个 S32 分组（32 列）的 score 量化为 FP4 概率流。
+// 输入：scores 为该组 32 列 FP32 score 起始 UB 地址；evenRef/oddRef 为偶/奇参考值；
+//       scale 为缩放系数；all/halves 为全激活与半宽掩码。
+// 输出：probability 写出该组打包后的 FP4 概率数据。
+template <bool ScorePreScaled>
+__simd_callee__ inline void QuantizeDnS32(__ubuf__ float* scores, __ubuf__ int8_t* probability,
+                                          RegTensor<float>& evenRef, RegTensor<float>& oddRef, float scale,
+                                          MaskReg& all, MaskReg& halves)
+{
+    for (uint16_t step = 0; step < QUANT_GROUP_SIZE / DN_REDUCE_COLUMNS_PER_STEP; ++step) {
+        QuantizeDnPair<ScorePreScaled>(scores, probability, evenRef, oddRef, scale, all, halves);
+        QuantizeDnPair<ScorePreScaled>(scores, probability, evenRef, oddRef, scale, all, halves);
+    }
+}
+
+// 功能：DN 全可见整块（S64 或 S128，按固定 Q64 步长存储）的流水化 Softmax 与 MXFP4 量化 VF 核函数。
+// 输入：scores 为当前子块 FP32 score（Q64 步长）；running 为历史运行时最大指数；scale 为缩放系数。
+// 输出：p 写入量化打包后的 FP4 概率；exponents 写入各 S32 分组二进制指数；running 更新为最新运行时最大值。
+template <uint32_t ChunkN, QuantSchema QUANT_SCHEMA, bool ScorePreScaled>
+__simd_vf__ inline void SoftmaxDnPipelineVf(__ubuf__ uint8_t* p, __ubuf__ float* exponents, __ubuf__ float* running,
+                                            __ubuf__ float* scores, float scale)
+{
+    static_assert((ChunkN == DN_HALF_CHUNK_N || ChunkN == DN_FULL_CHUNK_N) && QUANT_GROUP_SIZE == 32 && VEC1_ROWS == 64,
+                  "DN pipeline expects two or four S32 groups at Q64 stride");
+    static_assert(QUANT_SCHEMA == QuantSchema::OCP_QUANT || QUANT_SCHEMA == QuantSchema::CX_QUANT ||
+                      QUANT_SCHEMA == QuantSchema::CX_DELTA_QUANT,
+                  "Unsupported DN quantization schema");
+    constexpr uint32_t scoreGroupElements = QUANT_GROUP_SIZE * VEC1_ROWS;
+    constexpr uint32_t probabilityGroupBytes = scoreGroupElements / BaseApi::MXFP4_VALUES_PER_BYTE;
+    MaskReg all = CreateMask<float, MaskPattern::ALL>();
+    MaskReg halves = CreateMask<uint16_t, MaskPattern::ALL>();
+    RegTensor<float> history, max0, max1, max2, max3;
+    RegTensor<float> even0, odd0, even1, odd1, even2, odd2, even3, odd3;
+    LoadAlign(history, running);
+    auto* src0 = scores;
+    auto* src1 = scores + scoreGroupElements;
+    auto* src2 = scores + 2 * scoreGroupElements;
+    auto* src3 = scores + 3 * scoreGroupElements;
+    Duplicate(max0, INVALID_GROUP_EXPONENT);
+    Duplicate(max1, INVALID_GROUP_EXPONENT);
+    if constexpr (ChunkN == DN_FULL_CHUNK_N) {
+        Duplicate(max2, INVALID_GROUP_EXPONENT);
+        Duplicate(max3, INVALID_GROUP_EXPONENT);
+    }
+    // 每个累加器在同一组 64 个 Q 行上归约一个分组。
+    for (uint16_t step = 0; step < QUANT_GROUP_SIZE / DN_REDUCE_COLUMNS_PER_STEP; ++step) {
+        MaxDnFour(src0, max0, all);
+        MaxDnFour(src1, max1, all);
+        if constexpr (ChunkN == DN_FULL_CHUNK_N) {
+            MaxDnFour(src2, max2, all);
+            MaxDnFour(src3, max3, all);
+        }
+    }
+    PrepareDnReferences<QUANT_SCHEMA, ScorePreScaled>(max0, history, even0, odd0, exponents, scale, all);
+    PrepareDnReferences<QUANT_SCHEMA, ScorePreScaled>(max1, history, even1, odd1, exponents + VEC1_ROWS, scale, all);
+    if constexpr (ChunkN == DN_FULL_CHUNK_N) {
+        PrepareDnReferences<QUANT_SCHEMA, ScorePreScaled>(max2, history, even2, odd2, exponents + 2 * VEC1_ROWS, scale,
+                                                          all);
+        PrepareDnReferences<QUANT_SCHEMA, ScorePreScaled>(max3, history, even3, odd3, exponents + 3 * VEC1_ROWS, scale,
+                                                          all);
+    }
+    auto* probability = reinterpret_cast<__ubuf__ int8_t*>(p);
+    QuantizeDnS32<ScorePreScaled>(scores, probability, even0, odd0, scale, all, halves);
+    QuantizeDnS32<ScorePreScaled>(scores + scoreGroupElements, probability + probabilityGroupBytes, even1, odd1, scale,
+                                  all, halves);
+    if constexpr (ChunkN == DN_FULL_CHUNK_N) {
+        QuantizeDnS32<ScorePreScaled>(scores + 2 * scoreGroupElements, probability + 2 * probabilityGroupBytes, even2,
+                                      odd2, scale, all, halves);
+        QuantizeDnS32<ScorePreScaled>(scores + 3 * scoreGroupElements, probability + 3 * probabilityGroupBytes, even3,
+                                      odd3, scale, all, halves);
+    }
+    StoreAlign(running, history, all);
+}
+
+// 功能：将带掩码/尾块场景下的分组指数写回 UB；未预填充的全块路径会显式为无效行写入哨兵值。
+// 输入：exponent 为有效行计算得到的分组指数；invalid 为无效哨兵寄存器；valid/allRows 为有效行与全行掩码。
+// 输出：destination 写入 64 行分组指数。
 template <uint32_t TaskN, bool HasMask>
 __simd_callee__ inline void StoreDnGroupExponent(__ubuf__ float* destination, RegTensor<float>& exponent,
                                                  RegTensor<float>& invalid, MaskReg& valid, MaskReg& allRows)
 {
-    if constexpr (TaskN == 128 && !HasMask) {
+    if constexpr (TaskN == DN_FULL_CHUNK_N && !HasMask) {
         // Full tasks skip the buffer fill, so explicitly write the invalid sentinel as well.
         RegTensor<float> storedExponent;
         Select(storedExponent, exponent, invalid, valid);
@@ -237,662 +261,311 @@ __simd_callee__ inline void StoreDnGroupExponent(__ubuf__ float* destination, Re
     }
 }
 
-// DN：固定 Q64；当前业务 (ChunkN,TaskN) 为 (128,256) 或 (128,128)。
-// 模板要求 ChunkN>0、ChunkN/TaskN 均为64倍数且 ChunkN<=TaskN；TaskN 为完整task容量。
-// 输入/原位暂存 scoreUb：[ChunkN,64] FP32，内部会写入尾部mask及causal mask后的score。
-// 输出 packedPUb：完整task的物理布局为 [TaskN,32] 字节，每个KV位置包含64个Q行的打包FP4。
-// 输出 groupMaxUb：完整task的 [TaskN/32,64] FP32小组指数（非原始score最大值）。
-// packedPUb/groupMaxUb 均由调用方提前偏移到当前chunk起点；VF内从局部偏移0开始写。
-// 输入/输出 globalMaxUb：[64] FP32累计指数；ResetGroupMax=true 时重新初始化，否则与历史值合并。
-// scoreScale 为attention缩放；causal可见条件为 kvIndex<=queryRow+causalMaskLine（HasMask=true）。
-// validQueryRows 当前仅保留接口，DN始终计算64行；要求0<validKvTokens<=ChunkN，空chunk由调用方跳过。
-// alignedKvTokens32/64 分别为有效KV数量向32/64对齐。完全可见的 S128 task 覆盖整个 P 与指数缓冲区。
-// 其余 task 由调用方预清零 P 并将小组指数初始化为无效哨兵。
-template <uint32_t ChunkN = 128, uint32_t TaskN = 256, bool HasMask = true,
-          QuantSchema QUANT_SCHEMA = QuantSchema::CX_DELTA_QUANT, bool ResetGroupMax = false,
-          bool ScorePreScaled = false>
-__simd_vf__ inline void SoftmaxQuantizeDnChunkFp32Vf(__ubuf__ uint8_t* packedPUb, __ubuf__ float* groupMaxUb,
-                                                     __ubuf__ float* globalMaxUb, __ubuf__ float* scoreUb,
-                                                     float scoreScale, int32_t causalMaskLine, uint32_t validQueryRows,
-                                                     uint32_t validKvTokens, uint16_t alignedKvTokens32,
-                                                     uint16_t alignedKvTokens64)
+// 功能：针对 DN 紧凑小 Q 布局，在单个 FP32 寄存器内对同一组 32 个 key 的两行 Q 做最大值归约、指数计算与 FP4 打包。
+// 输入：scores 低/高半区分别存放两行 Q 的 32 个 score（单行时高半区屏蔽）；scoreScale 为缩放系数；
+//       upperLanes/exponentLanes 为高半区与指数收集索引；active/lower/upper 为有效、低半区、高半区掩码。
+// 输出：rowExponents 输出两行的分组二进制指数；pairBytes 低半区每个 key 输出 1 字节双行打包 FP4 概率。
+template <QuantSchema QUANT_SCHEMA, bool ScorePreScaled>
+__simd_callee__ inline void QuantizeDnRowPair(RegTensor<float>& scores, float scoreScale,
+                                              RegTensor<uint32_t>& upperLanes, RegTensor<uint32_t>& exponentLanes,
+                                              MaskReg& active, MaskReg& lower, MaskReg& upper,
+                                              RegTensor<float>& rowExponents, RegTensor<uint32_t>& pairBytes)
 {
-    static_assert(ChunkN > 0 && ChunkN % 64 == 0 && ChunkN <= TaskN && TaskN % 64 == 0,
-                  "DN VF requires complete S64 storage blocks");
-    // 有效 Q 行由输出阶段裁剪；本 VF 始终计算完整 Q64。
-    (void)validQueryRows;
-    // 调用方保证 0 < validKvTokens <= ChunkN，S32/S64 对齐长度由 validKvTokens 生成。
-
-    // ====================== 分块常量 ======================
-    const uint16_t ROWS_PER_GROUP = 32;
-    const uint16_t GROUP_COUNT = alignedKvTokens32 / ROWS_PER_GROUP;
-    const uint16_t GROUP_COUNT_ALIGN_64 = alignedKvTokens64 / ROWS_PER_GROUP;
-    const uint16_t ROW_SUB_LOOP = 4;
-    const uint16_t ITER_PER_GROUP = ROWS_PER_GROUP / ROW_SUB_LOOP;
-
-    RegTensor<float> src0, src1, src2, src3, src4, src5, src6, src7;
-    RegTensor<float> src_n0, src_n1, src_n2, src_n3, src_n4, src_n5, src_n6, src_n7;
-    RegTensor<float> vreg_min;
-    RegTensor<float> vreg_chunk0;
-    RegTensor<float> vreg_thresh;
-
-    RegTensor<float> curr_group_max, next_group_max, global_group_max;
-    RegTensor<bfloat16_t> src_bf16_0, src_bf16_1, src_bf16_2, src_bf16_3;
-    RegTensor<float4_e2m1x2_t> quant_0, quant_1, quant_2, quant_3;
-
-    MaskReg group_hasvalid;
-
-    __ubuf__ float* src_ub0 = scoreUb;
-    __ubuf__ float* src_ub1 = src_ub0 + VEC1_ROWS;
-    __ubuf__ float* src_ub2 = src_ub0 + VEC1_ROWS * 2;
-    __ubuf__ float* src_ub3 = src_ub0 + VEC1_ROWS * 3;
-
-    MaskReg preg_135, preg_all_16bit, preg_all_8bit;
-    MaskReg preg_compare0, preg_compare1, preg_compare2, preg_compare3;
-    preg_135 = CreateMask<float, MaskPattern::ALL>();
-    preg_all_16bit = CreateMask<uint16_t, MaskPattern::ALL>();
-    preg_all_8bit = CreateMask<uint8_t, MaskPattern::ALL>();
-
-    Duplicate(vreg_min, INVALID_GROUP_EXPONENT);
-
-    // 填充不对齐的kv列为最小值
-    if (validKvTokens < ChunkN) {
-        for (uint16_t i = validKvTokens; i < ChunkN; ++i) {
-            StoreAlign<float, Reg::StoreDist::DIST_NORM_B32>(scoreUb + i * VEC1_ROWS, vreg_min, preg_135);
-        }
-        LocalMemBar<AscendC::Reg::MemType::VEC_STORE, AscendC::Reg::MemType::VEC_LOAD>();
-    }
-
-    // 处理mask
-    if constexpr (HasMask) {
-        Arange(vreg_chunk0, (float)causalMaskLine);
-        Duplicate(vreg_thresh, 0.0f);
-        for (uint16_t iter_n = 0; iter_n < uint16_t(ChunkN / 4); ++iter_n) {
-            LoadAlign(src0, src_ub0 + iter_n * VEC1_ROWS * 4);
-            LoadAlign(src1, src_ub1 + iter_n * VEC1_ROWS * 4);
-            LoadAlign(src2, src_ub2 + iter_n * VEC1_ROWS * 4);
-            LoadAlign(src3, src_ub3 + iter_n * VEC1_ROWS * 4);
-            Compare<float, CMPMODE::GE>(preg_compare0, vreg_chunk0, vreg_thresh, preg_135);
-            Adds(vreg_thresh, vreg_thresh, 1.0f, preg_135);
-            Compare<float, CMPMODE::GE>(preg_compare1, vreg_chunk0, vreg_thresh, preg_135);
-            Adds(vreg_thresh, vreg_thresh, 1.0f, preg_135);
-            Compare<float, CMPMODE::GE>(preg_compare2, vreg_chunk0, vreg_thresh, preg_135);
-            Adds(vreg_thresh, vreg_thresh, 1.0f, preg_135);
-            Compare<float, CMPMODE::GE>(preg_compare3, vreg_chunk0, vreg_thresh, preg_135);
-            Adds(vreg_thresh, vreg_thresh, 1.0f, preg_135);
-            Select(src0, src0, vreg_min, preg_compare0);
-            Select(src1, src1, vreg_min, preg_compare1);
-            Select(src2, src2, vreg_min, preg_compare2);
-            Select(src3, src3, vreg_min, preg_compare3);
-            StoreAlign<float, Reg::StoreDist::DIST_NORM_B32>(src_ub0 + iter_n * VEC1_ROWS * 4, src0, preg_135);
-            StoreAlign<float, Reg::StoreDist::DIST_NORM_B32>(src_ub1 + iter_n * VEC1_ROWS * 4, src1, preg_135);
-            StoreAlign<float, Reg::StoreDist::DIST_NORM_B32>(src_ub2 + iter_n * VEC1_ROWS * 4, src2, preg_135);
-            StoreAlign<float, Reg::StoreDist::DIST_NORM_B32>(src_ub3 + iter_n * VEC1_ROWS * 4, src3, preg_135);
-        }
-        LocalMemBar<AscendC::Reg::MemType::VEC_STORE, AscendC::Reg::MemType::VEC_LOAD>();
-    }
-
-    if constexpr (ResetGroupMax) {
-        Duplicate(global_group_max, INVALID_GROUP_EXPONENT);
-    } else {
-        LoadAlign(global_group_max, globalMaxUb);
-    }
-
-    // 计算第一个32行形成的组的最大值
-    Duplicate(curr_group_max, INVALID_GROUP_EXPONENT);
-    for (uint16_t iter_n = 0; iter_n < ITER_PER_GROUP; ++iter_n) {
-        LoadAlign(src0, src_ub0 + iter_n * VEC1_ROWS * 4);
-        LoadAlign(src1, src_ub1 + iter_n * VEC1_ROWS * 4);
-        LoadAlign(src2, src_ub2 + iter_n * VEC1_ROWS * 4);
-        LoadAlign(src3, src_ub3 + iter_n * VEC1_ROWS * 4);
-
-        Max(src0, src0, src1, preg_135);
-        Max(src2, src2, src3, preg_135);
-        Max(curr_group_max, curr_group_max, src0, preg_135);
-        Max(curr_group_max, curr_group_max, src2, preg_135);
-    }
-    Compares<float, CMPMODE::GT>(group_hasvalid, curr_group_max, INVALID_GROUP_EXPONENT,
-                                 preg_135);  // 避免全组都是最小值的情况
-
-    if constexpr (!ScorePreScaled) {
-        Muls(curr_group_max, curr_group_max, scoreScale, preg_135);  // 乘以scale
-    }
-    Muls(curr_group_max, curr_group_max, MXFP4_INV_LN2, preg_135);  // 对齐到ln2
-
-    // 基于cx的fp4量化优化
-    // cx= 7.25，k_g = ceil(max_valid(s_g)/ln2 - log2(cx))
-    // CX_QUANT: u_g=exp(s_g-k_g*ln2); only CX_DELTA_QUANT applies delta=1.5.
-    if constexpr (QUANT_SCHEMA != QuantSchema::OCP_QUANT) {
-        Adds(curr_group_max, curr_group_max,
-             QUANT_SCHEMA == QuantSchema::CX_DELTA_QUANT ? MXFP4_NEG_LOG2_CX_DELTA : MXFP4_NEG_LOG2_CX, preg_135);
-        Truncate<float, RoundMode::CAST_CEIL>(curr_group_max, curr_group_max, preg_135);
-    } else {
-        // 标准fp4量化
-        // k_g = floor(max_valid(s_g) / ln2)
-        // u_g = exp(s_g - (k_g-2)*ln2)
-        Truncate<float, RoundMode::CAST_FLOOR>(curr_group_max, curr_group_max, preg_135);
-    }
-    // 使用MERGING模式，避免清零
-    Max<float, MaskMergeMode::MERGING>(global_group_max, global_group_max, curr_group_max, group_hasvalid);
-    StoreDnGroupExponent<TaskN, HasMask>(groupMaxUb, curr_group_max, vreg_min, group_hasvalid, preg_135);
-
-    if constexpr (QUANT_SCHEMA != QuantSchema::OCP_QUANT) {
-        Muls(curr_group_max, curr_group_max, MXFP4_LN2, preg_135);  // k_g*ln2
-        if constexpr (QUANT_SCHEMA == QuantSchema::CX_DELTA_QUANT) {
-            Adds(curr_group_max, curr_group_max, MXFP4_NEG_LN_DELTA, preg_135);  // k_g*ln2 - ln(delta)
-        }
-    } else {
-        Adds(curr_group_max, curr_group_max, MXFP4_NEG_TWO_VALUE, preg_135);  // -2
-        Muls(curr_group_max, curr_group_max, MXFP4_LN2, preg_135);
-    }
-
-    __ubuf__ float* nextMaxPtr = src_ub0 + ROWS_PER_GROUP * VEC1_ROWS;
-    for (uint16_t i = 0; i < GROUP_COUNT - 1; ++i) {  // 最后一组单独处理，不需要预取
-        Duplicate(next_group_max, INVALID_GROUP_EXPONENT);
-        // 每次处理 8 行，8*64 = 512个元素，512*0.5B = 256B，一个reg的大小
-        RegTensor<float> evenRef, oddRef;
-        MaskReg evenValid, oddValid;
-        DeInterleave(evenRef, oddRef, curr_group_max, curr_group_max);
-        MaskDeInterleave<float>(evenValid, oddValid, group_hasvalid, group_hasvalid);
-        for (uint16_t j = 0; j < ROWS_PER_GROUP / 8; ++j) {
-            // 加载下一个行max
-            LoadAlign<float, PostLiteral::POST_MODE_UPDATE>(src_n0, nextMaxPtr, VEC1_ROWS);
-            LoadAlign<float, PostLiteral::POST_MODE_UPDATE>(src_n1, nextMaxPtr, VEC1_ROWS);
-            LoadAlign<float, PostLiteral::POST_MODE_UPDATE>(src_n2, nextMaxPtr, VEC1_ROWS);
-            LoadAlign<float, PostLiteral::POST_MODE_UPDATE>(src_n3, nextMaxPtr, VEC1_ROWS);
-            LoadAlign<float, PostLiteral::POST_MODE_UPDATE>(src_n4, nextMaxPtr, VEC1_ROWS);
-            LoadAlign<float, PostLiteral::POST_MODE_UPDATE>(src_n5, nextMaxPtr, VEC1_ROWS);
-            LoadAlign<float, PostLiteral::POST_MODE_UPDATE>(src_n6, nextMaxPtr, VEC1_ROWS);
-            LoadAlign<float, PostLiteral::POST_MODE_UPDATE>(src_n7, nextMaxPtr, VEC1_ROWS);
-
-            Max(src_n0, src_n0, src_n1, preg_135);
-            Max(src_n2, src_n2, src_n3, preg_135);
-            Max(src_n4, src_n4, src_n5, preg_135);
-            Max(src_n6, src_n6, src_n7, preg_135);
-            Max(src_n0, src_n0, src_n2, preg_135);
-            Max(src_n4, src_n4, src_n6, preg_135);
-            Max(next_group_max, next_group_max, src_n0, preg_135);
-            Max(next_group_max, next_group_max, src_n4, preg_135);
-
-            // 计算当前块：sub + exp
-            __ubuf__ float* blockScore = src_ub0 + (i * ROWS_PER_GROUP + j * 8) * VEC1_ROWS;
-            LoadAlign<float, LoadDist::DIST_DINTLV_B32>(src0, src1, blockScore);
-            LoadAlign<float, LoadDist::DIST_DINTLV_B32>(src2, src3, blockScore + 2 * VEC1_ROWS);
-            LoadAlign<float, LoadDist::DIST_DINTLV_B32>(src4, src5, blockScore + 4 * VEC1_ROWS);
-            LoadAlign<float, LoadDist::DIST_DINTLV_B32>(src6, src7, blockScore + 6 * VEC1_ROWS);
-
-            if constexpr (!ScorePreScaled) {
-                Muls(src0, src0, scoreScale, evenValid);
-                Muls(src1, src1, scoreScale, oddValid);
-                Muls(src2, src2, scoreScale, evenValid);
-                Muls(src3, src3, scoreScale, oddValid);
-                Muls(src4, src4, scoreScale, evenValid);
-                Muls(src5, src5, scoreScale, oddValid);
-                Muls(src6, src6, scoreScale, evenValid);
-                Muls(src7, src7, scoreScale, oddValid);
-            }
-            AscendC::Reg::ExpSub(src0, src0, evenRef, evenValid);
-            AscendC::Reg::ExpSub(src1, src1, oddRef, oddValid);
-            AscendC::Reg::ExpSub(src2, src2, evenRef, evenValid);
-            AscendC::Reg::ExpSub(src3, src3, oddRef, oddValid);
-            AscendC::Reg::ExpSub(src4, src4, evenRef, evenValid);
-            AscendC::Reg::ExpSub(src5, src5, oddRef, oddValid);
-            AscendC::Reg::ExpSub(src6, src6, evenRef, evenValid);
-            AscendC::Reg::ExpSub(src7, src7, oddRef, oddValid);
-            // 压缩4bit， 先转成 bf16
-            Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(src_bf16_0, src0, preg_135);
-            Cast<bfloat16_t, float, MXFP4_CAST_ONE>(src_bf16_1, src1, preg_135);
-            Or(reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_0), reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_0),
-               reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_1), preg_all_16bit);
-            Cast<float4_e2m1x2_t, bfloat16_t, MXFP4_CAST_ZERO>(quant_0, src_bf16_0, preg_all_16bit);
-
-            Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(src_bf16_2, src2, preg_135);
-            Cast<bfloat16_t, float, MXFP4_CAST_ONE>(src_bf16_3, src3, preg_135);
-            Or(reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_2), reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_2),
-               reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_3), preg_all_16bit);
-            Cast<float4_e2m1x2_t, bfloat16_t, MXFP4_CAST_ZERO>(quant_1, src_bf16_2, preg_all_16bit);
-
-            Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(src_bf16_0, src4, preg_135);
-            Cast<bfloat16_t, float, MXFP4_CAST_ONE>(src_bf16_1, src5, preg_135);
-            Or(reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_0), reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_0),
-               reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_1), preg_all_16bit);
-            Cast<float4_e2m1x2_t, bfloat16_t, MXFP4_CAST_ZERO>(quant_2, src_bf16_0, preg_all_16bit);
-
-            Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(src_bf16_2, src6, preg_135);
-            Cast<bfloat16_t, float, MXFP4_CAST_ONE>(src_bf16_3, src7, preg_135);
-            Or(reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_2), reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_2),
-               reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_3), preg_all_16bit);
-            Cast<float4_e2m1x2_t, bfloat16_t, MXFP4_CAST_ZERO>(quant_3, src_bf16_2, preg_all_16bit);
-
-            // Each FP4 cast writes one packed byte per 32-bit lane. Two fixed
-            // deinterleave stages compact the four Q64 column pairs into 256B.
-            DeInterleave(
-                reinterpret_cast<RegTensor<uint16_t>&>(quant_0), reinterpret_cast<RegTensor<uint16_t>&>(quant_1),
-                reinterpret_cast<RegTensor<uint16_t>&>(quant_0), reinterpret_cast<RegTensor<uint16_t>&>(quant_1));
-            DeInterleave(
-                reinterpret_cast<RegTensor<uint16_t>&>(quant_2), reinterpret_cast<RegTensor<uint16_t>&>(quant_3),
-                reinterpret_cast<RegTensor<uint16_t>&>(quant_2), reinterpret_cast<RegTensor<uint16_t>&>(quant_3));
-            DeInterleave(reinterpret_cast<RegTensor<uint8_t>&>(quant_0), reinterpret_cast<RegTensor<uint8_t>&>(quant_2),
-                         reinterpret_cast<RegTensor<uint8_t>&>(quant_0),
-                         reinterpret_cast<RegTensor<uint8_t>&>(quant_2));
-
-            StoreAlign(packedPUb + i * ROWS_PER_GROUP * 32 + j * 8 * 32, reinterpret_cast<RegTensor<uint8_t>&>(quant_0),
-                       preg_all_8bit);
-        }
-
-        Compares<float, CMPMODE::GT>(group_hasvalid, next_group_max, INVALID_GROUP_EXPONENT,
-                                     preg_135);  // 避免全组都是最小值的情况
-
-        if constexpr (!ScorePreScaled) {
-            Muls(next_group_max, next_group_max, scoreScale, preg_135);  // 乘以scale
-        }
-        Muls(next_group_max, next_group_max, MXFP4_INV_LN2, preg_135);
-        if constexpr (QUANT_SCHEMA != QuantSchema::OCP_QUANT) {
-            Adds(next_group_max, next_group_max,
-                 QUANT_SCHEMA == QuantSchema::CX_DELTA_QUANT ? MXFP4_NEG_LOG2_CX_DELTA : MXFP4_NEG_LOG2_CX, preg_135);
-            Truncate<float, RoundMode::CAST_CEIL>(next_group_max, next_group_max, preg_135);
-        } else {
-            Truncate<float, RoundMode::CAST_FLOOR>(next_group_max, next_group_max, preg_135);
-        }
-        Max<float, MaskMergeMode::MERGING>(global_group_max, global_group_max, next_group_max, group_hasvalid);
-        StoreDnGroupExponent<TaskN, HasMask>(groupMaxUb + (i + 1) * VEC1_ROWS, next_group_max, vreg_min, group_hasvalid,
-                                             preg_135);
-
-        if constexpr (QUANT_SCHEMA != QuantSchema::OCP_QUANT) {
-            if constexpr (QUANT_SCHEMA == QuantSchema::CX_DELTA_QUANT) {
-                Muls(next_group_max, next_group_max, MXFP4_LN2, preg_135);
-                Adds(curr_group_max, next_group_max, MXFP4_NEG_LN_DELTA, preg_135);
-            } else {
-                Muls(curr_group_max, next_group_max, MXFP4_LN2, preg_135);
-            }
-        } else {
-            Adds(next_group_max, next_group_max, MXFP4_NEG_TWO_VALUE, preg_135);
-            Muls(curr_group_max, next_group_max, MXFP4_LN2, preg_135);
-        }
-    }
-
-    // 处理最后一组
-    {
-        // 计算当前块：sub + exp
-        uint16_t i = GROUP_COUNT - 1;
-        RegTensor<float> evenRef, oddRef;
-        MaskReg evenValid, oddValid;
-        DeInterleave(evenRef, oddRef, curr_group_max, curr_group_max);
-        MaskDeInterleave<float>(evenValid, oddValid, group_hasvalid, group_hasvalid);
-        for (uint16_t j = 0; j < ROWS_PER_GROUP / 8; ++j) {
-            __ubuf__ float* blockScore = src_ub0 + (i * ROWS_PER_GROUP + j * 8) * VEC1_ROWS;
-            LoadAlign<float, LoadDist::DIST_DINTLV_B32>(src0, src1, blockScore);
-            LoadAlign<float, LoadDist::DIST_DINTLV_B32>(src2, src3, blockScore + 2 * VEC1_ROWS);
-            LoadAlign<float, LoadDist::DIST_DINTLV_B32>(src4, src5, blockScore + 4 * VEC1_ROWS);
-            LoadAlign<float, LoadDist::DIST_DINTLV_B32>(src6, src7, blockScore + 6 * VEC1_ROWS);
-
-            if constexpr (!ScorePreScaled) {
-                Muls(src0, src0, scoreScale, evenValid);
-                Muls(src1, src1, scoreScale, oddValid);
-                Muls(src2, src2, scoreScale, evenValid);
-                Muls(src3, src3, scoreScale, oddValid);
-                Muls(src4, src4, scoreScale, evenValid);
-                Muls(src5, src5, scoreScale, oddValid);
-                Muls(src6, src6, scoreScale, evenValid);
-                Muls(src7, src7, scoreScale, oddValid);
-            }
-            AscendC::Reg::ExpSub(src0, src0, evenRef, evenValid);
-            AscendC::Reg::ExpSub(src1, src1, oddRef, oddValid);
-            AscendC::Reg::ExpSub(src2, src2, evenRef, evenValid);
-            AscendC::Reg::ExpSub(src3, src3, oddRef, oddValid);
-            AscendC::Reg::ExpSub(src4, src4, evenRef, evenValid);
-            AscendC::Reg::ExpSub(src5, src5, oddRef, oddValid);
-            AscendC::Reg::ExpSub(src6, src6, evenRef, evenValid);
-            AscendC::Reg::ExpSub(src7, src7, oddRef, oddValid);
-            // 压缩4bit， 先转成 bf16
-            Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(src_bf16_0, src0, preg_135);
-            Cast<bfloat16_t, float, MXFP4_CAST_ONE>(src_bf16_1, src1, preg_135);
-            Or(reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_0), reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_0),
-               reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_1), preg_all_16bit);
-            Cast<float4_e2m1x2_t, bfloat16_t, MXFP4_CAST_ZERO>(quant_0, src_bf16_0, preg_all_16bit);
-
-            Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(src_bf16_2, src2, preg_135);
-            Cast<bfloat16_t, float, MXFP4_CAST_ONE>(src_bf16_3, src3, preg_135);
-            Or(reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_2), reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_2),
-               reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_3), preg_all_16bit);
-            Cast<float4_e2m1x2_t, bfloat16_t, MXFP4_CAST_ZERO>(quant_1, src_bf16_2, preg_all_16bit);
-
-            Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(src_bf16_0, src4, preg_135);
-            Cast<bfloat16_t, float, MXFP4_CAST_ONE>(src_bf16_1, src5, preg_135);
-            Or(reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_0), reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_0),
-               reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_1), preg_all_16bit);
-            Cast<float4_e2m1x2_t, bfloat16_t, MXFP4_CAST_ZERO>(quant_2, src_bf16_0, preg_all_16bit);
-
-            Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(src_bf16_2, src6, preg_135);
-            Cast<bfloat16_t, float, MXFP4_CAST_ONE>(src_bf16_3, src7, preg_135);
-            Or(reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_2), reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_2),
-               reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_3), preg_all_16bit);
-            Cast<float4_e2m1x2_t, bfloat16_t, MXFP4_CAST_ZERO>(quant_3, src_bf16_2, preg_all_16bit);
-
-            // Each FP4 cast writes one packed byte per 32-bit lane. Two fixed
-            // deinterleave stages compact the four Q64 column pairs into 256B.
-            DeInterleave(
-                reinterpret_cast<RegTensor<uint16_t>&>(quant_0), reinterpret_cast<RegTensor<uint16_t>&>(quant_1),
-                reinterpret_cast<RegTensor<uint16_t>&>(quant_0), reinterpret_cast<RegTensor<uint16_t>&>(quant_1));
-            DeInterleave(
-                reinterpret_cast<RegTensor<uint16_t>&>(quant_2), reinterpret_cast<RegTensor<uint16_t>&>(quant_3),
-                reinterpret_cast<RegTensor<uint16_t>&>(quant_2), reinterpret_cast<RegTensor<uint16_t>&>(quant_3));
-            DeInterleave(reinterpret_cast<RegTensor<uint8_t>&>(quant_0), reinterpret_cast<RegTensor<uint8_t>&>(quant_2),
-                         reinterpret_cast<RegTensor<uint8_t>&>(quant_0),
-                         reinterpret_cast<RegTensor<uint8_t>&>(quant_2));
-
-            StoreAlign(packedPUb + i * ROWS_PER_GROUP * 32 + j * 8 * 32, reinterpret_cast<RegTensor<uint8_t>&>(quant_0),
-                       preg_all_8bit);
-        }
-        StoreAlign<float, Reg::StoreDist::DIST_NORM_B32>(globalMaxUb, global_group_max, preg_135);
-    }
-    for (int i = GROUP_COUNT; i < GROUP_COUNT_ALIGN_64; ++i) {
-        StoreAlign<float, Reg::StoreDist::DIST_NORM_B32>(groupMaxUb + i * VEC1_ROWS, vreg_min, preg_135);
-    }
-}
-
-// ND：S64块在外、Q行四行交错展开，末尾0~3行单独处理；每个AIV至多64个Q行。
-// 当前业务 (ChunkN,TaskN) 为 (128,256) 或 (64,128)；模板要求 ChunkN为64或128倍数且整除TaskN。
-// 输入 scoreUb：[64,ChunkN] FP32；scoreScale 为attention缩放。
-// 输出 packedPUb：完整task的物理布局为 [TaskN/64,64,32] 字节，每行32B对应连续64个KV的打包FP4。
-// 输出 groupMaxUb：[64,TaskN/32] FP32小组指数（非原始score最大值）；两输出指针均指向完整task起点。
-// chunkKvOffset 指定当前chunk在task内的KV偏移，须按64对齐且 chunkKvOffset+ChunkN<=TaskN。
-// 输入/输出 globalMaxUb：[64] FP32累计指数；chunk末尾按Q行批量合并，组首由调用方初始化。
-// validQueryRows为0~64，validKvTokens为0~ChunkN；调用方预清零整个P并将小组指数初始化为无效哨兵。
-// causal可见条件为 queryRow>=causalFirstRow+kvIndex*causalRowStep（HasMask=true）；kvIndex为chunk内索引。
-// causalRowStep为合轴G，causalFirstRow为第一个KV的最早可见本地Q行，可为负数，允许token的G跨M块。
-template <uint32_t ChunkN, uint32_t TaskN, bool HasMask, QuantSchema QUANT_SCHEMA = QuantSchema::CX_DELTA_QUANT,
-          bool ScorePreScaled = false>
-__simd_vf__ inline void SoftmaxQuantizeNdChunkFp32Vf(__ubuf__ uint8_t* packedPUb, __ubuf__ float* groupMaxUb,
-                                                     __ubuf__ float* globalMaxUb, __ubuf__ float* scoreUb,
-                                                     float scoreScale, uint32_t validQueryRows, uint32_t validKvTokens,
-                                                     uint32_t chunkKvOffset, float causalFirstRow, float causalRowStep)
-{
-    static_assert((ChunkN == 64 || ChunkN % 128 == 0) && TaskN % ChunkN == 0,
-                  "ND VF requires S64 or complete S128 storage blocks");
-    constexpr uint32_t GROUPS_PER_TASK = TaskN / QUANT_GROUP_SIZE;
-    const uint16_t alignedRows = static_cast<uint16_t>(validQueryRows / 4 * 4);
     MaskReg all = CreateMask<float, MaskPattern::ALL>();
     MaskReg allHalf = CreateMask<uint16_t, MaskPattern::ALL>();
-    uint32_t n32 = 32, n2 = 2, n1 = 1, bytes32 = 32;
-    MaskReg firstHalf = UpdateMask<float>(n32), secondHalf;
-    MaskReg pairMask = UpdateMask<float>(n2), scalarMask = UpdateMask<float>(n1);
-    MaskReg packedMask = UpdateMask<uint8_t>(bytes32);
-    MaskNot(secondHalf, firstHalf, all);
-    RegTensor<float> invalid, causalRows;
-    RegTensor<int32_t> keyIndices, chunkIndices;
-    RegTensor<uint32_t> pairIndices, storeOffsets;
-    Duplicate(invalid, INVALID_GROUP_EXPONENT);
-    Arange(keyIndices, static_cast<int32_t>(0));
-    Arange(reinterpret_cast<RegTensor<int32_t>&>(storeOffsets), static_cast<int32_t>(0));
-    Mins(pairIndices, storeOffsets, static_cast<uint32_t>(1), all);
-    ShiftLefts(pairIndices, pairIndices, static_cast<int16_t>(5), all);
-    MaskReg validKv;
-    RegTensor<float> score0, first0, second0, exponent0, packedExponent0, maximum0;
-    RegTensor<int32_t> queryIndex0;
-    RegTensor<bfloat16_t> bf0, compactBf0;
-    RegTensor<float4_e2m1x2_t> fp0;
-    RegTensor<uint8_t> compactFp0;
-    MaskReg visible0, groupValid0, expValid0;
-    RegTensor<float> score1, first1, second1, exponent1, packedExponent1, maximum1;
-    RegTensor<int32_t> queryIndex1;
-    RegTensor<bfloat16_t> bf1, compactBf1;
-    RegTensor<float4_e2m1x2_t> fp1;
-    RegTensor<uint8_t> compactFp1;
-    MaskReg visible1, groupValid1, expValid1;
-    RegTensor<float> score2, first2, second2, exponent2, packedExponent2, maximum2;
-    RegTensor<int32_t> queryIndex2;
-    RegTensor<bfloat16_t> bf2, compactBf2;
-    RegTensor<float4_e2m1x2_t> fp2;
-    RegTensor<uint8_t> compactFp2;
-    MaskReg visible2, groupValid2, expValid2;
-    RegTensor<float> score3, first3, second3, exponent3, packedExponent3, maximum3;
-    RegTensor<int32_t> queryIndex3;
-    RegTensor<bfloat16_t> bf3, compactBf3;
-    RegTensor<float4_e2m1x2_t> fp3;
-    RegTensor<uint8_t> compactFp3;
-    MaskReg visible3, groupValid3, expValid3;
-    // One register holds both S32 exponents in their corresponding half.
-    // Exponent conversion and reference construction therefore execute once per S64.
-    for (uint16_t block = 0; block < ChunkN / 64; ++block) {
-        const uint32_t firstToken = block * 64;
-        const uint32_t firstGroup = chunkKvOffset / QUANT_GROUP_SIZE + block * 2;
-        __ubuf__ float* scorePtr = scoreUb + firstToken;
-        __ubuf__ int8_t* packedPtr =
-            reinterpret_cast<__ubuf__ int8_t*>(packedPUb + (chunkKvOffset / 64 + block) * VEC1_ROWS * 32);
-        Adds(chunkIndices, keyIndices, static_cast<int32_t>(firstToken), all);
-        Compares<int32_t, CMPMODE::LT>(validKv, chunkIndices, static_cast<int32_t>(validKvTokens), all);
-        if constexpr (HasMask) {
-            Cast<float, int32_t, MXFP4_CAST_ZERO>(causalRows, chunkIndices, all);
-            Muls(causalRows, causalRows, causalRowStep, all);
-            Adds(causalRows, causalRows, causalFirstRow, all);
-        }
-        for (uint16_t row = 0; row < alignedRows; row += 4) {
-            LoadAlign<float, PostLiteral::POST_MODE_UPDATE>(score0, scorePtr, ChunkN);
-            LoadAlign<float, PostLiteral::POST_MODE_UPDATE>(score1, scorePtr, ChunkN);
-            LoadAlign<float, PostLiteral::POST_MODE_UPDATE>(score2, scorePtr, ChunkN);
-            LoadAlign<float, PostLiteral::POST_MODE_UPDATE>(score3, scorePtr, ChunkN);
-            if constexpr (HasMask) {
-                Duplicate(queryIndex0, static_cast<int32_t>(row + 0));
-                Duplicate(queryIndex1, static_cast<int32_t>(row + 1));
-                Duplicate(queryIndex2, static_cast<int32_t>(row + 2));
-                Duplicate(queryIndex3, static_cast<int32_t>(row + 3));
-                Cast<float, int32_t, MXFP4_CAST_ZERO>(first0, queryIndex0, all);
-                Cast<float, int32_t, MXFP4_CAST_ZERO>(first1, queryIndex1, all);
-                Cast<float, int32_t, MXFP4_CAST_ZERO>(first2, queryIndex2, all);
-                Cast<float, int32_t, MXFP4_CAST_ZERO>(first3, queryIndex3, all);
-                Compare<float, CMPMODE::GE>(visible0, first0, causalRows, all);
-                Compare<float, CMPMODE::GE>(visible1, first1, causalRows, all);
-                Compare<float, CMPMODE::GE>(visible2, first2, causalRows, all);
-                Compare<float, CMPMODE::GE>(visible3, first3, causalRows, all);
-                MaskAnd(visible0, visible0, validKv, all);
-                MaskAnd(visible1, visible1, validKv, all);
-                MaskAnd(visible2, visible2, validKv, all);
-                MaskAnd(visible3, visible3, validKv, all);
-            } else {
-                visible0 = validKv;
-                visible1 = validKv;
-                visible2 = validKv;
-                visible3 = validKv;
-            }
-            if constexpr (!ScorePreScaled) {
-                Muls(score0, score0, scoreScale, all);
-                Muls(score1, score1, scoreScale, all);
-                Muls(score2, score2, scoreScale, all);
-                Muls(score3, score3, scoreScale, all);
-            }
-            Select(score0, score0, invalid, visible0);
-            Select(score1, score1, invalid, visible1);
-            Select(score2, score2, invalid, visible2);
-            Select(score3, score3, invalid, visible3);
-            Reduce<ReduceType::MAX, float, float>(first0, score0, firstHalf);
-            Reduce<ReduceType::MAX, float, float>(first1, score1, firstHalf);
-            Reduce<ReduceType::MAX, float, float>(first2, score2, firstHalf);
-            Reduce<ReduceType::MAX, float, float>(first3, score3, firstHalf);
-            Reduce<ReduceType::MAX, float, float>(second0, score0, secondHalf);
-            Reduce<ReduceType::MAX, float, float>(second1, score1, secondHalf);
-            Reduce<ReduceType::MAX, float, float>(second2, score2, secondHalf);
-            Reduce<ReduceType::MAX, float, float>(second3, score3, secondHalf);
-            Duplicate(first0, first0, all);
-            Duplicate(first1, first1, all);
-            Duplicate(first2, first2, all);
-            Duplicate(first3, first3, all);
-            Duplicate(second0, second0, all);
-            Duplicate(second1, second1, all);
-            Duplicate(second2, second2, all);
-            Duplicate(second3, second3, all);
-            Select(exponent0, first0, second0, firstHalf);
-            Select(exponent1, first1, second1, firstHalf);
-            Select(exponent2, first2, second2, firstHalf);
-            Select(exponent3, first3, second3, firstHalf);
-            Compares<float, CMPMODE::GT>(groupValid0, exponent0, INVALID_GROUP_EXPONENT, all);
-            Compares<float, CMPMODE::GT>(groupValid1, exponent1, INVALID_GROUP_EXPONENT, all);
-            Compares<float, CMPMODE::GT>(groupValid2, exponent2, INVALID_GROUP_EXPONENT, all);
-            Compares<float, CMPMODE::GT>(groupValid3, exponent3, INVALID_GROUP_EXPONENT, all);
-            Muls(exponent0, exponent0, MXFP4_INV_LN2, groupValid0);
-            Muls(exponent1, exponent1, MXFP4_INV_LN2, groupValid1);
-            Muls(exponent2, exponent2, MXFP4_INV_LN2, groupValid2);
-            Muls(exponent3, exponent3, MXFP4_INV_LN2, groupValid3);
-            if constexpr (QUANT_SCHEMA != QuantSchema::OCP_QUANT) {
-                Adds(exponent0, exponent0,
-                     QUANT_SCHEMA == QuantSchema::CX_DELTA_QUANT ? MXFP4_NEG_LOG2_CX_DELTA : MXFP4_NEG_LOG2_CX,
-                     groupValid0);
-                Adds(exponent1, exponent1,
-                     QUANT_SCHEMA == QuantSchema::CX_DELTA_QUANT ? MXFP4_NEG_LOG2_CX_DELTA : MXFP4_NEG_LOG2_CX,
-                     groupValid1);
-                Adds(exponent2, exponent2,
-                     QUANT_SCHEMA == QuantSchema::CX_DELTA_QUANT ? MXFP4_NEG_LOG2_CX_DELTA : MXFP4_NEG_LOG2_CX,
-                     groupValid2);
-                Adds(exponent3, exponent3,
-                     QUANT_SCHEMA == QuantSchema::CX_DELTA_QUANT ? MXFP4_NEG_LOG2_CX_DELTA : MXFP4_NEG_LOG2_CX,
-                     groupValid3);
-                Truncate<float, RoundMode::CAST_CEIL>(exponent0, exponent0, groupValid0);
-                Truncate<float, RoundMode::CAST_CEIL>(exponent1, exponent1, groupValid1);
-                Truncate<float, RoundMode::CAST_CEIL>(exponent2, exponent2, groupValid2);
-                Truncate<float, RoundMode::CAST_CEIL>(exponent3, exponent3, groupValid3);
-            } else {
-                Truncate<float, RoundMode::CAST_FLOOR>(exponent0, exponent0, groupValid0);
-                Truncate<float, RoundMode::CAST_FLOOR>(exponent1, exponent1, groupValid1);
-                Truncate<float, RoundMode::CAST_FLOOR>(exponent2, exponent2, groupValid2);
-                Truncate<float, RoundMode::CAST_FLOOR>(exponent3, exponent3, groupValid3);
-            }
-            Select(exponent0, exponent0, invalid, groupValid0);
-            Select(exponent1, exponent1, invalid, groupValid1);
-            Select(exponent2, exponent2, invalid, groupValid2);
-            Select(exponent3, exponent3, invalid, groupValid3);
-            Gather(packedExponent0, exponent0, pairIndices);
-            Gather(packedExponent1, exponent1, pairIndices);
-            Gather(packedExponent2, exponent2, pairIndices);
-            Gather(packedExponent3, exponent3, pairIndices);
-            Scatter(groupMaxUb + (row + 0) * GROUPS_PER_TASK + firstGroup, packedExponent0, storeOffsets, pairMask);
-            Scatter(groupMaxUb + (row + 1) * GROUPS_PER_TASK + firstGroup, packedExponent1, storeOffsets, pairMask);
-            Scatter(groupMaxUb + (row + 2) * GROUPS_PER_TASK + firstGroup, packedExponent2, storeOffsets, pairMask);
-            Scatter(groupMaxUb + (row + 3) * GROUPS_PER_TASK + firstGroup, packedExponent3, storeOffsets, pairMask);
-
-            if constexpr (QUANT_SCHEMA != QuantSchema::OCP_QUANT) {
-                Muls(exponent0, exponent0, MXFP4_LN2, groupValid0);
-                Muls(exponent1, exponent1, MXFP4_LN2, groupValid1);
-                Muls(exponent2, exponent2, MXFP4_LN2, groupValid2);
-                Muls(exponent3, exponent3, MXFP4_LN2, groupValid3);
-                if constexpr (QUANT_SCHEMA == QuantSchema::CX_DELTA_QUANT) {
-                    Adds(exponent0, exponent0, MXFP4_NEG_LN_DELTA, groupValid0);
-                    Adds(exponent1, exponent1, MXFP4_NEG_LN_DELTA, groupValid1);
-                    Adds(exponent2, exponent2, MXFP4_NEG_LN_DELTA, groupValid2);
-                    Adds(exponent3, exponent3, MXFP4_NEG_LN_DELTA, groupValid3);
-                }
-            } else {
-                Adds(exponent0, exponent0, MXFP4_NEG_TWO_VALUE, groupValid0);
-                Adds(exponent1, exponent1, MXFP4_NEG_TWO_VALUE, groupValid1);
-                Adds(exponent2, exponent2, MXFP4_NEG_TWO_VALUE, groupValid2);
-                Adds(exponent3, exponent3, MXFP4_NEG_TWO_VALUE, groupValid3);
-                Muls(exponent0, exponent0, MXFP4_LN2, groupValid0);
-                Muls(exponent1, exponent1, MXFP4_LN2, groupValid1);
-                Muls(exponent2, exponent2, MXFP4_LN2, groupValid2);
-                Muls(exponent3, exponent3, MXFP4_LN2, groupValid3);
-            }
-            MaskAnd(expValid0, groupValid0, visible0, all);
-            MaskAnd(expValid1, groupValid1, visible1, all);
-            MaskAnd(expValid2, groupValid2, visible2, all);
-            MaskAnd(expValid3, groupValid3, visible3, all);
-            AscendC::Reg::ExpSub(score0, score0, exponent0, expValid0);
-            AscendC::Reg::ExpSub(score1, score1, exponent1, expValid1);
-            AscendC::Reg::ExpSub(score2, score2, exponent2, expValid2);
-            AscendC::Reg::ExpSub(score3, score3, exponent3, expValid3);
-            Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(bf0, score0, all);
-            Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(bf1, score1, all);
-            Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(bf2, score2, all);
-            Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(bf3, score3, all);
-            DeInterleave(compactBf0, bf0, bf0, bf0);
-            DeInterleave(compactBf1, bf1, bf1, bf1);
-            DeInterleave(compactBf2, bf2, bf2, bf2);
-            DeInterleave(compactBf3, bf3, bf3, bf3);
-            Cast<float4_e2m1x2_t, bfloat16_t, MXFP4_CAST_ZERO>(fp0, compactBf0, allHalf);
-            Cast<float4_e2m1x2_t, bfloat16_t, MXFP4_CAST_ZERO>(fp1, compactBf1, allHalf);
-            Cast<float4_e2m1x2_t, bfloat16_t, MXFP4_CAST_ZERO>(fp2, compactBf2, allHalf);
-            Cast<float4_e2m1x2_t, bfloat16_t, MXFP4_CAST_ZERO>(fp3, compactBf3, allHalf);
-            // PACK4 extracts one byte per FP4 32-bit lane; the low 32 lanes write exactly 32B.
-            StoreAlign<int8_t, PostLiteral::POST_MODE_UPDATE, StoreDist::DIST_PACK4_B32>(
-                packedPtr, reinterpret_cast<RegTensor<int8_t>&>(fp0), 32, firstHalf);
-            // PACK4 extracts one byte per FP4 32-bit lane; the low 32 lanes write exactly 32B.
-            StoreAlign<int8_t, PostLiteral::POST_MODE_UPDATE, StoreDist::DIST_PACK4_B32>(
-                packedPtr, reinterpret_cast<RegTensor<int8_t>&>(fp1), 32, firstHalf);
-            // PACK4 extracts one byte per FP4 32-bit lane; the low 32 lanes write exactly 32B.
-            StoreAlign<int8_t, PostLiteral::POST_MODE_UPDATE, StoreDist::DIST_PACK4_B32>(
-                packedPtr, reinterpret_cast<RegTensor<int8_t>&>(fp2), 32, firstHalf);
-            // PACK4 extracts one byte per FP4 32-bit lane; the low 32 lanes write exactly 32B.
-            StoreAlign<int8_t, PostLiteral::POST_MODE_UPDATE, StoreDist::DIST_PACK4_B32>(
-                packedPtr, reinterpret_cast<RegTensor<int8_t>&>(fp3), 32, firstHalf);
-        }
-        for (uint16_t row = alignedRows; row < validQueryRows; ++row) {
-            LoadAlign<float, PostLiteral::POST_MODE_UPDATE>(score0, scorePtr, ChunkN);
-            if constexpr (HasMask) {
-                Duplicate(queryIndex0, static_cast<int32_t>(row + 0));
-                Cast<float, int32_t, MXFP4_CAST_ZERO>(first0, queryIndex0, all);
-                Compare<float, CMPMODE::GE>(visible0, first0, causalRows, all);
-                MaskAnd(visible0, visible0, validKv, all);
-            } else {
-                visible0 = validKv;
-            }
-            if constexpr (!ScorePreScaled) {
-                Muls(score0, score0, scoreScale, all);
-            }
-            Select(score0, score0, invalid, visible0);
-            Reduce<ReduceType::MAX, float, float>(first0, score0, firstHalf);
-            Reduce<ReduceType::MAX, float, float>(second0, score0, secondHalf);
-            Duplicate(first0, first0, all);
-            Duplicate(second0, second0, all);
-            Select(exponent0, first0, second0, firstHalf);
-            Compares<float, CMPMODE::GT>(groupValid0, exponent0, INVALID_GROUP_EXPONENT, all);
-            Muls(exponent0, exponent0, MXFP4_INV_LN2, groupValid0);
-            if constexpr (QUANT_SCHEMA != QuantSchema::OCP_QUANT) {
-                Adds(exponent0, exponent0,
-                     QUANT_SCHEMA == QuantSchema::CX_DELTA_QUANT ? MXFP4_NEG_LOG2_CX_DELTA : MXFP4_NEG_LOG2_CX,
-                     groupValid0);
-                Truncate<float, RoundMode::CAST_CEIL>(exponent0, exponent0, groupValid0);
-            } else {
-                Truncate<float, RoundMode::CAST_FLOOR>(exponent0, exponent0, groupValid0);
-            }
-            Select(exponent0, exponent0, invalid, groupValid0);
-            Gather(packedExponent0, exponent0, pairIndices);
-            Scatter(groupMaxUb + (row + 0) * GROUPS_PER_TASK + firstGroup, packedExponent0, storeOffsets, pairMask);
-
-            if constexpr (QUANT_SCHEMA != QuantSchema::OCP_QUANT) {
-                Muls(exponent0, exponent0, MXFP4_LN2, groupValid0);
-                if constexpr (QUANT_SCHEMA == QuantSchema::CX_DELTA_QUANT) {
-                    Adds(exponent0, exponent0, MXFP4_NEG_LN_DELTA, groupValid0);
-                }
-            } else {
-                Adds(exponent0, exponent0, MXFP4_NEG_TWO_VALUE, groupValid0);
-                Muls(exponent0, exponent0, MXFP4_LN2, groupValid0);
-            }
-            MaskAnd(expValid0, groupValid0, visible0, all);
-            AscendC::Reg::ExpSub(score0, score0, exponent0, expValid0);
-            Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(bf0, score0, all);
-            DeInterleave(compactBf0, bf0, bf0, bf0);
-            Cast<float4_e2m1x2_t, bfloat16_t, MXFP4_CAST_ZERO>(fp0, compactBf0, allHalf);
-            // PACK4 extracts one byte per FP4 32-bit lane; the low 32 lanes write exactly 32B.
-            StoreAlign<int8_t, PostLiteral::POST_MODE_UPDATE, StoreDist::DIST_PACK4_B32>(
-                packedPtr, reinterpret_cast<RegTensor<int8_t>&>(fp0), 32, firstHalf);
-        }
-        LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
+    RegTensor<float> loMax, hiMax, exponent;
+    Reduce<ReduceType::MAX, float, float>(loMax, scores, lower);
+    Reduce<ReduceType::MAX, float, float>(hiMax, scores, upper);
+    Duplicate(loMax, loMax, all);
+    Duplicate(hiMax, hiMax, all);
+    Select(exponent, loMax, hiMax, lower);
+    if constexpr (!ScorePreScaled) {
+        Muls(exponent, exponent, scoreScale, active);
     }
-    // Each lane now represents one Q row. This replaces a reduction and two
-    // scalar UB accesses for every row/S64 pair with one batched merge.
-    RegTensor<uint32_t> rowOffsets;
-    RegTensor<float> rowMaximum, chunkExponent;
-    uint32_t rowCount = validQueryRows;
-    MaskReg validRows = UpdateMask<float>(rowCount);
-    Arange(reinterpret_cast<RegTensor<int32_t>&>(rowOffsets), static_cast<int32_t>(0));
-    Muls(rowOffsets, rowOffsets, static_cast<uint32_t>(GROUPS_PER_TASK), all);
-    LoadAlign(rowMaximum, globalMaxUb);
-    for (uint16_t group = 0; group < ChunkN / QUANT_GROUP_SIZE; ++group) {
-        Gather(chunkExponent, groupMaxUb + chunkKvOffset / QUANT_GROUP_SIZE + group, rowOffsets, validRows);
-        Max<float, MaskMergeMode::MERGING>(rowMaximum, rowMaximum, chunkExponent, validRows);
+    Muls(exponent, exponent, MXFP4_INV_LN2, active);
+    if constexpr (QUANT_SCHEMA != QuantSchema::OCP_QUANT) {
+        Adds(exponent, exponent,
+             QUANT_SCHEMA == QuantSchema::CX_DELTA_QUANT ? MXFP4_NEG_LOG2_CX_DELTA : MXFP4_NEG_LOG2_CX, active);
+        Truncate<float, RoundMode::CAST_CEIL>(exponent, exponent, active);
+    } else {
+        Truncate<float, RoundMode::CAST_FLOOR>(exponent, exponent, active);
     }
-    StoreAlign(globalMaxUb, rowMaximum, all);
+    Gather(rowExponents, exponent, exponentLanes);
+    if constexpr (QUANT_SCHEMA != QuantSchema::OCP_QUANT) {
+        Muls(exponent, exponent, MXFP4_LN2, active);
+        if constexpr (QUANT_SCHEMA == QuantSchema::CX_DELTA_QUANT) {
+            Adds(exponent, exponent, MXFP4_NEG_LN_DELTA, active);
+        }
+    } else {
+        Adds(exponent, exponent, MXFP4_OCP_REFERENCE_EXPONENT_OFFSET, active);
+        Muls(exponent, exponent, MXFP4_LN2, active);
+    }
+    if constexpr (!ScorePreScaled) {
+        Muls(scores, scores, scoreScale, active);
+    }
+    AscendC::Reg::ExpSub(scores, scores, exponent, active);
+    RegTensor<bfloat16_t> bf;
+    RegTensor<float4_e2m1x2_t> fp4;
+    Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(bf, scores, active);
+    Cast<float4_e2m1x2_t, bfloat16_t, MXFP4_CAST_ZERO>(fp4, bf, allHalf);
+    auto& nibbles = reinterpret_cast<RegTensor<uint32_t>&>(fp4);
+    RegTensor<uint32_t> highNibble;
+    Gather(highNibble, nibbles, upperLanes);
+    ShiftLefts(highNibble, highNibble, FP4_NIBBLE_BITS, lower);
+    Or(pairBytes, nibbles, highNibble, lower);
 }
 
-// 截断发生在相对位置计算之后，长序列的绝对 token 下标不会转换为 float。
+// 功能：DN 紧凑小 Q（每 AIV 1–4 个有效行、Q16 步长、全可见）的沿 KV 向量化 Softmax 与 MXFP4 量化 VF 核函数。
+// 输入：scoreUb 为 Q16 步长紧凑 score；globalMaxUb 为历史运行时最大指数；scoreScale 为缩放系数；
+//       validRows 为当前 AIV 有效 Q 行数（1–4）；模板参数 SecondPair 指示是否存在第 3–4 行。
+// 输出：packedPUb 写入打包 FP4 概率；groupMaxUb 写入各 S32 分组指数；globalMaxUb 更新为最新运行时最大值。
+template <uint32_t ChunkN, QuantSchema QUANT_SCHEMA, bool ScorePreScaled, bool SecondPair>
+__simd_vf__ inline void SoftmaxDnSmallRowsVf(__ubuf__ uint8_t* packedPUb, __ubuf__ float* groupMaxUb,
+                                             __ubuf__ float* globalMaxUb, __ubuf__ float* scoreUb, float scoreScale,
+                                             uint32_t validRows)
+{
+    MaskReg all = CreateMask<float, MaskPattern::ALL>();
+    uint32_t half = QUANT_GROUP_SIZE, pairRows = DN_SMALL_ROW_PAIR_ROWS, rowCount = validRows;
+    MaskReg lower = UpdateMask<float>(half), upper;
+    MaskNot(upper, lower, all);
+    MaskReg firstTwo = UpdateMask<float>(pairRows);
+    MaskReg liveRows = UpdateMask<float>(rowCount);
+    uint32_t firstCount = validRows == 1 ? QUANT_GROUP_SIZE : DN_SMALL_ROW_PAIR_ROWS * QUANT_GROUP_SIZE;
+    uint32_t secondCount =
+        validRows == BaseApi::DN_COMPACT_ROWS_PER_AIV ? DN_SMALL_ROW_PAIR_ROWS * QUANT_GROUP_SIZE : QUANT_GROUP_SIZE;
+    MaskReg active01 = UpdateMask<float>(firstCount);
+    MaskReg active23 = UpdateMask<float>(secondCount);
+
+    RegTensor<uint32_t> lanes, keys, row, scoreOffsets, upperLanes, exponentLanes, packedOffsets, bits;
+    Arange(reinterpret_cast<RegTensor<int32_t>&>(lanes), 0);
+    Duplicate(bits, static_cast<uint32_t>(QUANT_GROUP_SIZE - 1));
+    And(keys, lanes, bits, all);
+    ShiftRights(row, lanes, QUANT_GROUP_LANE_SHIFT, all);
+    // 将 32 个 key 上的两行直接收集到寄存器的低半区与高半区。
+    Muls(scoreOffsets, keys, BaseApi::DN_COMPACT_SCORE_STRIDE, all);
+    Add(scoreOffsets, scoreOffsets, row, all);
+    Adds(upperLanes, keys, static_cast<uint32_t>(QUANT_GROUP_SIZE), all);
+    Duplicate(bits, static_cast<uint32_t>(1));
+    And(exponentLanes, lanes, bits, all);
+    ShiftLefts(exponentLanes, exponentLanes, QUANT_GROUP_LANE_SHIFT, all);  // 通道偏移 0,32,0,32
+    Muls(packedOffsets, keys, DN_PACKED_WORD_STRIDE, all);
+
+    RegTensor<float> runningMax;
+    LoadAlign(runningMax, globalMaxUb);
+    for (uint16_t group = 0; group < ChunkN / QUANT_GROUP_SIZE; ++group) {
+        const uint32_t firstKey = group * QUANT_GROUP_SIZE;
+        __ubuf__ float* groupScores = scoreUb + firstKey * BaseApi::DN_COMPACT_SCORE_STRIDE;
+        RegTensor<float> scores01;
+        Gather(scores01, groupScores, scoreOffsets, active01);
+        RegTensor<uint32_t> packed;
+        RegTensor<float> exponents;
+        QuantizeDnRowPair<QUANT_SCHEMA, ScorePreScaled>(scores01, scoreScale, upperLanes, exponentLanes, active01,
+                                                        lower, upper, exponents, packed);
+        if constexpr (SecondPair) {
+            RegTensor<float> scores23;
+            Gather(scores23, groupScores + DN_SMALL_ROW_PAIR_ROWS, scoreOffsets, active23);
+            RegTensor<uint32_t> secondByte;
+            RegTensor<float> secondExponents;
+            QuantizeDnRowPair<QUANT_SCHEMA, ScorePreScaled>(scores23, scoreScale, upperLanes, exponentLanes, active23,
+                                                            lower, upper, secondExponents, secondByte);
+            Select(exponents, exponents, secondExponents, firstTwo);
+            ShiftLefts(secondByte, secondByte, PACKED_BYTE_BITS, lower);
+            Or(packed, packed, secondByte, lower);
+        }
+        StoreAlign(groupMaxUb + group * VEC1_ROWS, exponents, liveRows);
+        Max(runningMax, runningMax, exponents, liveRows);
+        Scatter(reinterpret_cast<__ubuf__ uint32_t*>(packedPUb) + firstKey * DN_PACKED_WORD_STRIDE, packed,
+                packedOffsets, lower);
+    }
+    StoreAlign(globalMaxUb, runningMax, liveRows);
+}
+
+// 功能：带掩码/尾块的 DN 路径下，筛选有效分组、计算分组指数、更新历史最大值并生成偶/奇通道参考值与有效掩码。
+// 输入：exponent 为分组最大 score；history 为历史最大指数；scale 为缩放系数；invalid 为无效哨兵值；all 为全激活掩码。
+// 输出：history 与 groupExp 更新；even/odd 输出偶/奇参考值；evenValid/oddValid 输出偶/奇有效通道掩码。
+template <uint32_t TaskN, bool HasMask, QuantSchema QUANT_SCHEMA, bool ScorePreScaled>
+__simd_callee__ inline void PrepareDnMaskedReferences(RegTensor<float>& exponent, RegTensor<float>& history,
+                                                      RegTensor<float>& even, RegTensor<float>& odd, MaskReg& evenValid,
+                                                      MaskReg& oddValid, __ubuf__ float* groupExp, float scale,
+                                                      RegTensor<float>& invalid, MaskReg& all)
+{
+    MaskReg groupHasValid;
+    Compares<float, CMPMODE::GT>(groupHasValid, exponent, INVALID_GROUP_EXPONENT, all);
+    GetDnGroupExponent<QUANT_SCHEMA, ScorePreScaled>(exponent, scale, all);
+    Max<float, MaskMergeMode::MERGING>(history, history, exponent, groupHasValid);
+    StoreDnGroupExponent<TaskN, HasMask>(groupExp, exponent, invalid, groupHasValid, all);
+    GetDnReferences<QUANT_SCHEMA>(exponent, even, odd, all);
+    MaskDeInterleave<float>(evenValid, oddValid, groupHasValid, groupHasValid);
+}
+
+// 功能：带掩码/尾块的 DN 路径下，按有效通道掩码对相邻 2 列 score 执行缩放、ExpSub 与 FP4 打包写回（无效通道清零）。
+// 输入：scores 为偶/奇列起始地址；evenRef/oddRef 为参考值；scale 为缩放系数；
+//       evenValid/oddValid 为偶/奇有效掩码；all/halves 为全激活与半宽掩码。
+// 输出：scores 与 probability 按步进更新；probability 写出 2 列打包 FP4 概率字节。
+template <bool ScorePreScaled>
+__simd_callee__ inline void QuantizeDnMaskedPair(__ubuf__ float*& scores, __ubuf__ int8_t*& probability,
+                                                 RegTensor<float>& evenRef, RegTensor<float>& oddRef, float scale,
+                                                 MaskReg& evenValid, MaskReg& oddValid, MaskReg& all, MaskReg& halves)
+{
+    RegTensor<float> even, odd;
+    RegTensor<bfloat16_t> pair;
+    RegTensor<float4_e2m1x2_t> quantized;
+    LoadAlign<float, PostLiteral::POST_MODE_UPDATE, LoadDist::DIST_DINTLV_B32>(even, odd, scores,
+                                                                               DN_COLUMNS_PER_PAIR * VEC1_ROWS);
+    if constexpr (!ScorePreScaled) {
+        Muls(even, even, scale, evenValid);
+        Muls(odd, odd, scale, oddValid);
+    }
+    AscendC::Reg::ExpSub(even, even, evenRef, evenValid);
+    AscendC::Reg::ExpSub(odd, odd, oddRef, oddValid);
+    // 首次转换会同时清零非激活奇数通道与预留给合并的偶数通道。
+    Cast<bfloat16_t, float, MXFP4_CAST_ONE>(pair, odd, oddValid);
+    Cast<bfloat16_t, float, DN_MERGE_EVEN>(pair, even, evenValid);
+    Cast<float4_e2m1x2_t, bfloat16_t, MXFP4_CAST_ZERO>(quantized, pair, halves);
+    StoreAlign<int8_t, PostLiteral::POST_MODE_UPDATE, StoreDist::DIST_PACK4_B32>(
+        probability, reinterpret_cast<RegTensor<int8_t>&>(quantized), VEC1_ROWS, all);
+}
+
+// 功能：带掩码/尾块的 DN 路径下，完成单个 S32 分组的参考值准备、历史最大值更新及 32 列概率量化。
+// 输入：scores 为该组 score 起始地址；exponent 为该组最大 score；history 为历史最大指数；
+//       scale 为缩放系数；invalid 为无效哨兵值；all/halves 为全激活与半宽掩码。
+// 输出：probability 写出该组 FP4 概率；groupExp 写入分组指数；history 原地更新。
+template <uint32_t TaskN, bool HasMask, QuantSchema QUANT_SCHEMA, bool ScorePreScaled>
+__simd_callee__ inline void QuantizeDnMaskedS32(__ubuf__ float* scores, __ubuf__ int8_t* probability,
+                                                __ubuf__ float* groupExp, RegTensor<float>& exponent,
+                                                RegTensor<float>& history, float scale, RegTensor<float>& invalid,
+                                                MaskReg& all, MaskReg& halves)
+{
+    RegTensor<float> evenRef, oddRef;
+    MaskReg evenValid, oddValid;
+    PrepareDnMaskedReferences<TaskN, HasMask, QUANT_SCHEMA, ScorePreScaled>(
+        exponent, history, evenRef, oddRef, evenValid, oddValid, groupExp, scale, invalid, all);
+    for (uint16_t step = 0; step < QUANT_GROUP_SIZE / DN_REDUCE_COLUMNS_PER_STEP; ++step) {
+        QuantizeDnMaskedPair<ScorePreScaled>(scores, probability, evenRef, oddRef, scale, evenValid, oddValid, all,
+                                             halves);
+        QuantizeDnMaskedPair<ScorePreScaled>(scores, probability, evenRef, oddRef, scale, evenValid, oddValid, all,
+                                             halves);
+    }
+}
+
+// 功能：对 DN 布局中的单列 KV（64 行）施加因果掩码，将不可见位置的 score 原地替换为无效哨兵值，并递增列索引。
+// 输入：scores 为当前 KV 列 UB 地址；lastVisible 为各行最大可见相对列号；key 为当前相对列号；
+//       invalid 为无效哨兵值；all 为全激活掩码。
+// 输出：scores 原地写回掩码后的列数据；key 原地加 1。
+__simd_callee__ inline void MaskDnScoreColumn(__ubuf__ float* scores, RegTensor<float>& lastVisible,
+                                              RegTensor<float>& key, RegTensor<float>& invalid, MaskReg& all)
+{
+    MaskReg visible;
+    RegTensor<float> column;
+    LoadAlign(column, scores);
+    Compare<float, CMPMODE::GE>(visible, lastVisible, key, all);
+    Adds(key, key, 1.0F, all);
+    Select(column, column, invalid, visible);
+    StoreAlign(scores, column, all);
+}
+
+// 功能：DN 带因果掩码或非整块尾部场景（Q64 步长）的 Softmax 与 MXFP4 量化 VF 核函数。
+// 输入：scoreUb 为当前子块 score（会在原地上加因果掩码与尾列填充）；globalMaxUb 为历史最大指数；
+//       scoreScale 为缩放系数；causalMaskLine 为第 0 行最大可见相对列号；validKvTokens 为当前子块有效 KV 数。
+// 输出：packedPUb 写入子块相对位置的打包 FP4 概率；groupMaxUb 写入分组指数；globalMaxUb 更新为最新运行时最大值。
+template <uint32_t ChunkN, uint32_t TaskN, bool HasMask, QuantSchema QUANT_SCHEMA, bool ResetGroupMax,
+          bool ScorePreScaled>
+__simd_vf__ inline void SoftmaxQuantizeDnChunkFp32Vf(__ubuf__ uint8_t* packedPUb, __ubuf__ float* groupMaxUb,
+                                                     __ubuf__ float* globalMaxUb, __ubuf__ float* scoreUb,
+                                                     float scoreScale, int32_t causalMaskLine, uint32_t validKvTokens)
+{
+    static_assert(
+        (ChunkN == DN_HALF_CHUNK_N || ChunkN == DN_FULL_CHUNK_N) && (TaskN == DN_FULL_CHUNK_N || TaskN == WIDE_TASK_N),
+        "DN VF requires S64 or S128 chunks in S128 or S256 tasks");
+    constexpr uint32_t scoreGroupElements = QUANT_GROUP_SIZE * VEC1_ROWS;
+    constexpr uint32_t probabilityGroupBytes = scoreGroupElements / BaseApi::MXFP4_VALUES_PER_BYTE;
+    const uint32_t groupCount = (validKvTokens + QUANT_GROUP_SIZE - 1) / QUANT_GROUP_SIZE;
+    const uint32_t paddedKeys = groupCount * QUANT_GROUP_SIZE;
+    MaskReg all = CreateMask<float, MaskPattern::ALL>();
+    MaskReg halves = CreateMask<uint16_t, MaskPattern::ALL>();
+    RegTensor<float> invalid, history, max0, max1, max2, max3;
+    Duplicate(invalid, INVALID_GROUP_EXPONENT);
+    if constexpr (HasMask) {
+        // 对第 0 行可见的前缀列已经具有正确 score。
+        uint32_t keyIndex = static_cast<uint32_t>(causalMaskLine < 0 ? 0 : causalMaskLine + 1);
+        RegTensor<float> lastVisible, key;
+        Arange(lastVisible, static_cast<float>(causalMaskLine));
+        Duplicate(key, static_cast<float>(keyIndex));
+        for (; keyIndex + DN_REDUCE_COLUMNS_PER_STEP <= validKvTokens; keyIndex += DN_REDUCE_COLUMNS_PER_STEP) {
+            auto* column = scoreUb + keyIndex * VEC1_ROWS;
+            MaskDnScoreColumn(column, lastVisible, key, invalid, all);
+            MaskDnScoreColumn(column + VEC1_ROWS, lastVisible, key, invalid, all);
+            MaskDnScoreColumn(column + 2 * VEC1_ROWS, lastVisible, key, invalid, all);
+            MaskDnScoreColumn(column + 3 * VEC1_ROWS, lastVisible, key, invalid, all);
+        }
+        for (; keyIndex < validKvTokens; ++keyIndex) {
+            MaskDnScoreColumn(scoreUb + keyIndex * VEC1_ROWS, lastVisible, key, invalid, all);
+        }
+    }
+    for (uint32_t key = validKvTokens; key < paddedKeys; ++key) {
+        StoreAlign(scoreUb + key * VEC1_ROWS, invalid, all);
+    }
+    LocalMemBar<AscendC::Reg::MemType::VEC_STORE, AscendC::Reg::MemType::VEC_LOAD>();
+
+    if constexpr (ResetGroupMax) {
+        Duplicate(history, INVALID_GROUP_EXPONENT);
+    } else {
+        LoadAlign(history, globalMaxUb);
+    }
+    auto* src0 = scoreUb;
+    auto* src1 = scoreUb + scoreGroupElements;
+    auto* src2 = scoreUb + 2 * scoreGroupElements;
+    auto* src3 = scoreUb + 3 * scoreGroupElements;
+    Duplicate(max0, INVALID_GROUP_EXPONENT);
+    Duplicate(max1, INVALID_GROUP_EXPONENT);
+    if constexpr (ChunkN == DN_FULL_CHUNK_N) {
+        Duplicate(max2, INVALID_GROUP_EXPONENT);
+        Duplicate(max3, INVALID_GROUP_EXPONENT);
+    }
+    for (uint16_t step = 0; step < QUANT_GROUP_SIZE / DN_REDUCE_COLUMNS_PER_STEP; ++step) {
+        MaxDnFour(src0, max0, all);
+        if (groupCount > 1) {
+            MaxDnFour(src1, max1, all);
+        }
+        if constexpr (ChunkN == DN_FULL_CHUNK_N) {
+            if (groupCount > 2) {
+                MaxDnFour(src2, max2, all);
+            }
+            if (groupCount > 3) {
+                MaxDnFour(src3, max3, all);
+            }
+        }
+    }
+    auto* probability = reinterpret_cast<__ubuf__ int8_t*>(packedPUb);
+    QuantizeDnMaskedS32<TaskN, HasMask, QUANT_SCHEMA, ScorePreScaled>(scoreUb, probability, groupMaxUb, max0, history,
+                                                                      scoreScale, invalid, all, halves);
+    if (groupCount > 1) {
+        QuantizeDnMaskedS32<TaskN, HasMask, QUANT_SCHEMA, ScorePreScaled>(
+            scoreUb + scoreGroupElements, probability + probabilityGroupBytes, groupMaxUb + VEC1_ROWS, max1, history,
+            scoreScale, invalid, all, halves);
+    }
+    if constexpr (ChunkN == DN_FULL_CHUNK_N) {
+        if (groupCount > 2) {
+            QuantizeDnMaskedS32<TaskN, HasMask, QUANT_SCHEMA, ScorePreScaled>(
+                scoreUb + 2 * scoreGroupElements, probability + 2 * probabilityGroupBytes, groupMaxUb + 2 * VEC1_ROWS,
+                max2, history, scoreScale, invalid, all, halves);
+        }
+        if (groupCount > 3) {
+            QuantizeDnMaskedS32<TaskN, HasMask, QUANT_SCHEMA, ScorePreScaled>(
+                scoreUb + 3 * scoreGroupElements, probability + 3 * probabilityGroupBytes, groupMaxUb + 3 * VEC1_ROWS,
+                max3, history, scoreScale, invalid, all, halves);
+        }
+    }
+    // 即使尾块仅使用一个分组，S64 搬运仍会读取两个 scale 分组。
+    if (groupCount % (DN_HALF_CHUNK_N / QUANT_GROUP_SIZE) != 0) {
+        StoreAlign(groupMaxUb + groupCount * VEC1_ROWS, invalid, all);
+    }
+    StoreAlign(globalMaxUb, history, all);
+}
+
+// 功能：计算 ND 因果掩码下子块第 0 个 KV 在当前 AIV 中首次可见的相对查询行号（截断在相对计算后，避免长序列转 float
+// 失真）。 输入：params 包含当前子块 kvStart、causalOffset、qGroupSize 与 qGs1Start。
+// 输出：返回截断后的相对首可见行号（float）。
 template <uint32_t ChunkN>
 __aicore__ inline float GetCausalFirstVisibleRow(const SoftmaxFp32Mxfp4Params& params)
 {
@@ -904,55 +577,297 @@ __aicore__ inline float GetCausalFirstVisibleRow(const SoftmaxFp32Mxfp4Params& p
     return static_cast<float>(firstRow);
 }
 
+enum class NdVisibility { Full, Tail, Causal };
+
+// 功能：生成 ND 布局下单个查询行在 64 个 KV 通道上的可见性掩码（Causal 模式结合因果条件与有效 KV 掩码，其余直接复用
+// validKv）。 输入：validKv 为有效 KV 长度掩码；firstVisibleRow 为各 KV 通道首次可见的相对行号；row 为相对当前 AIV
+// 的行号；all 为全激活掩码。 输出：visible 输出该行的最终可见通道掩码。
+template <NdVisibility Visibility>
+__simd_callee__ inline void NdRowMask(MaskReg& visible, MaskReg& validKv, RegTensor<float>& firstVisibleRow,
+                                      uint32_t row, MaskReg& all)
+{
+    if constexpr (Visibility == NdVisibility::Causal) {
+        RegTensor<int32_t> index;
+        RegTensor<float> queryRow;
+        Duplicate(index, static_cast<int32_t>(row));
+        Cast<float, int32_t, MXFP4_CAST_ZERO>(queryRow, index, all);
+        Compare<float, CMPMODE::GE>(visible, queryRow, firstVisibleRow, all);
+        MaskAnd(visible, visible, validKv, all);
+    } else {
+        visible = validKv;
+    }
+}
+
+// 功能：ND 布局下按最多 16 行一批（每行 S128 / 4 个 MX 分组）执行两遍 Softmax 与 MXFP4 量化打包的 VF 核函数。
+// 输入：scores 为本批次行起始 score（每行 S128）；runningMax 为本批次行历史最大指数；scale 为缩放系数；
+//       validRows 为本批次有效行数（<=16）；validN 为有效 KV 数；rowBase 为本批次首行相对 AIV 偏移；
+//       firstRow/rowStep 为因果可见性线性阈值参数。
+// 输出：packedP 写入打包 FP4 概率；exponents 写入各行 4 个分组指数；runningMax 更新为最新运行时最大值。
+template <uint32_t TaskN, QuantSchema Schema, bool ScorePreScaled, NdVisibility Visibility>
+__simd_vf__ inline void SoftmaxNdBatchedRowsVf(__ubuf__ uint8_t* packedP, __ubuf__ float* exponents,
+                                               __ubuf__ float* runningMax, __ubuf__ float* scores, float scale,
+                                               uint16_t validRows, uint32_t validN, uint32_t rowBase, float firstRow,
+                                               float rowStep)
+{
+    MaskReg all = CreateMask<float, MaskPattern::ALL>();
+    MaskReg allHalf = CreateMask<uint16_t, MaskPattern::ALL>();
+    MaskReg low = CreateMask<float, MaskPattern::VL32>(), high;
+    MaskNot(high, low, all);
+    MaskReg kvLo, kvHi, visibleLo, visibleHi;
+    RegTensor<float> firstLo, firstHi, invalid;
+    if constexpr (Visibility != NdVisibility::Full) {
+        // UpdateMask 最多消耗 64 个 token，剩余部分留给高半区。
+        kvLo = UpdateMask<float>(validN);
+        kvHi = UpdateMask<float>(validN);
+        Duplicate(invalid, INVALID_GROUP_EXPONENT);
+    }
+    if constexpr (Visibility == NdVisibility::Causal) {
+        RegTensor<int32_t> keys;
+        Arange(keys, static_cast<int32_t>(0));
+        Cast<float, int32_t, MXFP4_CAST_ZERO>(firstLo, keys, all);
+        Adds(firstHi, firstLo, static_cast<float>(ND_SCORE_REGISTER_KEYS), all);
+        Muls(firstHi, firstHi, rowStep, all);
+        Adds(firstHi, firstHi, firstRow, all);
+        Muls(firstLo, firstLo, rowStep, all);
+        Adds(firstLo, firstLo, firstRow, all);
+    }
+    RegTensor<float> x, y, m0, m1, m2, m3;
+    // S256 的指数表存在步长间隔；将本批次每行 4 个最大值暂存于 P tile（每行 32 字节），待第二遍打包 P 时消费。
+    __ubuf__ float* staging =
+        TaskN == BaseApi::ND_P_TILE_TOKENS ? exponents : reinterpret_cast<__ubuf__ float*>(packedP);
+    __ubuf__ float* dst = staging;
+    UnalignReg store;
+    for (uint16_t row = 0; row < validRows; ++row) {
+        LoadAlign(x, scores + row * BaseApi::ND_P_TILE_TOKENS);
+        LoadAlign(y, scores + row * BaseApi::ND_P_TILE_TOKENS + ND_SCORE_REGISTER_KEYS);
+        if constexpr (!ScorePreScaled) {
+            Muls(x, x, scale, all);
+            Muls(y, y, scale, all);
+        }
+        if constexpr (Visibility != NdVisibility::Full) {
+            NdRowMask<Visibility>(visibleLo, kvLo, firstLo, rowBase + row, all);
+            NdRowMask<Visibility>(visibleHi, kvHi, firstHi, rowBase + row, all);
+            Select(x, x, invalid, visibleLo);
+            Select(y, y, invalid, visibleHi);
+        }
+        Reduce<ReduceType::MAX, float, float>(m0, x, low);
+        Reduce<ReduceType::MAX, float, float>(m1, x, high);
+        Reduce<ReduceType::MAX, float, float>(m2, y, low);
+        Reduce<ReduceType::MAX, float, float>(m3, y, high);
+        StoreUnAlign<float, PostLiteral::POST_MODE_UPDATE>(dst, m0, store, 1);
+        StoreUnAlign<float, PostLiteral::POST_MODE_UPDATE>(dst, m1, store, 1);
+        StoreUnAlign<float, PostLiteral::POST_MODE_UPDATE>(dst, m2, store, 1);
+        StoreUnAlign<float, PostLiteral::POST_MODE_UPDATE>(dst, m3, store, 1);
+    }
+    StoreUnAlignPost<float, PostLiteral::POST_MODE_UPDATE>(dst, store, 0);
+    LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
+    RegTensor<float> maximum, exponent, reference;
+    MaskReg valid;
+    uint32_t groupCount = validRows * ND_GROUPS_PER_ROW;
+    MaskReg groups = UpdateMask<float>(groupCount);
+    LoadAlign(maximum, staging);
+    Compares<float, CMPMODE::GT>(valid, maximum, INVALID_GROUP_EXPONENT, groups);
+    Muls(exponent, maximum, MXFP4_INV_LN2, valid);
+    if constexpr (Schema == QuantSchema::OCP_QUANT) {
+        Truncate<float, RoundMode::CAST_FLOOR>(exponent, exponent, valid);
+    } else {
+        Adds(exponent, exponent, Schema == QuantSchema::CX_DELTA_QUANT ? MXFP4_NEG_LOG2_CX_DELTA : MXFP4_NEG_LOG2_CX,
+             valid);
+        Truncate<float, RoundMode::CAST_CEIL>(exponent, exponent, valid);
+    }
+    if constexpr (Visibility == NdVisibility::Full) {
+        Duplicate(invalid, INVALID_GROUP_EXPONENT);
+    }
+    Select(exponent, exponent, invalid, valid);
+    if constexpr (TaskN == BaseApi::ND_P_TILE_TOKENS) {
+        StoreAlign(exponents, exponent, groups);
+    } else {
+        // 通道 4*r+g 按每行 8 分组的步长写出第 r 行的第 g 个分组。
+        RegTensor<uint32_t> lane, offsets;
+        Arange(reinterpret_cast<RegTensor<int32_t>&>(lane), static_cast<int32_t>(0));
+        ShiftRights(offsets, lane, ND_GROUPS_PER_ROW_SHIFT, all);
+        ShiftLefts(offsets, offsets, ND_GROUPS_PER_ROW_SHIFT, all);
+        Add(offsets, offsets, lane, all);
+        Scatter(exponents, exponent, offsets, groups);
+    }
+    if constexpr (Schema == QuantSchema::OCP_QUANT) {
+        Adds(reference, exponent, MXFP4_OCP_REFERENCE_EXPONENT_OFFSET, valid);
+        Muls(reference, reference, MXFP4_LN2, valid);
+    } else {
+        Muls(reference, exponent, MXFP4_LN2, valid);
+        if constexpr (Schema == QuantSchema::CX_DELTA_QUANT) {
+            Adds(reference, reference, MXFP4_NEG_LN_DELTA, valid);
+        }
+    }
+    RegTensor<float> even, odd, pairs, byRow, history;
+    DeInterleave(even, odd, exponent, exponent);
+    Max(pairs, even, odd, all);
+    DeInterleave(even, odd, pairs, pairs);
+    Max(byRow, even, odd, all);
+    uint32_t rowCount = validRows;
+    MaskReg rows = UpdateMask<float>(rowCount);
+    RegTensor<uint32_t> rowOffsets;
+    Arange(reinterpret_cast<RegTensor<int32_t>&>(rowOffsets), static_cast<int32_t>(0));
+    Gather(history, runningMax, rowOffsets, rows);
+    Max<float, MaskMergeMode::MERGING>(history, history, byRow, rows);
+    StoreAlign(runningMax, history, rows);
+
+    RegTensor<uint32_t> indexLo, indexHi;
+    Arange(reinterpret_cast<RegTensor<int32_t>&>(indexLo), static_cast<int32_t>(0));
+    ShiftRights(indexLo, indexLo, QUANT_GROUP_LANE_SHIFT, all);
+    Adds(indexHi, indexLo, ND_GROUPS_PER_SCORE_REGISTER, all);
+    RegTensor<float> refs0, refs1, maxima0, maxima1;
+    RegTensor<bfloat16_t> bf0, bf1, dense0, dense1;
+    RegTensor<float4_e2m1x2_t> fp0, fp1;
+    MaskReg active0, active1;
+    for (uint16_t row = 0; row < validRows; ++row) {
+        LoadAlign(x, scores + row * BaseApi::ND_P_TILE_TOKENS);
+        LoadAlign(y, scores + row * BaseApi::ND_P_TILE_TOKENS + ND_SCORE_REGISTER_KEYS);
+        if constexpr (!ScorePreScaled) {
+            Muls(x, x, scale, all);
+            Muls(y, y, scale, all);
+        }
+        Gather(refs0, reference, indexLo);
+        Gather(refs1, reference, indexHi);
+        Gather(maxima0, maximum, indexLo);
+        Gather(maxima1, maximum, indexHi);
+        Compares<float, CMPMODE::GT>(active0, maxima0, INVALID_GROUP_EXPONENT, all);
+        Compares<float, CMPMODE::GT>(active1, maxima1, INVALID_GROUP_EXPONENT, all);
+        if constexpr (Visibility != NdVisibility::Full) {
+            NdRowMask<Visibility>(visibleLo, kvLo, firstLo, rowBase + row, all);
+            NdRowMask<Visibility>(visibleHi, kvHi, firstHi, rowBase + row, all);
+            MaskAnd(active0, active0, visibleLo, all);
+            MaskAnd(active1, active1, visibleHi, all);
+        }
+        AscendC::Reg::ExpSub(x, x, refs0, active0);
+        AscendC::Reg::ExpSub(y, y, refs1, active1);
+        Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(bf0, x, all);
+        Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(bf1, y, all);
+        DeInterleave(dense0, bf0, bf0, bf0);
+        DeInterleave(dense1, bf1, bf1, bf1);
+        Cast<float4_e2m1x2_t, bfloat16_t, MXFP4_CAST_ZERO>(fp0, dense0, allHalf);
+        Cast<float4_e2m1x2_t, bfloat16_t, MXFP4_CAST_ZERO>(fp1, dense1, allHalf);
+        StoreAlign<int8_t, StoreDist::DIST_PACK4_B32>(
+            reinterpret_cast<__ubuf__ int8_t*>(packedP + row * ND_PACKED_HALF_ROW_BYTES),
+            reinterpret_cast<RegTensor<int8_t>&>(fp0), low);
+        StoreAlign<int8_t, StoreDist::DIST_PACK4_B32>(
+            reinterpret_cast<__ubuf__ int8_t*>(packedP + (VEC1_ROWS + row) * ND_PACKED_HALF_ROW_BYTES),
+            reinterpret_cast<RegTensor<int8_t>&>(fp1), low);
+        Adds(indexLo, indexLo, ND_GROUPS_PER_ROW, all);
+        Adds(indexHi, indexHi, ND_GROUPS_PER_ROW, all);
+    }
+}
+
+// 功能：DN 布局单子块 Softmax 与 MXFP4 量化调度入口，根据紧凑小 Q、因果掩码（含 S128 对角拆分为两个 S64）、
+//       整块与尾块条件分发至对应 VF 核函数。
+// 输入：score 为当前子块 score 缓冲；params 为子块维度、偏移、缩放及紧凑标志；aivFirstRowVisibleEnd 为当前 AIV 首行可见
+// KV 结束位置。 输出：packedProbability、taskGroupExponent 与 runningGroupMaximum 按子块偏移原地更新。
 template <uint32_t ChunkN, uint32_t TaskN, bool HasMask, QuantSchema QUANT_SCHEMA = QuantSchema::CX_DELTA_QUANT,
           bool ScorePreScaled = false>
 __aicore__ inline void SoftmaxDnChunkFp32(const LocalTensor<uint8_t>& packedProbability,
                                           const LocalTensor<float>& taskGroupExponent,
                                           const LocalTensor<float>& runningGroupMaximum,
-                                          const LocalTensor<float>& score, const SoftmaxFp32Mxfp4Params& params)
+                                          const LocalTensor<float>& score, const SoftmaxFp32Mxfp4Params& params,
+                                          int64_t aivFirstRowVisibleEnd)
 {
-    // 空 chunk 不进入 VF，避免 GROUP_COUNT - 1 下溢。
+    // 空子块无需处理 score 或概率。
     if (params.validN == 0) {
         return;
     }
-    if constexpr (HasMask) {
-        const int64_t lastKey = static_cast<int64_t>(params.kvStart) + params.validN - 1;
-        const int64_t firstQuery = static_cast<int64_t>(params.qGs1Start) + params.causalOffset;
-        if (firstQuery >= lastKey) {
-            // Every real key is visible to every Q row; retain the KV-tail mask only.
-            SoftmaxDnChunkFp32<ChunkN, TaskN, false, QUANT_SCHEMA, ScorePreScaled>(packedProbability, taskGroupExponent,
-                                                                                   runningGroupMaximum, score, params);
-            return;
-        }
-    }
-    // DN 中 qGroupSize 为 1；先用有符号 64 位计算相对位置，再截断至等价 mask 范围。
-    int64_t causalMaskLine =
-        static_cast<int64_t>(params.qGs1Start) + params.causalOffset - static_cast<int64_t>(params.kvStart);
-    causalMaskLine =
-        causalMaskLine < -static_cast<int64_t>(VEC1_ROWS) ? -static_cast<int64_t>(VEC1_ROWS) : causalMaskLine;
-    causalMaskLine = causalMaskLine > static_cast<int64_t>(ChunkN) ? static_cast<int64_t>(ChunkN) : causalMaskLine;
-    const uint16_t alignedKv32 = static_cast<uint16_t>((params.validN + 31U) / 32U * 32U);
-    const uint16_t alignedKv64 = static_cast<uint16_t>((params.validN + 63U) / 64U * 64U);
-    // P 按 KV 连续，局部指数按 [S32组,Q64] 连续；全局 max 跨 chunk 共用。
-    __ubuf__ uint8_t* chunkProbability =
-        (__ubuf__ uint8_t*)packedProbability.GetPhyAddr() + params.s2Offset * (VEC1_ROWS / 2);
-    __ubuf__ float* chunkExponent =
+    auto* chunkProbability = (__ubuf__ uint8_t*)packedProbability.GetPhyAddr() +
+                             params.s2Offset * (VEC1_ROWS / BaseApi::MXFP4_VALUES_PER_BYTE);
+    auto* chunkExponent =
         (__ubuf__ float*)taskGroupExponent.GetPhyAddr() + params.s2Offset / QUANT_GROUP_SIZE * VEC1_ROWS;
-    if constexpr (!HasMask) {
-        if (params.validN == ChunkN) {
-            SoftmaxDnResidentEightVf<ChunkN, QUANT_SCHEMA, ScorePreScaled>(
-                chunkProbability, chunkExponent, (__ubuf__ float*)runningGroupMaximum.GetPhyAddr(),
-                (__ubuf__ float*)score.GetPhyAddr(), params.scoreScale);
+    auto* maximum = (__ubuf__ float*)runningGroupMaximum.GetPhyAddr();
+    auto* scores = (__ubuf__ float*)score.GetPhyAddr();
+    if (params.compactDnScore) {
+        // Fixpipe 按 Q16 步长写出这些完全可见的小 Q 子块；该布局无 Q64 填充，可直接沿 KV 维度向量化。
+        if (params.validRows <= DN_SMALL_ROW_PAIR_ROWS) {
+            SoftmaxDnSmallRowsVf<ChunkN, QUANT_SCHEMA, ScorePreScaled, false>(
+                chunkProbability, chunkExponent, maximum, scores, params.scoreScale, params.validRows);
+        } else {
+            SoftmaxDnSmallRowsVf<ChunkN, QUANT_SCHEMA, ScorePreScaled, true>(
+                chunkProbability, chunkExponent, maximum, scores, params.scoreScale, params.validRows);
+        }
+        return;
+    }
+
+    if constexpr (HasMask) {
+        const int64_t visible = aivFirstRowVisibleEnd - static_cast<int64_t>(params.kvStart);
+        if (visible < params.validN) {
+            // 带掩码任务已预先清零 P 并以无效哨兵值填充指数；第 r 行恰好可见相对位置 k < visible + r 的 key。
+            if (visible + VEC1_ROWS - 1 <= 0) {
+                return;
+            }
+            if (params.validN == DN_FULL_CHUNK_N) {
+                if (visible >= DN_HALF_CHUNK_N) {
+                    SoftmaxDnPipelineVf<DN_HALF_CHUNK_N, QUANT_SCHEMA, ScorePreScaled>(
+                        chunkProbability, chunkExponent, maximum, scores, params.scoreScale);
+                } else {
+                    SoftmaxQuantizeDnChunkFp32Vf<DN_HALF_CHUNK_N, TaskN, true, QUANT_SCHEMA, false, ScorePreScaled>(
+                        chunkProbability, chunkExponent, maximum, scores, params.scoreScale,
+                        static_cast<int32_t>(visible - 1), DN_HALF_CHUNK_N);
+                }
+                if (visible + VEC1_ROWS - 1 > DN_HALF_CHUNK_N) {
+                    // 第二次 VF 需读取第一次 VF 写回的运行时最大值。
+                    PipeBarrier<PIPE_V>();
+                    SoftmaxQuantizeDnChunkFp32Vf<DN_HALF_CHUNK_N, TaskN, true, QUANT_SCHEMA, false, ScorePreScaled>(
+                        chunkProbability + DN_HALF_CHUNK_N * VEC1_ROWS / BaseApi::MXFP4_VALUES_PER_BYTE,
+                        chunkExponent + DN_HALF_CHUNK_N / QUANT_GROUP_SIZE * VEC1_ROWS, maximum,
+                        scores + DN_HALF_CHUNK_N * VEC1_ROWS, params.scoreScale,
+                        static_cast<int32_t>(visible - DN_HALF_CHUNK_N - 1), DN_HALF_CHUNK_N);
+                }
+                return;
+            }
+            SoftmaxQuantizeDnChunkFp32Vf<ChunkN, TaskN, true, QUANT_SCHEMA, false, ScorePreScaled>(
+                chunkProbability, chunkExponent, maximum, scores, params.scoreScale, static_cast<int32_t>(visible - 1),
+                params.validN);
             return;
         }
     }
-    SoftmaxQuantizeDnChunkFp32Vf<ChunkN, TaskN, HasMask, QUANT_SCHEMA, false, ScorePreScaled>(
-        chunkProbability, chunkExponent, (__ubuf__ float*)runningGroupMaximum.GetPhyAddr(),
-        (__ubuf__ float*)score.GetPhyAddr(), params.scoreScale, static_cast<int32_t>(causalMaskLine), params.validRows,
-        params.validN, alignedKv32, alignedKv64);
+    if (params.validN == ChunkN) {
+        SoftmaxDnPipelineVf<ChunkN, QUANT_SCHEMA, ScorePreScaled>(chunkProbability, chunkExponent, maximum, scores,
+                                                                  params.scoreScale);
+        return;
+    }
+    SoftmaxQuantizeDnChunkFp32Vf<ChunkN, TaskN, false, QUANT_SCHEMA, false, ScorePreScaled>(
+        chunkProbability, chunkExponent, maximum, scores, params.scoreScale, 0, params.validN);
 }
 
-template <uint32_t ChunkN, uint32_t TaskN, bool HasMask, QuantSchema QUANT_SCHEMA = QuantSchema::CX_DELTA_QUANT,
+// 功能：ND 布局按 Q16 批次切分并循环调用 SoftmaxNdBatchedRowsVf，处理整个 S128 子块的所有有效查询行。
+// 输入：score 为当前子块 score 缓冲；params 为子块维度、偏移与掩码参数；模板参数 Visibility 指定 Full/Tail/Causal
+// 模式。 输出：packedProbability、taskGroupExponent 与 runningGroupMaximum 原地更新。
+template <uint32_t ChunkN, uint32_t TaskN, QuantSchema Schema, bool ScorePreScaled, NdVisibility Visibility>
+__aicore__ inline void RunNdBatches(const LocalTensor<uint8_t>& packedProbability,
+                                    const LocalTensor<float>& taskGroupExponent,
+                                    const LocalTensor<float>& runningGroupMaximum, const LocalTensor<float>& score,
+                                    const SoftmaxFp32Mxfp4Params& params)
+{
+    static_assert(ChunkN == BaseApi::ND_P_TILE_TOKENS && (TaskN == BaseApi::ND_P_TILE_TOKENS || TaskN == WIDE_TASK_N),
+                  "ND batched VF expects S128 chunks");
+    auto* packed = (__ubuf__ uint8_t*)packedProbability.GetPhyAddr() +
+                   params.s2Offset * (VEC1_ROWS / BaseApi::MXFP4_VALUES_PER_BYTE);
+    auto* exponents = (__ubuf__ float*)taskGroupExponent.GetPhyAddr() + params.s2Offset / QUANT_GROUP_SIZE;
+    auto* maximum = (__ubuf__ float*)runningGroupMaximum.GetPhyAddr();
+    auto* scores = (__ubuf__ float*)score.GetPhyAddr();
+    float firstRow = 0;
+    if constexpr (Visibility == NdVisibility::Causal) {
+        firstRow = GetCausalFirstVisibleRow<ChunkN>(params);
+    }
+    for (uint32_t row = 0; row < params.validRows; row += ND_BATCH_ROWS) {
+        const uint32_t remaining = params.validRows - row;
+        const uint16_t count = static_cast<uint16_t>(remaining < ND_BATCH_ROWS ? remaining : ND_BATCH_ROWS);
+        SoftmaxNdBatchedRowsVf<TaskN, Schema, ScorePreScaled, Visibility>(
+            packed + row * ND_PACKED_HALF_ROW_BYTES, exponents + row * (TaskN / QUANT_GROUP_SIZE), maximum + row,
+            scores + row * ChunkN, params.scoreScale, count, params.validN, row, firstRow,
+            static_cast<float>(params.qGroupSize));
+    }
+}
+
+// 功能：ND 布局单子块 Softmax 与 MXFP4 量化调度入口，按因果掩码与尾块状态选择 Causal / Full / Tail 批次路径。
+// 输入：score 为当前子块 score 缓冲；params 为子块有效行列数、KV 起点、偏移与缩放系数。
+// 输出：packedProbability、taskGroupExponent 与 runningGroupMaximum 原地更新。
+template <uint32_t ChunkN, uint32_t TaskN, bool HasMask, QuantSchema Schema = QuantSchema::CX_DELTA_QUANT,
           bool ScorePreScaled = false>
 __aicore__ inline void SoftmaxNdChunkFp32(const LocalTensor<uint8_t>& packedProbability,
                                           const LocalTensor<float>& taskGroupExponent,
@@ -962,17 +877,19 @@ __aicore__ inline void SoftmaxNdChunkFp32(const LocalTensor<uint8_t>& packedProb
     if constexpr (HasMask) {
         const int64_t lastKey = static_cast<int64_t>(params.kvStart) + params.validN - 1;
         const int64_t firstQuery = static_cast<int64_t>(params.qGs1Start / params.qGroupSize) + params.causalOffset;
-        if (params.validN != 0 && firstQuery >= lastKey) {  // 在第一个query能看到所有的kv时，在causal也不需要mask
-            SoftmaxNdChunkFp32<ChunkN, TaskN, false, QUANT_SCHEMA, ScorePreScaled>(packedProbability, taskGroupExponent,
-                                                                                   runningGroupMaximum, score, params);
+        if (firstQuery < lastKey) {
+            RunNdBatches<ChunkN, TaskN, Schema, ScorePreScaled, NdVisibility::Causal>(
+                packedProbability, taskGroupExponent, runningGroupMaximum, score, params);
             return;
         }
     }
-    SoftmaxQuantizeNdChunkFp32Vf<ChunkN, TaskN, HasMask, QUANT_SCHEMA, ScorePreScaled>(
-        (__ubuf__ uint8_t*)packedProbability.GetPhyAddr(), (__ubuf__ float*)taskGroupExponent.GetPhyAddr(),
-        (__ubuf__ float*)runningGroupMaximum.GetPhyAddr(), (__ubuf__ float*)score.GetPhyAddr(), params.scoreScale,
-        params.validRows, params.validN, params.s2Offset, GetCausalFirstVisibleRow<ChunkN>(params),
-        static_cast<float>(params.qGroupSize));
+    if (params.validN == ChunkN) {
+        RunNdBatches<ChunkN, TaskN, Schema, ScorePreScaled, NdVisibility::Full>(packedProbability, taskGroupExponent,
+                                                                                runningGroupMaximum, score, params);
+    } else {
+        RunNdBatches<ChunkN, TaskN, Schema, ScorePreScaled, NdVisibility::Tail>(packedProbability, taskGroupExponent,
+                                                                                runningGroupMaximum, score, params);
+    }
 }
 }  // namespace Mxfp4Api
 #endif

@@ -125,6 +125,7 @@ def _sample_c4a4(
     heads=4,
     kv_heads=2,
     metadata_builder=None,
+    v_descale_mode="paged",
 ):
     from ._cpu_golden import convert_bbnd_tensor, generate_data
 
@@ -146,6 +147,7 @@ def _sample_c4a4(
         quant_schema=schema,
         enable_lse=lse,
         seed=421,
+        v_descale_mode=v_descale_mode,
     )
     data = generate_data(p)
 
@@ -154,13 +156,19 @@ def _sample_c4a4(
 
     fp4 = torch.float4_e2m1fn_x2
     e8m0 = torch.float8_e8m0fnu
+    vs = data["v_descale"]
+    if v_descale_mode == "paged":
+        vs = convert_bbnd_tensor(vs, kv_layout, "v_scale")
+    else:
+        # Pack on the CPU before upload. The independent golden keeps one code per channel.
+        vs = torch.stack((vs, vs), dim=-1)
     args = (
         to_nd(data["q_fp4"]).view(fp4),
         to_nd(convert_bbnd_tensor(data["k_fp4"], kv_layout, "payload")).view(fp4),
         to_nd(convert_bbnd_tensor(data["v_fp4"], kv_layout, "payload")).view(fp4),
         to_nd(data["dequant_scale_q"]).view(e8m0),
         to_nd(convert_bbnd_tensor(data["dequant_scale_k"], kv_layout, "k_scale")).view(e8m0),
-        to_nd(convert_bbnd_tensor(data["v_descale"], kv_layout, "v_scale")).view(e8m0),
+        to_nd(vs).view(e8m0),
     )
     lengths = dict(cu_seqlens_q=to_nd(data["cu_seqlens_q"]), seqused_kv=to_nd(data["seqused_kv"]))
     if used_q is not None:
@@ -196,6 +204,8 @@ def _sample_c4a4(
         **lengths,
         **layout,
     )
+    if v_descale_mode != "paged":
+        options["v_descale_mode"] = v_descale_mode
     if causal:
         options["attn_mask"] = torch.ones((2048, 2048), dtype=torch.int8, device=device).triu(1)
     return args, options, golden(torch, data, p, schedule)
@@ -621,6 +631,96 @@ CASE_PARAMETERS = (
         schema=0,
         causal=True,
         lse=True,
+    ),
+    dict(
+        dim=128,
+        heads=8,
+        kv_heads=2,
+        page=256,
+        q_lengths=(17,),
+        kv_lengths=(257,),
+        used_q=None,
+        qscale_layout="TND",
+        kv_layout="PA_BBND",
+        schema=0,
+        causal=True,
+        lse=True,
+        v_descale_mode="static",
+    ),
+    dict(
+        dim=128,
+        heads=8,
+        kv_heads=2,
+        page=128,
+        q_lengths=(1,),
+        kv_lengths=(257,),
+        used_q=None,
+        qscale_layout="N2TGD",
+        kv_layout="PA_BNBD",
+        schema=1,
+        causal=False,
+        lse=True,
+        v_descale_mode="static",
+    ),
+    dict(
+        dim=128,
+        heads=8,
+        kv_heads=2,
+        page=256,
+        q_lengths=(1,),
+        kv_lengths=(257,),
+        used_q=None,
+        qscale_layout="N2TGD",
+        kv_layout="PA_NZ",
+        schema=2,
+        causal=False,
+        lse=True,
+        v_descale_mode="static",
+    ),
+    dict(
+        dim=256,
+        heads=8,
+        kv_heads=2,
+        page=128,
+        q_lengths=(1,),
+        kv_lengths=(257,),
+        used_q=None,
+        qscale_layout="N2TGD",
+        kv_layout="PA_BBND",
+        schema=2,
+        causal=False,
+        lse=True,
+        v_descale_mode="static",
+    ),
+    dict(
+        dim=256,
+        heads=8,
+        kv_heads=2,
+        page=128,
+        q_lengths=(17,),
+        kv_lengths=(257,),
+        used_q=None,
+        qscale_layout="TND",
+        kv_layout="PA_BNBD",
+        schema=1,
+        causal=True,
+        lse=True,
+        v_descale_mode="static",
+    ),
+    dict(
+        dim=256,
+        heads=8,
+        kv_heads=2,
+        page=64,
+        q_lengths=(17,),
+        kv_lengths=(257,),
+        used_q=None,
+        qscale_layout="TND",
+        kv_layout="PA_NZ",
+        schema=0,
+        causal=True,
+        lse=True,
+        v_descale_mode="static",
     ),
 )
 TOLERANCES = ((0.0001, 0.0078125), (0.000025, 0.005))

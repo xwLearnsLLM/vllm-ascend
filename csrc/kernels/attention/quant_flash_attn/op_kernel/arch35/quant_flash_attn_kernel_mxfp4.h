@@ -398,13 +398,14 @@ public:
                                                        actSeqLensQ_ * constInfo_.realGSize - queryStart);
             const uint32_t alignedRows = (rows + 31U) & ~31U;
             uint32_t kvHead = 0;
-            int64_t causalOffset = 0;
+            const int64_t causalOffset = static_cast<int64_t>(actSeqLensKv_) - static_cast<int64_t>(actSeqLensQ_);
+            const int64_t dnFirstRowVisibleEnd =
+                HAS_MASK ? causalOffset + queryStart + 1 : static_cast<int64_t>(actSeqLensKv_);
             bool splitRow = false;
             uint32_t workspaceSlot = 0;
             if constexpr (isCube) {
                 kvHead = USE_DN ? realHead / constInfo_.gSize : realHead;
             } else {
-                causalOffset = static_cast<int64_t>(actSeqLensKv_) - static_cast<int64_t>(actSeqLensQ_);
                 if constexpr (FLASH_DECODE) {
                     const bool firstRow = head == bN2Start_ && row == gS1OStart_;
                     const bool lastRow = head == bN2End_ && row == gS1OEnd_;
@@ -424,6 +425,13 @@ public:
                 task.s2Idx = s2 * s2BaseSize;
                 task.actSingleLoopS2Size =
                     AttentionCommon::Min(static_cast<uint64_t>(s2BaseSize), actSeqLensKv_ - task.s2Idx);
+                if constexpr (USE_DN) {
+                    task.dnFirstRowVisibleEnd = dnFirstRowVisibleEnd;
+                    const int64_t visible =
+                        ClipMxfp4SInnerToken(dnFirstRowVisibleEnd - task.s2Idx, 0, task.actSingleLoopS2Size);
+                    task.compactScoreTokens =
+                        rows <= DN_COMPACT_MAX_ROWS ? static_cast<uint32_t>(visible) / s2SplitSize * s2SplitSize : 0U;
+                }
                 task.isLastS2Loop = s2 + 1U == curS2End_;
                 task.isGroupLast = task.isLastS2Loop || (s2 - curS2Start_ + 1U) % GROUP_N == 0U;
                 if constexpr (isCube) {
@@ -434,7 +442,9 @@ public:
                     }
                 } else {
                     task.isFirstS2Loop = created == 0 || s2 == curS2Start_;
-                    task.causalOffset = causalOffset;
+                    if constexpr (!USE_DN) {
+                        task.causalOffset = causalOffset;
+                    }
                     if constexpr (FLASH_DECODE) {
                         task.isS2SplitCore = splitRow;
                         task.faTmpOutWsPos = workspaceSlot;
