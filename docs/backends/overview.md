@@ -26,7 +26,7 @@ print(cap.to_dict())
 | `ascendc` | 本仓 v2 op-package，ACLNN + TorchNPU 桥 | 每个原生实现绑定一个物理 SoC |
 | `triton` | 后端目录内的 Triton kernel，首次需要时 JIT | 例如 Matmul 与 Gemma fused Add RMSNorm |
 | `tilelang` | 后端目录内的 TileLang kernel，调用时 JIT | 当前只有 `deepseek.engram_gate_fwd` 的 Ascend950 一条记录；需要可选依赖 `tilelang`，且 `FLASHINFER_NPU_JIT_DISABLE=1` 时不可用 |
-| `catlass_dsl` | CATLASS DSL（`catlass.tla`）kernel，调用时 JIT | Ascend950 的 `single_prefill_catlass`、`mla_prolog_opt`、`deepseek_v41.mixed_quant_sparse_flash_mla`、`kimi_v3_1.indexer_prolog` 和 `kimi_v3_1.grouped_matmul_situ_quant`。需要可选依赖 `ascend-catlass`，且 `FLASHINFER_NPU_JIT_DISABLE=1` 时不可用 |
+| `catlass_dsl` | CATLASS DSL（`catlass.tla`）kernel，调用时 JIT | Ascend950 的 `single_prefill_catlass`、`mla_prolog_opt`、`deepseek_v4_1.compressor`、`deepseek_v41.mixed_quant_sparse_flash_mla`、`kimi_v3_1.indexer_prolog` 和 `kimi_v3_1.grouped_matmul_situ_quant`。需要可选依赖 `ascend-catlass`，且 `FLASHINFER_NPU_JIT_DISABLE=1` 时不可用 |
 | `reference` | 显式参考计算 | 由调用者显式选择 |
 
 `custom`、`external` 是运行时扩展入口，当前没有内建数学算子记录；`aclnn`、`ascendc_aot`、`ascendc_jit` 是代码接受的后端枚举，当前全局目录没有对应记录。枚举存在不等于后端已部署。
@@ -76,6 +76,7 @@ print(cap.to_dict())
 | `attention.unpermute_qkv` | `ascendc` | bfloat16, float16 | Ascend910C | **Partial** — arch22 交叉编译，真机精度待验证 | [test_unpermute_qkv](../../tests/operators/test_unpermute_qkv.py) |
 | <a id="op-attention-mla-prolog-opt"></a>[`attention.mla_prolog_opt`](../operators/attention/mla_prolog_opt.md) | `catlass_dsl` | float8_e4m3fn, float8_e8m0fnu, bfloat16, float32, int32, int64 | Ascend950 | **Partial** — MXFP8 投影，ND 或 FRACTAL_NZ 权重，BF16 Query，656 字节分页缓存槽。建议指定 `backend="catlass_dsl"`，依赖 `ascend-catlass` 和 JIT | [接口](../../tests/operators/test_mla_prolog_opt_api.py)、[数值](../../tests/operators/test_mla_prolog_opt.py) |
 | <a id="op-deepseek-v4-1-mla-epilogue"></a>[`deepseek_v4_1.mla_epilogue_950`](../operators/models/deepseek_v4_1/mla_epilogue_950.md) | `catlass_dsl` | bfloat16, float8_e4m3fn, float8_e8m0fnu, float32 | Ascend950 | **Partial** — 分组 attention 输出反 RoPE + 两级 MXFP8 投影，NG 为 1/2/8，连续 ND；`capture_safe`（支持 `torch.npu.graph`）；需可选依赖 `ascend-catlass` 且 JIT 未禁用 | [数值与图模式](../../tests/operators/models/deepseek_v4_1/test_mla_epilogue_950.py) |
+| <a id="op-deepseek-v4-1-compressor"></a>[`deepseek_v4_1.compressor`](../operators/models/deepseek_v4_1/compressor.md) | `catlass_dsl` | bfloat16, float16, float32, int32, none | Ascend950 | **Partial** — 逐通道 softmax 池化 + 整行 FP32 RMSNorm，线性/环回 state cache 原地更新；D=128 或 512；H 为 512 的倍数，1024..10240；cmp_ratio ∈ {2..128}，coff ∈ {1,2}，环回 cache 仅 coff=1；ND，`state_cache` 仅第 0 维可非连续；`capture_safe`（支持 `torch.npu.graph`）；需可选依赖 `ascend-catlass` 且 JIT 未禁用 | [数值](../../tests/operators/models/deepseek_v4_1/test_compressor.py)、[随机扫描](../../tests/operators/models/deepseek_v4_1/test_compressor_sweep.py) |
 | <a id="op-deepseek-engram-gate-fwd"></a>`deepseek.engram_gate_fwd` | `tilelang` | bfloat16, float32, bool | Ascend950 | **Partial** — 2 组完整能力组合（随 save_for_backward 切换辅助输出）；hc_mult=4；hidden_size 为 128 的倍数，上限 8192；连续 ND；JIT-only | [test_engram_gate_fwd](../../tests/operators/models/deepseek/test_engram_gate_fwd.py) |
 | <a id="op-deepseek-sparse-flash-attention"></a>`deepseek.sparse_flash_attention` | `ascendc` | bfloat16, float16, float32, int32 | Ascend910B | **Partial** — 2 组完整能力组合；MLA D=512; KV head=1; 连续 ND；BSND/TND/分页；AOT-only；原生 dtype 组合数=2 | [test_sparse_flash_attention](../../tests/operators/models/deepseek/test_sparse_flash_attention.py) |
 | `deepseek.sparse_flash_attention` | `ascendc` | bfloat16, float16, float32, int32 | Ascend910C | **Partial** — 共用 arch22 源码/runner；A3 真机数值未验证； 2 组完整能力组合；MLA D=512; KV head=1; 连续 ND；BSND/TND/分页；AOT-only；原生 dtype 组合数=2 | [test_sparse_flash_attention](../../tests/operators/models/deepseek/test_sparse_flash_attention.py) |
@@ -172,7 +173,7 @@ print(cap.to_dict())
 
 ## 图与实验实现
 
-图能力枚举中，`cann/attention/single_decode_fia_v1` 为 `needs_param_update`，`attention.quant_flash_attn` 与 `attention.quant_flash_attn_metadata` 的六个 Ascend C 实现以及 `deepseek_v41.mixed_quant_sparse_flash_mla`（`catlass_dsl/deepseek_v41/mixed_quant_sparse_flash_mla/Ascend950`）为 `capture_safe`，其余默认实现声明 `not_capturable`。类名中的 `CUDAGraph`、固定 buffer 或 FakeTensor 不增加这个范围。
+图能力枚举中，`cann/attention/single_decode_fia_v1` 为 `needs_param_update`，`attention.quant_flash_attn` 与 `attention.quant_flash_attn_metadata` 的六个 Ascend C 实现、`deepseek_v4_1.compressor`（`catlass_dsl/deepseek_v4_1/compressor/Ascend950`）以及 `deepseek_v41.mixed_quant_sparse_flash_mla`（`catlass_dsl/deepseek_v41/mixed_quant_sparse_flash_mla/Ascend950`）为 `capture_safe`，其余默认实现声明 `not_capturable`。类名中的 `CUDAGraph`、固定 buffer 或 FakeTensor 不增加这个范围。
 
 实验 Triton FA 的作者记录采用独立 scope；可从对应的实验 scope 查询。其支持域与默认 CATLASS FA 的同名公共入口仍须分别核对。代码：[IMPLEMENTATION](../../flashinfer/triton/attention/single_prefill_catlass/implementation.py)。
 

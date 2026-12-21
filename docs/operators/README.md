@@ -27,7 +27,7 @@
 | `backend` | `None` | 指定后端，接受字符串或 `Backend` 枚举；不传按 [后端路由](../concepts/backend-routing.md) 选择 |
 | `kernel_id` | `None` | 指定具体 kernel，取值见该页 `实现` 表 |
 
-`mla_prolog_a3`、`mla_prolog_opt`、`single_prefill_catlass`、`matmul`、`matmul_bias_silu` 不走这条装配路径，保留各自手写的入口，签名以所在页的 `函数原型` 为准。
+`mla_prolog_a3`、`mla_prolog_opt`、`single_prefill_catlass`、`matmul`、`matmul_bias_silu` 以及模型命名空间下的 `deepseek_v4_1.compressor` 不走这条装配路径，保留各自手写的入口，签名以所在页的 `函数原型` 为准。
 
 装配逻辑在 [`flashinfer/operators/runtime.py`](../../flashinfer/operators/runtime.py) 的 `public_function`。
 
@@ -84,6 +84,7 @@
 | [`mla_prolog_a3`](models/deepseek_v41/mla_prolog_a3.md) | A3 | DS4.1 MLA prolog 融合，含 KV cache 原地更新 |
 | [`mla_epilogue_950`](models/deepseek_v4_1/mla_epilogue_950.md) | A5 | DeepSeek V4.1 分组 attention 输出融合反 RoPE、MXFP8 量化与两级投影（CATLASS DSL） |
 | [`mla_prolog_950`](models/deepseek_v4_1/mla_prolog_950.md) | A5 | DS4.1 定制的 MXFP8 MLA 前处理，单 MIX kernel 完成 QA/KV 投影、RMSNorm、QR 动态量化、QB 投影、尾部 RoPE 与分页 KV cache 写回 |
+| [`compressor`](models/deepseek_v4_1/compressor.md) | A5 | KV 压缩器：逐通道 softmax 池化加整行 RMSNorm，含线性/环回 state cache 原地更新 |
 
 ## GEMM
 
