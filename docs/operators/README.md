@@ -75,6 +75,7 @@
 | --- | --- | --- |
 | [`mixed_quant_sparse_flash_mla`](models/deepseek_v41/mixed_quant_sparse_flash_mla.md) | A5 | DeepSeek V4.1 混合量化稀疏 MLA（528B FP8 + 288B FP4，CATLASS DSL） |
 | [`mla_prolog_a3`](models/deepseek_v41/mla_prolog_a3.md) | A3 | DS4.1 MLA prolog 融合，含 KV cache 原地更新 |
+| [`mla_epilogue_950`](models/deepseek_v4_1/mla_epilogue_950.md) | A5 | DeepSeek V4.1 分组 attention 输出融合反 RoPE、MXFP8 量化与两级投影（CATLASS DSL） |
 
 ## GEMM
 
