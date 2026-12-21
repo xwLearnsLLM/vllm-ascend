@@ -113,7 +113,7 @@ jobs:
         if: ${{ inputs.wheel_path != '' }}
         uses: obs-upload
         with:
-          endpoint: https://obs.cn-north-4.myhuaweicloud.com
+          endpoint: https://obs.cn-southwest-2.myhuaweicloud.com
           bucket: ascend-ci-artifacts-staging
           access-key: ${{ secrets.CI_ARTIFACTS_STAGING_AK }}
           secret-key: ${{ secrets.CI_ARTIFACTS_STAGING_SK }}
