@@ -63,6 +63,12 @@
 | --- | --- | --- |
 | [`dsa_sparse_prolog`](models/longcat/dsa_sparse_prolog.md) | A2、A3 | DSA 前向预处理，包含 Query 和 KV 投影、RMSNorm、缩放与 RoPE |
 
+### DeepSeek V4.1
+
+| 算子 | SoC | 说明 |
+| --- | --- | --- |
+| [`mixed_quant_sparse_flash_mla`](models/deepseek_v41/mixed_quant_sparse_flash_mla.md) | A5 | DeepSeek V4.1 混合量化稀疏 MLA（528B FP8 + 288B FP4，CATLASS DSL） |
+
 ## GEMM
 
 | 算子 | SoC | 说明 |

@@ -26,7 +26,7 @@ print(cap.to_dict())
 | `ascendc` | 本仓 v2 op-package，ACLNN + TorchNPU 桥 | 每个原生实现绑定一个物理 SoC |
 | `triton` | 后端目录内的 Triton kernel，首次需要时 JIT | 例如 Matmul 与 Gemma fused Add RMSNorm |
 | `tilelang` | 后端目录内的 TileLang kernel，调用时 JIT | 当前只有 `deepseek.engram_gate_fwd` 的 Ascend950 一条记录；需要可选依赖 `tilelang`，且 `FLASHINFER_NPU_JIT_DISABLE=1` 时不可用 |
-| `catlass_dsl` | 后端目录内的 CATLASS DSL（`catlass.tla`）kernel，调用时 JIT | Ascend950 的 `single_prefill_catlass` 和 `mla_prolog_opt`。需要可选依赖 `ascend-catlass`，且 `FLASHINFER_NPU_JIT_DISABLE=1` 时不可用 |
+| `catlass_dsl` | 后端目录内的 CATLASS DSL（`catlass.tla`）kernel，调用时 JIT | Ascend950 的 `single_prefill_catlass`、`mla_prolog_opt` 和 `deepseek_v41.mixed_quant_sparse_flash_mla`。需要可选依赖 `ascend-catlass`，且 `FLASHINFER_NPU_JIT_DISABLE=1` 时不可用 |
 | `reference` | 显式参考计算 | 由调用者显式选择 |
 
 `custom`、`external` 是运行时扩展入口，当前没有内建数学算子记录；`aclnn`、`ascendc_aot`、`ascendc_jit` 是代码接受的后端枚举，当前全局目录没有对应记录。枚举存在不等于后端已部署。
@@ -78,6 +78,7 @@ print(cap.to_dict())
 | <a id="op-deepseek-engram-gate-fwd"></a>`deepseek.engram_gate_fwd` | `tilelang` | bfloat16, float32, bool | Ascend950 | **Partial** — 2 组完整能力组合（随 save_for_backward 切换辅助输出）；hc_mult=4；hidden_size 为 128 的倍数，上限 8192；连续 ND；JIT-only | [test_engram_gate_fwd](../../tests/operators/models/deepseek/test_engram_gate_fwd.py) |
 | <a id="op-deepseek-sparse-flash-attention"></a>`deepseek.sparse_flash_attention` | `ascendc` | bfloat16, float16, float32, int32 | Ascend910B | **Partial** — 2 组完整能力组合；MLA D=512; KV head=1; 连续 ND；BSND/TND/分页；AOT-only；原生 dtype 组合数=2 | [test_sparse_flash_attention](../../tests/operators/models/deepseek/test_sparse_flash_attention.py) |
 | `deepseek.sparse_flash_attention` | `ascendc` | bfloat16, float16, float32, int32 | Ascend910C | **Partial** — 共用 arch22 源码/runner；A3 真机数值未验证； 2 组完整能力组合；MLA D=512; KV head=1; 连续 ND；BSND/TND/分页；AOT-only；原生 dtype 组合数=2 | [test_sparse_flash_attention](../../tests/operators/models/deepseek/test_sparse_flash_attention.py) |
+| <a id="op-deepseek-v41-mixed-quant-sparse-flash-mla"></a>`deepseek_v41.mixed_quant_sparse_flash_mla` | `catlass_dsl` | bfloat16, float16, uint8, int32, float32, none | Ascend950 | **Partial** — Tokens=1..16384; Heads=1..128; D=512；`TND`/`BSND` 与 `PA_BBND`（支持 `ori_kv`/`cmp_kv` 首轴非连续）；528 B FP8 + 288 B FP4 分页记录，覆盖 SWA/CSA/Draft；`capture_safe`（支持 `torch.npu.graph`）；需可选依赖 `ascend-catlass` 且 JIT 未禁用 | [test_mixed_quant_sparse_flash_mla](../../tests/operators/models/deepseek_v41/test_mixed_quant_sparse_flash_mla.py) |
 | <a id="op-longcat-dsa-sparse-prolog"></a>`longcat.dsa_sparse_prolog` | `ascendc` | bfloat16, float16, float32 | Ascend910B | **Partial** — AOT-only。输入统一为 BF16 或 FP16，仅两项 rstd 输出为 FP32。[数值用例](../operators/models/longcat/dsa_sparse_prolog.md#数值验证)覆盖二维和三维输入、两种 ND 权重方向及显式或自动缩放 | [数值测试](../../tests/operators/models/longcat/test_dsa_sparse_prolog.py)、[接口 UT](../../tests/operators/models/longcat/test_dsa_sparse_prolog_api.py) |
 | `longcat.dsa_sparse_prolog` | `ascendc` | bfloat16, float16, float32 | Ascend910C | **Partial** — AOT-only。与 Ascend910B 共用 arch22 源码、runner 和两组 dtype 组合，A3 真机数值未验证 | [数值测试](../../tests/operators/models/longcat/test_dsa_sparse_prolog.py)、[接口 UT](../../tests/operators/models/longcat/test_dsa_sparse_prolog_api.py) |
 | <a id="op-cascade-merge-state"></a>`cascade.merge_state` | `cann` | bfloat16, float16, float32 | Ascend910B, Ascend910C, Ascend950 | **Supported** — 使用公共 Tensor 契约及 runner 校验；存在目标后端数值测试定义 | 无（本仓不实现该 kernel） |
@@ -161,7 +162,7 @@ print(cap.to_dict())
 
 ## 图与实验实现
 
-图能力枚举中，`cann/attention/single_decode_fia_v1` 为 `needs_param_update`，`attention.quant_flash_attn` 与 `attention.quant_flash_attn_metadata` 的六个 Ascend C 实现为 `capture_safe`，其余默认实现声明 `not_capturable`。类名中的 `CUDAGraph`、固定 buffer 或 FakeTensor 不增加这个范围。
+图能力枚举中，`cann/attention/single_decode_fia_v1` 为 `needs_param_update`，`attention.quant_flash_attn` 与 `attention.quant_flash_attn_metadata` 的六个 Ascend C 实现以及 `deepseek_v41.mixed_quant_sparse_flash_mla`（`catlass_dsl/deepseek_v41/mixed_quant_sparse_flash_mla/Ascend950`）为 `capture_safe`，其余默认实现声明 `not_capturable`。类名中的 `CUDAGraph`、固定 buffer 或 FakeTensor 不增加这个范围。
 
 实验 Triton FA 的作者记录采用独立 scope；可从对应的实验 scope 查询。其支持域与默认 CATLASS FA 的同名公共入口仍须分别核对。代码：[IMPLEMENTATION](../../flashinfer/triton/attention/single_prefill_catlass/implementation.py)。
 
