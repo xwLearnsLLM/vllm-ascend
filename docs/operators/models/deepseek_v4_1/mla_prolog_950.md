@@ -1,0 +1,189 @@
+# mla_prolog_950
+
+DeepSeek V4.1 定制的 MXFP8 MLA 推理前处理算子，一次 launch 完成 QA/KV 投影、QA 的 RMSNorm 与 MXFP8 风格动态量化、QB 投影、partial RoPE 及分页 KV cache 原地写回。
+
+**支持模型：**
+- DeepseekV41-flash
+
+## 产品支持情况
+
+| 产品 | 是否支持 |
+| --- | :---: |
+| Atlas A2 系列产品 | × |
+| Atlas A3 系列产品 | × |
+| Ascend950 系列 | √ |
+
+## 函数原型
+
+```python
+from flashinfer.deepseek_v4_1 import mla_prolog_950
+
+q_out, qr_out, descale_qr_out = mla_prolog_950(
+    x,
+    descale_x,
+    wqa,
+    wqb,
+    wkv,
+    descale_wqa,
+    descale_wqb,
+    descale_wkv,
+    norm_weight_qr,
+    norm_weight_kv,
+    rope_sin,
+    rope_cos,
+    cache_index,
+    kv_cache,
+    *,
+    norm_eps=1e-6,
+    backend=None,
+    kernel_id=None,
+)
+```
+
+## 功能说明
+
+### 计算公式
+
+以下公式按逻辑形状描述。$b(\cdot)$ 表示对应中间结果逐元素的 BF16 物化，$\odot$ 表示逐元素乘法；固定维度符号的取值见“符号与常量”。
+
+**MXFP8 输入与权重的反量化。** 对长度为 $L$ 的向量 $z$ 与 shape 为 `[*, L/64, 2]` 的 E8M0 scale $s$，令第 $g$ 个 32 通道组的 E8M0 指数字节为 $e_g=\mathrm{uint8}(s_{\cdot,\lfloor g/2\rfloor,g\bmod 2})$，定义
+
+$$
+\operatorname{deq}(z,s)_j=\operatorname{dequant}_{\mathrm{e4m3}}(z_j)\cdot 2^{e_{\lfloor j/32\rfloor}-127},\qquad 0\le j<L.
+$$
+
+按该定义分别反量化激活与权重，得到 $\tilde X\in\mathbb{R}^{T\times H}$、$\tilde W_{qa}\in\mathbb{R}^{R\times H}$、$\tilde W_{kv}\in\mathbb{R}^{H_{ckv}\times H}$ 与 $\tilde W_{qb}\in\mathbb{R}^{U\times R}$。
+
+**QA/KV 投影与 RMSNorm。** 对长度为 $L$ 的向量 $z$、affine 权重 $\gamma$ 和 $\epsilon$，RMSNorm 定义为
+
+$$
+\operatorname{RMSNorm}(z;\gamma,\epsilon)=b\left(z\odot\gamma\left(\frac{1}{L}\sum_{j=0}^{L-1}z_j^2+\epsilon\right)^{-1/2}\right).
+$$
+
+两路投影及 QA 的 RMSNorm 为：
+
+$$
+A=b\left(\tilde X\tilde W_{qa}^{T}\right),\qquad
+Q_r=\operatorname{RMSNorm}(A;\mathrm{norm\_weight\_qr},\epsilon),
+$$
+
+$$
+V_0=b\left(\tilde X\tilde W_{kv}^{T}\right),\qquad
+V=\operatorname{RMSNorm}(V_0;\mathrm{norm\_weight\_kv},\epsilon).
+$$
+
+两路 RMSNorm 共用 `norm_eps` 给出的 $\epsilon$。`qr_out` 输出即 $Q_r\in\mathbb{R}^{T\times R}$。
+
+**QR 的动态 MXFP8 量化与 Q-B 投影。** 对 $Q_r$ 的第 $t$ 行按每 32 通道分组，第 $g$ 组峰值 $p_{t,g}=\max_{j\in g}|Q_{r,t,j}|$，E8M0 指数与量化值定义为：
+
+$$
+e^{qr}_{t,g}=\left\lceil \log_2\left(\frac{\max(p_{t,g},10^{-4})}{448}\right)\right\rceil+127,
+$$
+
+$$
+Q^q_{r,t,j}=\operatorname{cast}_{\mathrm{e4m3}}\left(\operatorname{clip}\left(Q_{r,t,j}\cdot 2^{127-e^{qr}_{t,\lfloor j/32\rfloor}},-448,448\right)\right).
+$$
+
+`descale_qr_out` 输出为 $e^{qr}$ 对应的 E8M0 字节张量。按上述规则反量化 $Q^q_r$ 与 $W_{qb}$ 后完成 Q-B 投影：
+
+$$
+Q_0=b\left(\tilde Q_r\tilde W_{qb}^{T}\right)\in\mathbb{R}^{T\times U},
+$$
+
+再将 $Q_0$ 按每个 head 的 $D$ 维重排为 $[T,N,D]$。
+
+**Partial RoPE。** 对每个 head 向量的最后 $Dr$ 维，以相邻偶、奇通道为一对；前 $D-Dr$ 维保持不变。对第 $t$ 个 token 和 $0\le j<Dr/2$：
+
+$$
+\begin{aligned}
+\rho_t(z)_{D-Dr+2j}&=b\left(z_{D-Dr+2j}\cos_{t,2j}-z_{D-Dr+2j+1}\sin_{t,2j}\right),\\
+\rho_t(z)_{D-Dr+2j+1}&=b\left(z_{D-Dr+2j}\sin_{t,2j+1}+z_{D-Dr+2j+1}\cos_{t,2j+1}\right).
+\end{aligned}
+$$
+
+对每个 Q head 执行 $\rho_t$ 得到 `q_out` $\in\mathbb{R}^{T\times N\times D}$；对 KV 向量执行 $\rho_t$ 得到 $K_t=\rho_t(V_t)\in\mathbb{R}^{D}$。
+
+**KV cache 量化写回。** 对每个 token 的 $K_t$ 按 MXFP8 规则做 32 通道分组量化，得到 512 字节 E4M3FN payload 与 16 字节 E8M0 scale，拼成 `KV_ROW` 字节记录。若 `cache_index[t]` 为扁平槽位号 $u=pB+b$ 且 $0\le u<PB$，则原地写入
+
+$$
+\mathrm{kv\_cache}[p,b,0,:]\leftarrow \operatorname{record}(K_t).
+$$
+
+负值或越界槽位跳过该 token 的写回；未被寻址的 cache 行保持原值。
+
+### 伪代码
+
+```text
+def mla_prolog_950(x, descale_x, wqa, wqb, wkv, descale_wqa, descale_wqb, descale_wkv,
+                   norm_weight_qr, norm_weight_kv, rope_sin, rope_cos, cache_index, kv_cache,
+                   *, norm_eps=1e-6, backend=None, kernel_id=None):
+    xd = dequant_mxfp8(x, descale_x)
+    qa = b(xd @ dequant_mxfp8(wqa, descale_wqa).T)
+    kv = b(xd @ dequant_mxfp8(wkv, descale_wkv).T)
+    qr_out = rmsnorm(qa, norm_weight_qr, norm_eps)
+    qr8, descale_qr_out = quant_mxfp8(qr_out)
+    q_out = b(dequant_mxfp8(qr8, descale_qr_out) @ dequant_mxfp8(wqb, descale_wqb).T)
+    q_out = rope(q_out.reshape(T, N, D), rope_sin, rope_cos)
+    kv = rope(rmsnorm(kv, norm_weight_kv, norm_eps), rope_sin, rope_cos)
+    kv8, kv_scale = quant_mxfp8(kv)
+    write_cache(kv_cache, cache_index, kv8, kv_scale)
+    return q_out, qr_out, descale_qr_out
+```
+
+## 符号与常量
+
+| 符号 | 含义 | 取值 |
+| --- | --- | --- |
+| `T` | token 总数 | 由 `x.shape[0]` 推导，正整数 |
+| `P` | `kv_cache` 页数 | 正整数 |
+| `B` | 每页可容纳的 token 槽位数 | 正整数 |
+| `H` | 隐藏层维度 | 常量 `5120` |
+| `R` | Query 压缩维度（Q-LoRA） | 常量 `1280` |
+| `Hckv` | KV 压缩维度 | 常量 `512` |
+| `N` | Q head 数 | 常量 `64` |
+| `D` | 每 head 维度 | 常量 `512` |
+| `Dr` | 每 head RoPE 维度 | 常量 `64` |
+| `U` | Q 上投影输出宽度 | `N × D = 32768` |
+| `KV_ROW` | 分页 KV 每槽字节数 | `Hckv + Hckv / 32 = 528` |
+
+## 参数说明
+
+### 输入
+
+| 参数 | 形状 | 数据类型 | 格式 | 说明 |
+| --- | --- | --- | :---: | --- |
+| `x` | `[T, H]` | float8_e4m3fn | ND | 已量化的 token 激活 |
+| `descale_x` | `[T, H/64, 2]` | float8_e8m0fnu | ND | 激活 scale；每 32 通道一个 E8M0 字节，按 64 通道成对打包 |
+| `wqa` | `[R, H]` | float8_e4m3fn | ND | QA 投影权重 |
+| `wqb` | `[U, R]` | float8_e4m3fn | ND | QB 投影权重 |
+| `wkv` | `[Hckv, H]` | float8_e4m3fn | ND | KV 投影权重 |
+| `descale_wqa` | `[R, H/64, 2]` | float8_e8m0fnu | ND | QA 权重 scale |
+| `descale_wqb` | `[U, R/64, 2]` | float8_e8m0fnu | ND | QB 权重 scale |
+| `descale_wkv` | `[Hckv, H/64, 2]` | float8_e8m0fnu | ND | KV 权重 scale |
+| `norm_weight_qr` | `[R]` | bfloat16 | ND | QR 分支的 RMSNorm 权重 |
+| `norm_weight_kv` | `[Hckv]` | bfloat16 | ND | KV 分支的 RMSNorm 权重 |
+| `rope_sin` | `[T, 1, 1, Dr]` | float32 | ND | 尾部 RoPE 的 sin 表 |
+| `rope_cos` | `[T, 1, 1, Dr]` | float32 | ND | 尾部 RoPE 的 cos 表 |
+| `cache_index` | `[T]` | int64 | ND | 扁平缓存槽位号；负值和越界值跳过该 token 的缓存写回 |
+| `kv_cache` | `[P, B, 1, KV_ROW]` | float8_e4m3fn | ND | 分页 KV cache；每槽先存 `Hckv` 字节 E4M3FN payload，再存 `Hckv/32` 字节 E8M0 scale 原始字节 |
+
+### 输出
+
+| 参数 | 形状 | 数据类型 | 格式 | 说明 |
+| --- | --- | --- | :---: | --- |
+| `q_out` | `[T, N, D]` | bfloat16 | ND | 尾部完成 RoPE 的 Q；底层缓冲按 16 行对齐，返回切片只包含有效行 |
+| `qr_out` | `[T, R]` | bfloat16 | ND | QA 投影经 RMSNorm 后的公开输出 |
+| `descale_qr_out` | `[T, R/32]` | float8_e8m0fnu | ND | 每 32 通道一个 E8M0 QR scale |
+
+### 属性
+
+| 属性 | 类型 | 默认值 | 约束 |
+| --- | --- | --- | --- |
+| `norm_eps` | float64 | `1e-6` | 须为有限正数；调用方可传入其他合法值 |
+
+## 公共约束与边界
+
+- 输入、输出必须位于同一 NPU；所有张量必须连续且存储偏移为 0。
+- `T`、`P`、`B` 为正整数；`cache_index` 中负值和越界值跳过该 token 的写回。
+- `kv_cache` 不得与任何只读输入共享存储；使用同一缓存槽位的跨流调用由调用方排序。
+- 4 维张量在 TorchNPU 上默认标注为 NCHW（format 0），本算子同时接受该标注与显式 ND；其余维度为 ND。
