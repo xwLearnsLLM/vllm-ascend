@@ -1,4 +1,4 @@
-"""CPU reference helpers and deterministic test cases for deepseek_v41.mixed_quant_sparse_flash_mla."""
+"""CPU reference helpers and deterministic test cases for deepseek_v4_1.mixed_quant_sparse_flash_mla."""
 
 
 def dequant_ori_528(records):

@@ -16,7 +16,7 @@ DeepSeek V4.1 混合量化稀疏 MLA 注意力算子，直接消费分页量化 
 ## 接口
 
 ```python
-from flashinfer.deepseek_v41 import mixed_quant_sparse_flash_mla
+from flashinfer.deepseek_v4_1 import mixed_quant_sparse_flash_mla
 
 out, lse = mixed_quant_sparse_flash_mla(
     q,
@@ -31,7 +31,6 @@ out, lse = mixed_quant_sparse_flash_mla(
     seqused_q=None,
     seqused_ori_kv=None,
     seqused_cmp_kv=None,
-    cmp_residual_kv=None,
     cmp_topk_length=None,
     sinks=None,
     *,
@@ -118,8 +117,8 @@ def mixed_quant_sparse_flash_mla(q, ori_kv, cmp_kv=None, cmp_sparse_indices=None
                                  cu_seqlens_q=None, cu_seqlens_ori_kv=None,
                                  cu_seqlens_cmp_kv=None, seqused_q=None,
                                  seqused_ori_kv=None, seqused_cmp_kv=None,
-                                 cmp_residual_kv=None, cmp_topk_length=None,
-                                 sinks=None, *, cmp_ratio=1, ori_mask_mode=0,
+                                 cmp_topk_length=None, sinks=None, *,
+                                 cmp_ratio=1, ori_mask_mode=0,
                                  cmp_mask_mode=0, ori_win_left=-1, ori_win_right=-1,
                                  layout_q="TND", layout_kv="PA_BBND",
                                  softmax_scale=0.0, return_softmax_lse=False,
@@ -170,7 +169,6 @@ def mixed_quant_sparse_flash_mla(q, ori_kv, cmp_kv=None, cmp_sparse_indices=None
 | `seqused_q` | `[B]` | int32 | ND | 每个序列的有效 query 长度 |
 | `seqused_ori_kv` | `[B]` | int32 | ND | `layout_kv="PA_BBND"` 时必选 |
 | `seqused_cmp_kv` | `[B]` | int32 | ND | `layout_kv="PA_BBND"` 且传入 `cmp_kv` 时必选 |
-| `cmp_residual_kv` | `[B]` | int32 | ND | 保留参数，当前须为 `None` |
 | `cmp_topk_length` | `[T]` | int32 | ND | 可选，每个 query token 的有效 top-k 长度 |
 | `sinks` | `[H]` | float32 | ND | 可选，逐 head attention sink 偏置 |
 
@@ -205,5 +203,4 @@ def mixed_quant_sparse_flash_mla(q, ori_kv, cmp_kv=None, cmp_sparse_indices=None
 - 传入 `cmp_kv` 时必须提供 `cmp_sparse_indices`（CSA 路径）；省略 `cmp_kv` 时 `cmp_sparse_indices` 须为 `None` 且 `cmp_mask_mode=0`（SWA 路径）。
 - `cmp_ratio` 只能为 `1` 或 `2`；`cmp_mask_mode` 只能为 `0` 或 `3`；`ori_mask_mode=4` 时必须提供非负的 `ori_win_left`/`ori_win_right`。
 - `cmp_sparse_indices` 必须为 int32、每个 query token 一行且 `topk ≥ 1`；`cmp_topk_length` 非空时每个 query token 一个长度。
-- `cmp_residual_kv` 当前仅支持 `None`。
-- 后端 `catlass_dsl` 依赖可选包 `ascend-catlass`，且 `FLASHINFER_NPU_JIT_DISABLE=1` 时不可用。
+- 支持 AOT 预编译产物复用：构建阶段预编译的 CATLASS 产物通过其编译缓存命中，运行期不重新编译。

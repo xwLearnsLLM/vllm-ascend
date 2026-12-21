@@ -136,6 +136,7 @@ def family(row):
             "lora",
             "vision",
             "deepseek_v41",
+            "deepseek_v4_1",
         )
     ):
         return "model.specialized"

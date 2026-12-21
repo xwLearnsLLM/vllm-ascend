@@ -1,4 +1,4 @@
-"""Model-owned contract for deepseek_v41.mixed_quant_sparse_flash_mla.
+"""Model-owned contract for deepseek_v4_1.mixed_quant_sparse_flash_mla.
 
 The operator consumes paged quantized KV records. The original (windowed) branch
 accepts the 528-byte FP8 group32 records of DeepSeek V4.1; the compressed
@@ -12,7 +12,7 @@ which covers Prefill, Decode and Draft.
 from flashinfer.operators import Invocation, OperatorDefinition, OutputSpec
 from flashinfer.runtime import InferenceSpec
 
-OP = "deepseek_v41.mixed_quant_sparse_flash_mla"
+OP = "deepseek_v4_1.mixed_quant_sparse_flash_mla"
 
 TENSOR_SHAPES = (
     ("Tokens", "Heads", "D"),
@@ -38,7 +38,6 @@ INPUT_NAMES = (
     "seqused_q",
     "seqused_ori_kv",
     "seqused_cmp_kv",
-    "cmp_residual_kv",
     "cmp_topk_length",
     "sinks",
 )
@@ -88,7 +87,6 @@ def _contract(
     seqused_q,
     seqused_ori_kv,
     seqused_cmp_kv,
-    cmp_residual_kv,
     cmp_topk_length,
     sinks,
     *,
@@ -198,7 +196,6 @@ def _contract(
         ("seqused_q", seqused_q, batch),
         ("seqused_ori_kv", seqused_ori_kv, batch),
         ("seqused_cmp_kv", seqused_cmp_kv, batch),
-        ("cmp_residual_kv", cmp_residual_kv, batch),
     ):
         if tensor is None:
             continue
@@ -228,7 +225,6 @@ def _contract(
         ("seqused_q", seqused_q),
         ("seqused_ori_kv", seqused_ori_kv),
         ("seqused_cmp_kv", seqused_cmp_kv),
-        ("cmp_residual_kv", cmp_residual_kv),
         ("cmp_topk_length", cmp_topk_length),
         ("sinks", sinks),
     ):
@@ -270,7 +266,6 @@ def metadata_reason(
     seqused_q,
     seqused_ori_kv,
     seqused_cmp_kv,
-    cmp_residual_kv,
     cmp_topk_length,
     sinks,
     *,
@@ -299,7 +294,6 @@ def metadata_reason(
         seqused_q,
         seqused_ori_kv,
         seqused_cmp_kv,
-        cmp_residual_kv,
         cmp_topk_length,
         sinks,
         cmp_ratio=int(cmp_ratio),
@@ -334,7 +328,6 @@ def infer(arguments, layouts):
         inputs[11],
         inputs[12],
         inputs[13],
-        inputs[14],
         cmp_ratio=attrs["cmp_ratio"],
         ori_mask_mode=attrs["ori_mask_mode"],
         cmp_mask_mode=attrs["cmp_mask_mode"],
@@ -366,8 +359,8 @@ def validate_values(arguments):
 
 OPERATOR = OperatorDefinition(
     name="mixed_quant_sparse_flash_mla",
-    domain="deepseek_v41",
-    model="deepseek_v41",
+    domain="deepseek_v4_1",
+    model="deepseek_v4_1",
     op=OP,
     schema=(
         "(Tensor q, Tensor ori_kv, Tensor? cmp_kv=None, "
@@ -376,7 +369,6 @@ OPERATOR = OperatorDefinition(
         "Tensor? cu_seqlens_q=None, Tensor? cu_seqlens_ori_kv=None, "
         "Tensor? cu_seqlens_cmp_kv=None, Tensor? seqused_q=None, "
         "Tensor? seqused_ori_kv=None, Tensor? seqused_cmp_kv=None, "
-        "Tensor? cmp_residual_kv=None, "
         "Tensor? cmp_topk_length=None, Tensor? sinks=None, "
         "*, int cmp_ratio=1, int ori_mask_mode=0, "
         "int cmp_mask_mode=0, int ori_win_left=-1, int ori_win_right=-1, "

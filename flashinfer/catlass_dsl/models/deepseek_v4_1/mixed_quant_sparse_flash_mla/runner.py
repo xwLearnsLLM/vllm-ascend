@@ -6,9 +6,9 @@ from threading import Lock
 class CatlassMixedQuantSparseFlashMlaRunner:
     """Forward the SWA/CSA Tensor ABI to the CATLASS kernel.
 
-    The kernel owns its JIT cache and submits every launch on the current
-    TorchNPU stream, so the runner only enforces the shared JIT policy and
-    rebuilds the keyword arguments from the declared order.
+    The kernel prefers a verified AOT artifact and falls back to CATLASS JIT
+    when available; every launch is submitted on the current TorchNPU stream.
+    The runner only rebuilds keyword arguments from the declared order.
     """
 
     def __init__(self, _descriptor):
@@ -30,7 +30,6 @@ class CatlassMixedQuantSparseFlashMlaRunner:
         seqused_q,
         seqused_ori_kv,
         seqused_cmp_kv,
-        cmp_residual_kv,
         cmp_topk_length,
         sinks,
     ):
@@ -47,7 +46,6 @@ class CatlassMixedQuantSparseFlashMlaRunner:
             seqused_q,
             seqused_ori_kv,
             seqused_cmp_kv,
-            cmp_residual_kv,
             cmp_topk_length,
             sinks,
         )
@@ -112,7 +110,6 @@ class CatlassMixedQuantSparseFlashMlaRunner:
                         "seqused_q",
                         "seqused_ori_kv",
                         "seqused_cmp_kv",
-                        "cmp_residual_kv",
                         "cmp_topk_length",
                         "sinks",
                     ),
@@ -139,7 +136,6 @@ class CatlassMixedQuantSparseFlashMlaRunner:
         seqused_q,
         seqused_ori_kv,
         seqused_cmp_kv,
-        cmp_residual_kv,
         cmp_topk_length,
         sinks,
         out=None,
@@ -158,10 +154,6 @@ class CatlassMixedQuantSparseFlashMlaRunner:
     ):
         import torch
 
-        from flashinfer import config
-
-        if config.jit_disabled():
-            raise RuntimeError("CATLASS requires JIT (FLASHINFER_NPU_JIT_DISABLE=1)")
         try:
             from catlass import tla  # noqa: F401
         except ModuleNotFoundError as error:
@@ -182,7 +174,6 @@ class CatlassMixedQuantSparseFlashMlaRunner:
             seqused_q,
             seqused_ori_kv,
             seqused_cmp_kv,
-            cmp_residual_kv,
             cmp_topk_length,
             sinks,
         )

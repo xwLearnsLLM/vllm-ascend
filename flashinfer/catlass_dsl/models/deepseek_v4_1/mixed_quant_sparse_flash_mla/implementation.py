@@ -5,20 +5,20 @@ from flashinfer.operators.author_api import (
     PythonKernel,
     Support,
 )
-from flashinfer.operators.models.deepseek_v41.mixed_quant_sparse_flash_mla.operator import (
+from flashinfer.operators.models.deepseek_v4_1.mixed_quant_sparse_flash_mla.operator import (
     OPERATOR,
 )
-from flashinfer.runtime import GraphCapability
+from flashinfer.runtime import CompileMode, GraphCapability
 from flashinfer.runtime.schema import GraphReplaySpec, ShapeRange
 
 from .runner import CatlassMixedQuantSparseFlashMlaRunner
 
 
-_KERNEL_ID = "catlass_dsl/deepseek_v41/mixed_quant_sparse_flash_mla/Ascend950"
+_KERNEL_ID = "catlass_dsl/deepseek_v4_1/mixed_quant_sparse_flash_mla/Ascend950"
 _GRAPH_REPLAY = GraphReplaySpec(
     validated_kernel_id=_KERNEL_ID,
     validation_tests=(
-        "tests/operators/models/deepseek_v41/test_mixed_quant_sparse_flash_mla.py::test_graph_capture_replay_matches_eager",
+        "tests/operators/models/deepseek_v4_1/test_mixed_quant_sparse_flash_mla.py::test_graph_capture_replay_matches_eager",
     ),
     validated_environment=("Ascend950DT; torch 2.10.0+cpu; torch_npu 2.10.0.post7; CANN 9.3.0; CATLASS Python 2.3.0"),
     strategy="none",
@@ -56,5 +56,6 @@ IMPLEMENTATION = CatlassDslImplementation(
     graph_capability=GraphCapability.CAPTURE_SAFE,
     graph_replay=_GRAPH_REPLAY,
     source=PythonKernel(language="catlass_dsl"),
+    compile_mode=CompileMode.AOT,
     runner_factory=CatlassMixedQuantSparseFlashMlaRunner,
 )

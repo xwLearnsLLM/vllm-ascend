@@ -1,12 +1,12 @@
-"""Contract, namespace, numerical, and graph-replay tests for deepseek_v41.mixed_quant_sparse_flash_mla."""
+"""Contract, namespace, numerical, and graph-replay tests for deepseek_v4_1.mixed_quant_sparse_flash_mla."""
 
 import pytest
 import torch
 
 import flashinfer
 from flashinfer.npu import graph_requirements
-from flashinfer.operators.models.deepseek_v41.mixed_quant_sparse_flash_mla.cases import golden
-from flashinfer.operators.models.deepseek_v41.mixed_quant_sparse_flash_mla.operator import OPERATOR
+from flashinfer.operators.models.deepseek_v4_1.mixed_quant_sparse_flash_mla.cases import golden
+from flashinfer.operators.models.deepseek_v4_1.mixed_quant_sparse_flash_mla.operator import OPERATOR
 from flashinfer.runtime import (
     Backend,
     CompileMode,
@@ -18,8 +18,8 @@ from flashinfer.runtime import (
 )
 
 
-OP = "deepseek_v41.mixed_quant_sparse_flash_mla"
-KERNEL_ID = "catlass_dsl/deepseek_v41/mixed_quant_sparse_flash_mla/Ascend950"
+OP = "deepseek_v4_1.mixed_quant_sparse_flash_mla"
+KERNEL_ID = "catlass_dsl/deepseek_v4_1/mixed_quant_sparse_flash_mla/Ascend950"
 
 
 def _make_ori_records(pages, page_size, seed=0):
@@ -88,15 +88,14 @@ def _build_inputs(
         seqused_q=seq_q,
         seqused_ori_kv=seq_ori,
         seqused_cmp_kv=seq_cmp,
-        cmp_residual_kv=None,
         cmp_topk_length=ll,
         sinks=sinks,
     )
 
 
 def test_model_namespace_exposure():
-    assert hasattr(flashinfer, "deepseek_v41")
-    assert hasattr(flashinfer.deepseek_v41, "mixed_quant_sparse_flash_mla")
+    assert hasattr(flashinfer, "deepseek_v4_1")
+    assert hasattr(flashinfer.deepseek_v4_1, "mixed_quant_sparse_flash_mla")
     assert not hasattr(flashinfer, "mixed_quant_sparse_flash_mla")
 
 
@@ -122,7 +121,7 @@ def test_contract_and_dispatch(monkeypatch):
 
     descriptor = get_global_registry().get(KERNEL_ID)
     assert descriptor.backend == Backend.CATLASS_DSL
-    assert descriptor.compile_mode == CompileMode.JIT
+    assert descriptor.compile_mode == CompileMode.AOT
     assert descriptor.graph_capability == GraphCapability.CAPTURE_SAFE
     assert graph_requirements(KERNEL_ID) == (GraphCapability.CAPTURE_SAFE, ())
 
@@ -172,7 +171,7 @@ def test_npu_numerical_acceptance(with_cmp, ori_win_right, return_lse, dtype):
         softmax_scale=512**-0.5,
         return_softmax_lse=return_lse,
     )
-    out, lse = flashinfer.deepseek_v41.mixed_quant_sparse_flash_mla(**args, **kw)
+    out, lse = flashinfer.deepseek_v4_1.mixed_quant_sparse_flash_mla(**args, **kw)
     torch.npu.synchronize()
 
     ref_out, ref_lse = golden(
@@ -221,12 +220,12 @@ def test_graph_capture_replay_matches_eager():
         return_softmax_lse=False,
     )
     with torch.npu.stream(torch.npu.Stream()):
-        eager_out, _ = flashinfer.deepseek_v41.mixed_quant_sparse_flash_mla(**args, **kw)
+        eager_out, _ = flashinfer.deepseek_v4_1.mixed_quant_sparse_flash_mla(**args, **kw)
         torch.npu.synchronize()
 
         g = torch.npu.NPUGraph()
         with torch.npu.graph(g, stream=torch.npu.current_stream()):
-            graph_out, _ = flashinfer.deepseek_v41.mixed_quant_sparse_flash_mla(**args, **kw)
+            graph_out, _ = flashinfer.deepseek_v4_1.mixed_quant_sparse_flash_mla(**args, **kw)
         g.replay()
         torch.npu.synchronize()
         assert torch.allclose(eager_out.float(), graph_out.float(), atol=1e-2, rtol=1e-2)
@@ -289,7 +288,7 @@ def test_npu_noncontiguous_pa_bbnd_axis0(with_cmp):
         softmax_scale=512**-0.5,
         return_softmax_lse=False,
     )
-    out, _ = flashinfer.deepseek_v41.mixed_quant_sparse_flash_mla(**args, **kw)
+    out, _ = flashinfer.deepseek_v4_1.mixed_quant_sparse_flash_mla(**args, **kw)
     torch.npu.synchronize()
 
     ref_out, _ = golden(

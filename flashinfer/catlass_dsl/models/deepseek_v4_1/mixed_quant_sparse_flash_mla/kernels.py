@@ -8219,7 +8219,6 @@ def _sparse_flash_mla_csa_impl(
     cu_q: tla.Tensor,
     cu_kv: tla.Tensor,
     cu_cmp: tla.Tensor,
-    resid: tla.Tensor,
     sinks: tla.Tensor,
     out: tla.Tensor,
     lse: tla.Tensor,
@@ -9754,7 +9753,6 @@ def sparse_flash_mla_csa_kernel(
     cu_q: tla.Tensor,
     cu_kv: tla.Tensor,
     cu_cmp: tla.Tensor,
-    resid: tla.Tensor,
     sinks: tla.Tensor,
     out: tla.Tensor,
     lse: tla.Tensor,
@@ -9823,7 +9821,6 @@ def sparse_flash_mla_csa_kernel(
         cu_q,
         cu_kv,
         cu_cmp,
-        resid,
         sinks,
         out,
         lse,
@@ -9895,7 +9892,6 @@ def sparse_flash_mla_swa_fused_kernel(
     cu_q: tla.Tensor,
     cu_kv: tla.Tensor,
     cu_cmp: tla.Tensor,
-    resid: tla.Tensor,
     sinks: tla.Tensor,
     out: tla.Tensor,
     lse: tla.Tensor,
@@ -9964,7 +9960,6 @@ def sparse_flash_mla_swa_fused_kernel(
         cu_q,
         cu_kv,
         cu_cmp,
-        resid,
         sinks,
         out,
         lse,
@@ -12228,7 +12223,6 @@ def _fa_s2_max_num(
     win_r,
     cmp_mask_mode,
     cmp_ratio,
-    resid,
     block_num,
     g_split,
 ):
@@ -12357,7 +12351,6 @@ def attention_run(
     seqused_q,
     seqused_ori_kv,
     seqused_cmp_kv,
-    cmp_residual_kv,
     cmp_topk_length,
     sinks,
     softmax_scale,
@@ -12390,7 +12383,6 @@ def attention_run(
         _metadata_cache_key(seqused_q),
         _metadata_cache_key(seqused_ori_kv),
         _metadata_cache_key(seqused_cmp_kv),
-        id(cmp_residual_kv),
         id(cmp_topk_length),
         id(sinks),
         None if softmax_scale is None else float(softmax_scale),
@@ -12535,7 +12527,6 @@ def attention_run(
         ("seqused_q", seqused_q),
         ("seqused_ori_kv", seqused_ori_kv),
         ("seqused_cmp_kv", seqused_cmp_kv),
-        ("cmp_residual_kv", cmp_residual_kv),
     ):
         if value is not None:
             _check_tensor(name, value, torch.int32)
@@ -12755,11 +12746,6 @@ def attention_run(
         cmp2 = _bind_record_destination(cmp_kv, cmp_width, cmp_rows_idx, paged=paged)
     sinks_use = sinks if sinks is not None else torch.zeros(heads, dtype=f32, device=device)
     has_sinks = 0 if sinks is None else 1
-    resid = (
-        cmp_residual_kv.reshape(-1).to(i32).contiguous()
-        if cmp_residual_kv is not None and cmp_ratio > 1 and (cmp_mask_mode != 0)
-        else _scratch(device, num_seqs, i32, zero=True)
-    )
     kv_layout = _LAYOUT_CONST[layout_kv]
     is_vec = _vectorize_flag(
         route,
@@ -12789,7 +12775,6 @@ def attention_run(
             )
         q_cap = [0, _cu_q_total]
         cmp_topk_cap = [int(cmp_sparse_indices.shape[-1])] if cmp_sparse_indices is not None else None
-        resid_cap = 0
         tiling[1] = _fa_s2_max_num(
             route,
             q_cap,
@@ -12802,7 +12787,6 @@ def attention_run(
             int(ori_win_right),
             cmp_mask_mode,
             cmp_ratio,
-            [resid_cap],
             block_num,
             g_split,
         )
@@ -13088,7 +13072,6 @@ def attention_run(
             _tla_tensor(cu_q_t),
             _tla_tensor(cu_kv_t),
             _tla_tensor(cu_cmp_t),
-            _tla_tensor(resid),
             _tla_tensor(sinks_use2),
             _tla_tensor(out_use),
             _tla_tensor(lse_use),
@@ -13109,7 +13092,6 @@ def attention_run(
                 cu_q_t,
                 cu_kv_t,
                 cu_cmp_t,
-                resid,
                 sinks_use2,
                 out_use,
                 lse_use,
@@ -13181,8 +13163,8 @@ def attention_run(
         if split_records or batched_records:
             uniform_ori = False
             uniform_cmp = False
-            tensor_args = tensor_args[:10] + tensor_args[11:14] + tensor_args[15:]
-            tensor_shapes = tensor_shapes[:10] + tensor_shapes[11:14] + tensor_shapes[15:]
+            tensor_args = tensor_args[:10] + tensor_args[10:13] + tensor_args[14:]
+            tensor_shapes = tensor_shapes[:10] + tensor_shapes[10:13] + tensor_shapes[14:]
             const_args = (
                 num_seqs,
                 cmp_w,
@@ -13603,7 +13585,6 @@ def _used_pages(
     seqused,
     block_table,
     ratio=1,
-    residual=None,
     side="ori",
     mask_mode=0,
     win_left=-1,
@@ -13642,7 +13623,6 @@ def _used_pages(
     key = (
         _metadata_cache_key(block_table),
         _metadata_cache_key(seqused),
-        _metadata_cache_key(residual),
         tuple(block_table.shape),
         int(ratio),
         side,
@@ -13653,12 +13633,10 @@ def _used_pages(
         bool(has_sparse),
     )
     hit = _PAGE_CACHE.get(key)
-    if hit is not None and hit[0] is block_table and (hit[1] is seqused) and (hit[2] is residual):
-        return hit[3]
+    if hit is not None and hit[0] is block_table and (hit[1] is seqused):
+        return hit[2]
     bs = int(src_kv.shape[1])
     acts = [int(v) for v in seqused.reshape(-1).tolist()]
-    if residual is not None:
-        acts = [a + (int(r) + ratio - 1) // ratio for a, r in zip(acts, residual.reshape(-1).tolist())]
     narrow = side == "ori" and (not has_sparse) and (int(mask_mode) == 4) and (int(win_left) >= 0) and (int(act_q) > 0)
     pages = []
     seen = set()
@@ -13681,7 +13659,7 @@ def _used_pages(
                 pages.append(int(phys))
     if len(_PAGE_CACHE) >= 64:
         _PAGE_CACHE.clear()
-    _PAGE_CACHE[key] = (block_table, seqused, residual, pages)
+    _PAGE_CACHE[key] = (block_table, seqused, pages)
     return pages
 
 
@@ -13748,7 +13726,6 @@ def run(
     seqused_q=None,
     seqused_ori_kv=None,
     seqused_cmp_kv=None,
-    cmp_residual_kv=None,
     cmp_topk_length=None,
     sinks=None,
     softmax_scale=None,
@@ -13862,7 +13839,6 @@ def run(
             seqused_q=seqused_q,
             seqused_ori_kv=seqused_ori_kv,
             seqused_cmp_kv=seqused_cmp_kv,
-            cmp_residual_kv=cmp_residual_kv,
             cmp_topk_length=cmp_topk_length,
             softmax_scale=softmax_scale,
             cmp_ratio=cmp_ratio,
@@ -13960,7 +13936,6 @@ def run(
         seqused_q,
         seqused_ori_call,
         seqused_cmp_call,
-        cmp_residual_kv,
         _topk_length(cmp_sparse_indices, cmp_topk_length),
         sinks,
         scale,
@@ -14164,7 +14139,6 @@ def _validate_record_entry(
     seqused_q,
     seqused_ori_kv,
     seqused_cmp_kv,
-    cmp_residual_kv,
     cmp_topk_length,
     sinks,
     layout_q,
@@ -14238,7 +14212,6 @@ def _validate_record_entry(
         ("seqused_q", seqused_q, batch),
         ("seqused_ori_kv", seqused_ori_kv, batch),
         ("seqused_cmp_kv", seqused_cmp_kv, batch),
-        ("cmp_residual_kv", cmp_residual_kv, batch),
     ):
         if tensor is None:
             continue
@@ -15109,7 +15082,6 @@ def _record_kwargs(kwargs):
         "seqused_q",
         "seqused_ori_kv",
         "seqused_cmp_kv",
-        "cmp_residual_kv",
         "cmp_topk_length",
         "sinks",
         "softmax_scale",
@@ -15139,7 +15111,6 @@ def run_records(
     seqused_q=None,
     seqused_ori_kv=None,
     seqused_cmp_kv=None,
-    cmp_residual_kv=None,
     cmp_topk_length=None,
     sinks=None,
     softmax_scale=None,
@@ -15170,7 +15141,6 @@ def run_records(
         seqused_q,
         seqused_ori_kv,
         seqused_cmp_kv,
-        cmp_residual_kv,
         cmp_topk_length,
         sinks,
         layout_q,
@@ -15210,7 +15180,6 @@ def run_records(
             seqused_q=seqused_q,
             seqused_ori_kv=seqused_ori_kv,
             seqused_cmp_kv=_cmp_used,
-            cmp_residual_kv=None,
             cmp_topk_length=_cmp_topk,
             sinks=sinks,
             softmax_scale=softmax_scale,
@@ -15256,7 +15225,6 @@ def run_records(
                 seqused_q=seqused_q,
                 seqused_ori_kv=seqused_ori_kv,
                 seqused_cmp_kv=seqused_cmp_kv,
-                cmp_residual_kv=cmp_residual_kv,
                 cmp_topk_length=cmp_topk_length,
                 sinks=sinks,
                 softmax_scale=softmax_scale,
@@ -15354,7 +15322,6 @@ def run_records(
         seqused_q=seqused_q,
         seqused_ori_kv=seqused_ori_kv,
         seqused_cmp_kv=seqused_cmp_kv,
-        cmp_residual_kv=cmp_residual_kv,
         cmp_topk_length=cmp_topk_length,
         sinks=sinks,
         softmax_scale=softmax_scale,
@@ -15442,7 +15409,6 @@ def prepare_run_records(q, ori_kv=None, cmp_kv=None, **kwargs):
         kwargs.get("seqused_q"),
         kwargs.get("seqused_ori_kv"),
         kwargs.get("seqused_cmp_kv"),
-        kwargs.get("cmp_residual_kv"),
         kwargs.get("cmp_topk_length"),
         kwargs.get("sinks"),
         layout_q,
@@ -15474,7 +15440,6 @@ def prepare_run_records(q, ori_kv=None, cmp_kv=None, **kwargs):
         swa_kw["cmp_block_table"] = _cmp_bt
         swa_kw["cu_seqlens_cmp_kv"] = _cmp_cu
         swa_kw["seqused_cmp_kv"] = _cmp_used
-        swa_kw["cmp_residual_kv"] = None
         swa_kw["cmp_topk_length"] = _cmp_topk
         swa_kw["cmp_ratio"] = 1
         swa_kw["cmp_mask_mode"] = 0
@@ -15566,7 +15531,6 @@ def prepare_run_records(q, ori_kv=None, cmp_kv=None, **kwargs):
                     kw.get("seqused_cmp_kv"),
                     kw.get("cmp_block_table"),
                     int(kw.get("cmp_ratio", 1)),
-                    kw.get("cmp_residual_kv"),
                     side="cmp",
                 )
             )
