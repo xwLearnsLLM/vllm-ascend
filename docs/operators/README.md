@@ -27,7 +27,7 @@
 | `backend` | `None` | 指定后端，接受字符串或 `Backend` 枚举；不传按 [后端路由](../concepts/backend-routing.md) 选择 |
 | `kernel_id` | `None` | 指定具体 kernel，取值见该页 `实现` 表 |
 
-`mla_prolog`、`mla_prolog_opt`、`single_prefill_catlass`、`matmul`、`matmul_bias_silu` 不走这条装配路径，保留各自手写的入口，签名以所在页的 `函数原型` 为准。
+`mla_prolog_a3`、`mla_prolog_opt`、`single_prefill_catlass`、`matmul`、`matmul_bias_silu` 不走这条装配路径，保留各自手写的入口，签名以所在页的 `函数原型` 为准。
 
 装配逻辑在 [`flashinfer/operators/runtime.py`](../../flashinfer/operators/runtime.py) 的 `public_function`。
 
@@ -40,7 +40,6 @@
 | [`mixed_quant_flash_attn`](attention/mixed_quant_flash_attn.md) | A5 | BF16 Q / FP4 KV 混合量化分页 GQA |
 | [`mixed_quant_flash_attn_metadata`](attention/mixed_quant_flash_attn_metadata.md) | A5 | 为混合量化主算子生成 FA/FD 调度表 |
 | [`single_prefill_catlass`](attention/single_prefill_catlass.md) | A5、A2、A3 | 单请求稠密 prefill，CATLASS 实现 |
-| [`mla_prolog`](attention/mla_prolog.md) | A3 | DS4.1 MLA prolog 融合，含 KV cache 原地更新 |
 | [`mla_prolog_opt`](attention/mla_prolog_opt.md) | A5 | CATLASS Python MXFP8 MLA 前处理，支持动态 token 数、Query 分开或合并输出、分页 KV 缓存原地更新 |
 | [`block_indexer_rearrange`](attention/block_indexer_rearrange.md) | A2、A3 | TND 块级 TopK 索引展开 |
 | [`permute_qkv`](attention/permute_qkv.md) | A2、A3 | 按组重排并拼接 Q/K/V 头 |
@@ -74,6 +73,7 @@
 | 算子 | SoC | 说明 |
 | --- | --- | --- |
 | [`mixed_quant_sparse_flash_mla`](models/deepseek_v41/mixed_quant_sparse_flash_mla.md) | A5 | DeepSeek V4.1 混合量化稀疏 MLA（528B FP8 + 288B FP4，CATLASS DSL） |
+| [`mla_prolog_a3`](models/deepseek_v41/mla_prolog_a3.md) | A3 | DS4.1 MLA prolog 融合，含 KV cache 原地更新 |
 
 ## GEMM
 

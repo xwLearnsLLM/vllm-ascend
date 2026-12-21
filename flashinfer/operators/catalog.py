@@ -115,7 +115,9 @@ def install_exports(namespace, *, domain=None):
     from .runtime import public_function
 
     for record in entries():
-        if not record["export"]:
+        # Model-owned custom facades are installed through public_entry too;
+        # public_function resolves that facade instead of synthesizing one.
+        if not record["export"] and not record["model"]:
             continue
         # A model-owned operator is reachable only through its own
         # ``flashinfer.<model>`` namespace, never from the flat top level: the

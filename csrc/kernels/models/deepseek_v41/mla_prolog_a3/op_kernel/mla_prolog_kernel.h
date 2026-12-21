@@ -44,6 +44,7 @@
 #include "kernel_operator.h"
 
 #include <cstdint>
+#include <type_traits>
 
 using namespace Catlass;
 
@@ -60,8 +61,7 @@ constexpr uint32_t kMinHeads = 1;
 constexpr uint32_t kHeadDim = 512;
 constexpr uint32_t kNopeDim = 448;
 constexpr uint32_t kRopeDim = 64;
-constexpr uint32_t kCacheRowsPerPage = 128;
-constexpr uint32_t kMaxT = 4096;
+constexpr uint32_t kMaxT = 65536;
 constexpr uint32_t kWorkspaceStages = 2;
 // Split-K of the S0 dual projection: K=5120 is divided into per-split extents that
 // are multiples of kProjectionSplitKTile (e.g. {1792, 1792, 1536} for 3 splits), so
@@ -111,7 +111,7 @@ constexpr bool kEnableRopeScatter = true;
 constexpr bool kE1Pipeline = true;
 constexpr Arch::FlagID kE1ChunkQaFlag = 6;
 constexpr Arch::FlagID kE1ChunkKvFlag = 7;
-constexpr uint32_t kE1ChunkMTiles = 3U;
+constexpr uint32_t kE1ChunkMTiles = 4U;
 
 // narrowM is the host's 64-row M-tile tier (split=1, T in (128, 192]). AIC
 // chunks the Q stream by kE1ChunkMTiles * mTile while S1 always consumes
@@ -205,10 +205,15 @@ using Bf16MatmulDispatch = Gemm::MmadAtlasA2Pingpong<true>;
 using Bf16L1Tile = GemmShape<128, 256, 256>;
 using Bf16L0Tile = GemmShape<128, 256, 64>;
 using Bf16A = Gemm::GemmType<bfloat16_t, layout::RowMajor>;
+// Default ND weights: stored [N, K] row-major, so B is [K, N] ColumnMajor.
 using Bf16B = Gemm::GemmType<bfloat16_t, layout::ColumnMajor>;
+// Optional pre-packed FRACTAL_NZ weights [N/16, K/16, 16, 16]: the L1 copy is a
+// fractal-box copy instead of ColumnMajor nd2nz. Selected at runtime from the
+// host tiling flag; both instantiations stay in the image.
+using Bf16NzB = Gemm::GemmType<bfloat16_t, layout::nZ>;
 using Bf16C = Gemm::GemmType<float, layout::RowMajor>;
 using Bf16BlockMmad = Gemm::Block::BlockMmad<Bf16MatmulDispatch, Bf16L1Tile, Bf16L0Tile, Bf16A, Bf16B, Bf16C>;
-using Bf16Scheduler = Gemm::Block::GemmIdentityBlockSwizzle<3, 0>;
+using Bf16Scheduler = Gemm::Block::GemmIdentityBlockSwizzle<4, 0>;
 // Narrow-M rebalance granularity for the T in (kSplitProjectionMaxT,
 // kNarrowProjectionMaxT] tier: the single BM=128 BlockMmad instance above is
 // reused; only the scheduler grid granularity changes (MakeCoord(64, 256)).
@@ -216,15 +221,16 @@ using Bf16Scheduler = Gemm::Block::GemmIdentityBlockSwizzle<3, 0>;
 // the actual block shape (block_mmad_pingpong.hpp: GetTileLayout(actual m, k),
 // mPartActual), which is exactly how the M=96 tail tile already runs on the
 // BM=128 grid, so an M=64 scheduled tile is legal with the full 128-row L1/L0
-// tile as the static capacity bound. No second BlockMmad instantiation:
+// tile as the static capacity bound. No second M-tile BlockMmad instantiation:
 // a dual instantiation was measured to inflate the kernel image (~+35KiB on
 // the .o) and add a per-launch fixed cost that regressed every T by 2.5-15%.
+// The ND/NZ B-layout pair below is the one deliberate exception (one B copy
+// per call differs, so both layouts must be compiled).
 
 struct DualProjectionKernel {
     using ElementA = typename Bf16BlockMmad::ElementA;
     using LayoutA = typename Bf16BlockMmad::LayoutA;
     using ElementB = typename Bf16BlockMmad::ElementB;
-    using LayoutB = typename Bf16BlockMmad::LayoutB;
     using ElementC = typename Bf16BlockMmad::ElementC;
     using LayoutC = typename Bf16BlockMmad::LayoutC;
 
@@ -234,15 +240,17 @@ struct DualProjectionKernel {
         GM_ADDR x;
         LayoutA layoutA;
         GM_ADDR wQa;
-        LayoutB layoutQaB;
         GM_ADDR wKv;
-        LayoutB layoutKvB;
         GM_ADDR qa;
         LayoutC layoutQaC;
         GM_ADDR kv;
         LayoutC layoutKvC;
         uint32_t projectionSplits;
         uint32_t narrowM;
+        // 1: the named projection weight is BF16 FRACTAL_NZ; 0: plain ND
+        // [N, K]. The two weights are selected independently.
+        uint32_t wqaNz;
+        uint32_t wkvNz;
     };
 
     struct Arguments {
@@ -255,6 +263,8 @@ struct DualProjectionKernel {
         GM_ADDR kv;
         uint32_t projectionSplits;
         uint32_t narrowM;
+        uint32_t wqaNz;
+        uint32_t wkvNz;
     };
 
     static bool CanImplement(const Arguments& args)
@@ -274,9 +284,8 @@ struct DualProjectionKernel {
     static Params ToUnderlyingArguments(const Arguments& args, uint8_t*)
     {
         return Params{args.qaShape, args.kvShape, args.x,
-                      LayoutA::template MakeLayout<ElementA>(args.qaShape.m(), args.qaShape.k()), args.wQa,
-                      LayoutB::template MakeLayout<ElementB>(args.qaShape.k(), args.qaShape.n()), args.wKv,
-                      LayoutB::template MakeLayout<ElementB>(args.kvShape.k(), args.kvShape.n()), args.qa,
+                      LayoutA::template MakeLayout<ElementA>(args.qaShape.m(), args.qaShape.k()), args.wQa, args.wKv,
+                      args.qa,
                       // Interleaved partial layout [t][split][dim]: one token row owns
                       // kMaxProjectionSplits * n contiguous floats and split `s` of that
                       // row starts at an in-row offset of s * n (element units), so the
@@ -287,7 +296,7 @@ struct DualProjectionKernel {
                       args.kv,
                       LayoutC(args.kvShape.m(), args.kvShape.n() * kMaxProjectionSplits,
                               static_cast<typename LayoutC::LongIndex>(args.kvShape.n()) * kMaxProjectionSplits),
-                      args.projectionSplits, args.narrowM};
+                      args.projectionSplits, args.narrowM, args.wqaNz, args.wkvNz};
     }
 
     template <int32_t CORE_TYPE = g_coreType>
@@ -296,6 +305,29 @@ struct DualProjectionKernel {
     template <>
     CATLASS_DEVICE void operator()<AscendC::AIC>(const Params& params)
     {
+        if (params.wqaNz != 0U && params.wkvNz != 0U) {
+            RunAicSame<Bf16NzB>(params);
+        } else if (params.wqaNz == 0U && params.wkvNz == 0U) {
+            RunAicSame<Bf16B>(params);
+        } else if (params.wqaNz != 0U) {
+            RunAicMixed<Bf16NzB, Bf16B>(params);
+        } else {
+            RunAicMixed<Bf16B, Bf16NzB>(params);
+        }
+    }
+
+    // Same-layout fast path: one BlockMmad instance drives both projections;
+    // only the B layout differs between ND and NZ weights, and CATLASS picks
+    // the GM->L1 B copy from that layout type.
+    template <class BType>
+    CATLASS_DEVICE void RunAicSame(const Params& params)
+    {
+        using BlockMmad = Gemm::Block::BlockMmad<Bf16MatmulDispatch, Bf16L1Tile, Bf16L0Tile, Bf16A, BType, Bf16C>;
+        using ProjLayoutB = typename BlockMmad::LayoutB;
+        const ProjLayoutB layoutQaB =
+            ProjLayoutB::template MakeLayout<ElementB>(params.qaShape.k(), params.qaShape.n());
+        const ProjLayoutB layoutKvB =
+            ProjLayoutB::template MakeLayout<ElementB>(params.kvShape.k(), params.kvShape.n());
         // Scheduler M granularity: 64 on the narrow-M rebalance tier
         // (T in (128, 192], split=1), otherwise the native L1 tile M. The
         // BlockMmad instance and its static L1/L0 capacity are unchanged;
@@ -314,7 +346,7 @@ struct DualProjectionKernel {
         const uint32_t totalLoops = (qaLoops + kvLoops) * params.projectionSplits;
 
         Arch::Resource<Arch::AtlasA2> resource;
-        Bf16BlockMmad blockMmad(resource);
+        BlockMmad blockMmad(resource);
         AscendC::GlobalTensor<ElementA> gmX;
         AscendC::GlobalTensor<ElementB> gmWQa;
         AscendC::GlobalTensor<ElementB> gmWKv;
@@ -327,8 +359,9 @@ struct DualProjectionKernel {
         gmKv.SetGlobalBuffer(reinterpret_cast<__gm__ ElementC*>(params.kv));
 
         // E1b/F21 single-stream M-chunk pipeline: only the Q stream is chunk
-        // gated. qa chunk g = the 3 M-tiles [3g, 3g+3) x all qa N tiles (the Zn
-        // swizzle already enumerates the tiles chunk-major for chunk width 3).
+        // gated. qa chunk g = the kE1ChunkMTiles M-tiles [4g, 4g+4) x all
+        // qa N tiles (the Zn swizzle already enumerates tiles chunk-major for
+        // the matching width).
         // Each core announces every qa chunk exactly once, after its own tiles
         // of that chunk are done, empty chunks included. The KV stream is a
         // single group: every core runs all of its qa tiles before its kv
@@ -378,15 +411,15 @@ struct DualProjectionKernel {
             if (isQa) {
                 // In-row split offset of the [t][split][dim] layout (elements).
                 const uint64_t splitOffset = static_cast<uint64_t>(splitId) * params.qaShape.n();
-                blockMmad(gmX[params.layoutA.GetOffset(offsetA)], params.layoutA,
-                          gmWQa[params.layoutQaB.GetOffset(offsetB)], params.layoutQaB,
-                          gmQa[splitOffset + params.layoutQaC.GetOffset(offsetC)], params.layoutQaC, actualBlockShape);
+                blockMmad(gmX[params.layoutA.GetOffset(offsetA)], params.layoutA, gmWQa[layoutQaB.GetOffset(offsetB)],
+                          layoutQaB, gmQa[splitOffset + params.layoutQaC.GetOffset(offsetC)], params.layoutQaC,
+                          actualBlockShape);
             } else {
                 // In-row split offset of the [t][split][dim] layout (elements).
                 const uint64_t splitOffset = static_cast<uint64_t>(splitId) * params.kvShape.n();
-                blockMmad(gmX[params.layoutA.GetOffset(offsetA)], params.layoutA,
-                          gmWKv[params.layoutKvB.GetOffset(offsetB)], params.layoutKvB,
-                          gmKv[splitOffset + params.layoutKvC.GetOffset(offsetC)], params.layoutKvC, actualBlockShape);
+                blockMmad(gmX[params.layoutA.GetOffset(offsetA)], params.layoutA, gmWKv[layoutKvB.GetOffset(offsetB)],
+                          layoutKvB, gmKv[splitOffset + params.layoutKvC.GetOffset(offsetC)], params.layoutKvC,
+                          actualBlockShape);
             }
         }
         if (pipeOn) {
@@ -400,6 +433,116 @@ struct DualProjectionKernel {
                 ++qaAnnounced;
             }
             Arch::CrossCoreSetFlag<0x2, PIPE_FIX>(chunkKv);
+        }
+    }
+
+    // Mixed-layout path: w_qa and w_kv use different B layouts. Each core
+    // already processes all of its Q tiles before its K/V tiles, so run the
+    // two projections sequentially with one BlockMmad instance per layout.
+    // The cross-core pipeline flags keep the same per-core counts and order as
+    // the same-layout path.
+    template <class QaBType, class KvBType>
+    CATLASS_DEVICE void RunAicMixed(const Params& params)
+    {
+        static_assert(!std::is_same<QaBType, KvBType>::value, "mixed path requires distinct layouts");
+        using QaBlockMmad = Gemm::Block::BlockMmad<Bf16MatmulDispatch, Bf16L1Tile, Bf16L0Tile, Bf16A, QaBType, Bf16C>;
+        using KvBlockMmad = Gemm::Block::BlockMmad<Bf16MatmulDispatch, Bf16L1Tile, Bf16L0Tile, Bf16A, KvBType, Bf16C>;
+        using QaLayoutB = typename QaBlockMmad::LayoutB;
+        using KvLayoutB = typename KvBlockMmad::LayoutB;
+        const QaLayoutB layoutQaB = QaLayoutB::template MakeLayout<ElementB>(params.qaShape.k(), params.qaShape.n());
+        const KvLayoutB layoutKvB = KvLayoutB::template MakeLayout<ElementB>(params.kvShape.k(), params.kvShape.n());
+        const uint32_t mTile = (params.narrowM != 0U) ? kNarrowProjectionMTile : Bf16L1Tile::M;
+        const GemmCoord qaSplitShape{params.qaShape.m(), params.qaShape.n(),
+                                     ProjectionSplitKSize(params.projectionSplits, 0U)};
+        const GemmCoord kvSplitShape{params.kvShape.m(), params.kvShape.n(),
+                                     ProjectionSplitKSize(params.projectionSplits, 0U)};
+        Bf16Scheduler qaScheduler(qaSplitShape, MakeCoord(mTile, Bf16L1Tile::N));
+        Bf16Scheduler kvScheduler(kvSplitShape, MakeCoord(mTile, Bf16L1Tile::N));
+        const uint32_t qaLoops = qaScheduler.GetCoreLoops();
+        const uint32_t kvLoops = kvScheduler.GetCoreLoops();
+        const uint32_t totalLoops = (qaLoops + kvLoops) * params.projectionSplits;
+        const uint32_t qaEnd = qaLoops * params.projectionSplits;
+        const bool pipeOn = E1PipelineOn(params.projectionSplits, params.qaShape.m(), params.narrowM);
+        const uint32_t qaTilesPerChunk = kE1ChunkMTiles * qaScheduler.loopsMN.column();
+        const uint32_t qaChunks = (qaScheduler.loopsMN.row() + kE1ChunkMTiles - 1U) / kE1ChunkMTiles;
+        Arch::CrossCoreFlag chunkQa{kE1ChunkQaFlag};
+        Arch::CrossCoreFlag chunkKv{kE1ChunkKvFlag};
+        uint32_t qaAnnounced = 0U;
+
+        {
+            Arch::Resource<Arch::AtlasA2> resource;
+            QaBlockMmad blockMmad(resource);
+            AscendC::GlobalTensor<ElementA> gmX;
+            AscendC::GlobalTensor<ElementB> gmWQa;
+            AscendC::GlobalTensor<ElementC> gmQa;
+            gmX.SetGlobalBuffer(reinterpret_cast<__gm__ ElementA*>(params.x));
+            gmWQa.SetGlobalBuffer(reinterpret_cast<__gm__ ElementB*>(params.wQa));
+            gmQa.SetGlobalBuffer(reinterpret_cast<__gm__ ElementC*>(params.qa));
+            for (uint32_t loopIdx = AscendC::GetBlockIdx(); loopIdx < qaEnd; loopIdx += AscendC::GetBlockNum()) {
+                const uint32_t splitId = loopIdx % params.projectionSplits;
+                const uint32_t localLoop = loopIdx / params.projectionSplits;
+                if (pipeOn) {
+                    const uint32_t chunk = localLoop / qaTilesPerChunk;
+                    while (qaAnnounced < chunk) {
+                        Arch::CrossCoreSetFlag<0x2, PIPE_FIX>(chunkQa);
+                        ++qaAnnounced;
+                    }
+                }
+                const uint32_t splitKBase = ProjectionSplitKBase(params.projectionSplits, splitId);
+                const uint32_t splitK = ProjectionSplitKSize(params.projectionSplits, splitId);
+                const GemmCoord problemShape{params.qaShape.m(), params.qaShape.n(), splitK};
+                Bf16Scheduler scheduler(problemShape, MakeCoord(mTile, Bf16L1Tile::N));
+                const GemmCoord blockCoord = scheduler.GetBlockCoord(localLoop);
+                const GemmCoord actualBlockShape = scheduler.GetActualBlockShape(blockCoord);
+                const MatrixCoord offsetA{blockCoord.m() * mTile, splitKBase + blockCoord.k() * Bf16L1Tile::K};
+                const MatrixCoord offsetB{splitKBase + blockCoord.k() * Bf16L1Tile::K, blockCoord.n() * Bf16L1Tile::N};
+                const MatrixCoord offsetC{blockCoord.m() * mTile, blockCoord.n() * Bf16L1Tile::N};
+                const uint64_t splitOffset = static_cast<uint64_t>(splitId) * params.qaShape.n();
+                blockMmad(gmX[params.layoutA.GetOffset(offsetA)], params.layoutA, gmWQa[layoutQaB.GetOffset(offsetB)],
+                          layoutQaB, gmQa[splitOffset + params.layoutQaC.GetOffset(offsetC)], params.layoutQaC,
+                          actualBlockShape);
+            }
+            if (pipeOn) {
+                while (qaAnnounced < qaChunks) {
+                    Arch::CrossCoreSetFlag<0x2, PIPE_FIX>(chunkQa);
+                    ++qaAnnounced;
+                }
+            }
+        }
+
+        {
+            Arch::Resource<Arch::AtlasA2> resource;
+            KvBlockMmad blockMmad(resource);
+            AscendC::GlobalTensor<ElementA> gmX;
+            AscendC::GlobalTensor<ElementB> gmWKv;
+            AscendC::GlobalTensor<ElementC> gmKv;
+            gmX.SetGlobalBuffer(reinterpret_cast<__gm__ ElementA*>(params.x));
+            gmWKv.SetGlobalBuffer(reinterpret_cast<__gm__ ElementB*>(params.wKv));
+            gmKv.SetGlobalBuffer(reinterpret_cast<__gm__ ElementC*>(params.kv));
+            for (uint32_t loopIdx = AscendC::GetBlockIdx(); loopIdx < totalLoops; loopIdx += AscendC::GetBlockNum()) {
+                if (loopIdx < qaEnd) {
+                    continue;
+                }
+                const uint32_t splitId = loopIdx % params.projectionSplits;
+                const uint32_t combinedLoop = loopIdx / params.projectionSplits;
+                const uint32_t localLoop = combinedLoop - qaLoops;
+                const uint32_t splitKBase = ProjectionSplitKBase(params.projectionSplits, splitId);
+                const uint32_t splitK = ProjectionSplitKSize(params.projectionSplits, splitId);
+                const GemmCoord problemShape{params.kvShape.m(), params.kvShape.n(), splitK};
+                Bf16Scheduler scheduler(problemShape, MakeCoord(mTile, Bf16L1Tile::N));
+                const GemmCoord blockCoord = scheduler.GetBlockCoord(localLoop);
+                const GemmCoord actualBlockShape = scheduler.GetActualBlockShape(blockCoord);
+                const MatrixCoord offsetA{blockCoord.m() * mTile, splitKBase + blockCoord.k() * Bf16L1Tile::K};
+                const MatrixCoord offsetB{splitKBase + blockCoord.k() * Bf16L1Tile::K, blockCoord.n() * Bf16L1Tile::N};
+                const MatrixCoord offsetC{blockCoord.m() * mTile, blockCoord.n() * Bf16L1Tile::N};
+                const uint64_t splitOffset = static_cast<uint64_t>(splitId) * params.kvShape.n();
+                blockMmad(gmX[params.layoutA.GetOffset(offsetA)], params.layoutA, gmWKv[layoutKvB.GetOffset(offsetB)],
+                          layoutKvB, gmKv[splitOffset + params.layoutKvC.GetOffset(offsetC)], params.layoutKvC,
+                          actualBlockShape);
+            }
+            if (pipeOn) {
+                Arch::CrossCoreSetFlag<0x2, PIPE_FIX>(chunkKv);
+            }
         }
     }
 
@@ -430,7 +573,7 @@ struct NormQuantKernel {
         GM_ADDR qr;
         // FP32 RMSNorm epsilon applied to both the Q and the KV branch.
         float rmsNormEps;
-        // Local Q head count; w_qb_scale has headNum * kHeadDim entries.
+        // Local Q head count; w_qb_dscale has headNum * kHeadDim entries.
         uint32_t headNum;
     };
     using Arguments = Params;
@@ -599,6 +742,10 @@ struct NormQuantKernel {
         const uint32_t pipeChunks = (params.t + pipeChunkRows - 1U) / pipeChunkRows;
         Arch::CrossCoreFlag chunkQa{kE1ChunkQaFlag};
         Arch::CrossCoreFlag chunkKv{kE1ChunkKvFlag};
+        // Flag 5 is kNormReadyFlag. Raise it after the Q rows are quantized and
+        // before the KV RMSNorm, so AIC QuantMatmul overlaps that KV work.
+        // Every AIV sets it once; AIC waits it once after DualProjection.
+        Arch::CrossCoreFlag quantReady{5};
         if (!pipeOn) {
             Arch::CrossCoreFlag projectionReady{4};
             Arch::CrossCoreWaitFlag(projectionReady);
@@ -608,6 +755,10 @@ struct NormQuantKernel {
         const uint32_t qaSegments = pipeOn ? pipeChunks : 1U;
         for (uint32_t seg = 0; seg <= qaSegments; ++seg) {
             const bool isQ = seg < qaSegments;
+            if (!isQ) {
+                Arch::CrossCoreBarrier<0x0, PIPE_MTE3>();
+                Arch::CrossCoreSetFlag<0x2, PIPE_MTE3>(quantReady);
+            }
             if (pipeOn) {
                 if (isQ) {
                     Arch::CrossCoreWaitFlag(chunkQa);
@@ -633,15 +784,16 @@ struct NormQuantKernel {
                 // (one MTE2 descriptor, one MTE2->V wait) instead of P copies.
                 const uint64_t rowBase = static_cast<uint64_t>(row) * kMaxProjectionSplits * dim;
                 const bool multiSplit = params.projectionSplits > 1U;
-                const uint32_t vectorChunks = (dim + 511U) / 512U;
+                const uint32_t vectorChunkSize = params.headNum == 1U ? 2048U : 512U;
+                const uint32_t vectorChunks = (dim + vectorChunkSize - 1U) / vectorChunkSize;
                 if (multiSplit) {
                     AscendC::DataCopy(mergeBuf, gmProjection[rowBase], params.projectionSplits * dim);
                     AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(mte2V);
                     AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(mte2V);
                 }
                 for (uint32_t chunkId = 0; chunkId < vectorChunks; ++chunkId) {
-                    const uint32_t start = chunkId * 512U;
-                    const uint32_t count = (start + 512U <= dim) ? 512U : dim - start;
+                    const uint32_t start = chunkId * vectorChunkSize;
+                    const uint32_t count = (start + vectorChunkSize <= dim) ? vectorChunkSize : dim - start;
                     if (!multiSplit) {
                         // P == 1: exactly one partial, plain contiguous row copy
                         // into `fp` (bit-identical to the pre-interleave path).
@@ -665,45 +817,45 @@ struct NormQuantKernel {
                 AscendC::PipeBarrier<PIPE_V>();
                 if (params.t == 1U) {
                     for (uint32_t chunkId = 0; chunkId < vectorChunks; ++chunkId) {
-                        const uint32_t start = chunkId * 512U;
-                        const uint32_t count = (start + 512U <= dim) ? 512U : dim - start;
+                        const uint32_t start = chunkId * vectorChunkSize;
+                        const uint32_t count = (start + vectorChunkSize <= dim) ? vectorChunkSize : dim - start;
                         AscendC::Muls(fp[start], fp[start], kProjectionUlpGuard, count);
                     }
                     AscendC::PipeBarrier<PIPE_V>();
                 }
                 for (uint32_t chunkId = 0; chunkId < vectorChunks; ++chunkId) {
-                    const uint32_t start = chunkId * 512U;
-                    const uint32_t count = (start + 512U <= dim) ? 512U : dim - start;
+                    const uint32_t start = chunkId * vectorChunkSize;
+                    const uint32_t count = (start + vectorChunkSize <= dim) ? vectorChunkSize : dim - start;
                     AscendC::Cast(rowBf16[start], fp[start], AscendC::RoundMode::CAST_RINT, count);
                 }
                 AscendC::PipeBarrier<PIPE_V>();
 
                 if (isQ && params.t > 1U) {
                     for (uint32_t chunkId = 0; chunkId < vectorChunks; ++chunkId) {
-                        const uint32_t start = chunkId * 512U;
-                        const uint32_t count = (start + 512U <= dim) ? 512U : dim - start;
+                        const uint32_t start = chunkId * vectorChunkSize;
+                        const uint32_t count = (start + vectorChunkSize <= dim) ? vectorChunkSize : dim - start;
                         AscendC::Muls(fp[start], fp[start], kProjectionGeneralGuard, count);
                         AscendC::Cast(normBf16[start], fp[start], AscendC::RoundMode::CAST_RINT, count);
                     }
                     AscendC::PipeBarrier<PIPE_V>();
                     for (uint32_t chunkId = 0; chunkId < vectorChunks; ++chunkId) {
-                        const uint32_t start = chunkId * 512U;
-                        const uint32_t count = (start + 512U <= dim) ? 512U : dim - start;
+                        const uint32_t start = chunkId * vectorChunkSize;
+                        const uint32_t count = (start + vectorChunkSize <= dim) ? vectorChunkSize : dim - start;
                         AscendC::Cast(fp[start], normBf16[start], AscendC::RoundMode::CAST_NONE, count);
                         AscendC::Mul(tmp[start], fp[start], fp[start], count);
                     }
                     AscendC::PipeBarrier<PIPE_V>();
                 }
                 for (uint32_t chunkId = 0; chunkId < vectorChunks; ++chunkId) {
-                    const uint32_t start = chunkId * 512U;
-                    const uint32_t count = (start + 512U <= dim) ? 512U : dim - start;
+                    const uint32_t start = chunkId * vectorChunkSize;
+                    const uint32_t count = (start + vectorChunkSize <= dim) ? vectorChunkSize : dim - start;
                     AscendC::Cast(fp[start], rowBf16[start], AscendC::RoundMode::CAST_NONE, count);
                 }
                 AscendC::PipeBarrier<PIPE_V>();
                 if (!isQ || params.t == 1U) {
                     for (uint32_t chunkId = 0; chunkId < vectorChunks; ++chunkId) {
-                        const uint32_t start = chunkId * 512U;
-                        const uint32_t count = (start + 512U <= dim) ? 512U : dim - start;
+                        const uint32_t start = chunkId * vectorChunkSize;
+                        const uint32_t count = (start + vectorChunkSize <= dim) ? vectorChunkSize : dim - start;
                         AscendC::Mul(tmp[start], fp[start], fp[start], count);
                     }
                     AscendC::PipeBarrier<PIPE_V>();
@@ -726,29 +878,29 @@ struct NormQuantKernel {
                 AscendC::SetFlag<AscendC::HardEvent::S_V>(sV);
                 AscendC::WaitFlag<AscendC::HardEvent::S_V>(sV);
                 for (uint32_t chunkId = 0; chunkId < vectorChunks; ++chunkId) {
-                    const uint32_t start = chunkId * 512U;
-                    const uint32_t count = (start + 512U <= dim) ? 512U : dim - start;
+                    const uint32_t start = chunkId * vectorChunkSize;
+                    const uint32_t count = (start + vectorChunkSize <= dim) ? vectorChunkSize : dim - start;
                     AscendC::Muls(fp[start], fp[start], rstd, count);
                     AscendC::Mul(fp[start], fp[start], (isQ ? gammaQaFp : gammaKvFp)[start], count);
                 }
                 AscendC::PipeBarrier<PIPE_V>();
                 for (uint32_t chunkId = 0; chunkId < vectorChunks; ++chunkId) {
-                    const uint32_t start = chunkId * 512U;
-                    const uint32_t count = (start + 512U <= dim) ? 512U : dim - start;
+                    const uint32_t start = chunkId * vectorChunkSize;
+                    const uint32_t count = (start + vectorChunkSize <= dim) ? vectorChunkSize : dim - start;
                     AscendC::Cast(normBf16[start], fp[start], AscendC::RoundMode::CAST_RINT, count);
                 }
                 AscendC::PipeBarrier<PIPE_V>();
 
                 if (isQ) {
                     for (uint32_t chunkId = 0; chunkId < vectorChunks; ++chunkId) {
-                        const uint32_t start = chunkId * 512U;
-                        const uint32_t count = (start + 512U <= dim) ? 512U : dim - start;
+                        const uint32_t start = chunkId * vectorChunkSize;
+                        const uint32_t count = (start + vectorChunkSize <= dim) ? vectorChunkSize : dim - start;
                         AscendC::Cast(fp[start], normBf16[start], AscendC::RoundMode::CAST_NONE, count);
                     }
                     AscendC::PipeBarrier<PIPE_V>();
                     for (uint32_t chunkId = 0; chunkId < vectorChunks; ++chunkId) {
-                        const uint32_t start = chunkId * 512U;
-                        const uint32_t count = (start + 512U <= dim) ? 512U : dim - start;
+                        const uint32_t start = chunkId * vectorChunkSize;
+                        const uint32_t count = (start + vectorChunkSize <= dim) ? vectorChunkSize : dim - start;
                         AscendC::Abs(tmp[start], fp[start], count);
                     }
                     AscendC::PipeBarrier<PIPE_V>();
@@ -774,35 +926,35 @@ struct NormQuantKernel {
                     AscendC::WaitFlag<AscendC::HardEvent::S_V>(sV);
                     if (rowMax == 0.0F) {
                         for (uint32_t chunkId = 0; chunkId < vectorChunks; ++chunkId) {
-                            const uint32_t start = chunkId * 512U;
-                            const uint32_t count = (start + 512U <= dim) ? 512U : dim - start;
+                            const uint32_t start = chunkId * vectorChunkSize;
+                            const uint32_t count = (start + vectorChunkSize <= dim) ? vectorChunkSize : dim - start;
                             AscendC::Duplicate(fp[start], 0.0F, count);
                         }
                     } else {
                         for (uint32_t chunkId = 0; chunkId < vectorChunks; ++chunkId) {
-                            const uint32_t start = chunkId * 512U;
-                            const uint32_t count = (start + 512U <= dim) ? 512U : dim - start;
+                            const uint32_t start = chunkId * vectorChunkSize;
+                            const uint32_t count = (start + vectorChunkSize <= dim) ? vectorChunkSize : dim - start;
                             AscendC::Muls(fp[start], fp[start], quantMultiplier, count);
                         }
                     }
                     AscendC::PipeBarrier<PIPE_V>();
                     for (uint32_t chunkId = 0; chunkId < vectorChunks; ++chunkId) {
-                        const uint32_t start = chunkId * 512U;
-                        const uint32_t count = (start + 512U <= dim) ? 512U : dim - start;
+                        const uint32_t start = chunkId * vectorChunkSize;
+                        const uint32_t count = (start + vectorChunkSize <= dim) ? vectorChunkSize : dim - start;
                         AscendC::Cast(quantInt32[start], fp[start], AscendC::RoundMode::CAST_RINT, count);
                     }
                     AscendC::PipeBarrier<PIPE_V>();
                     AscendC::SetDeqScale(half(1.0F));
                     AscendC::PipeBarrier<PIPE_V>();
                     for (uint32_t chunkId = 0; chunkId < vectorChunks; ++chunkId) {
-                        const uint32_t start = chunkId * 512U;
-                        const uint32_t count = (start + 512U <= dim) ? 512U : dim - start;
+                        const uint32_t start = chunkId * vectorChunkSize;
+                        const uint32_t count = (start + vectorChunkSize <= dim) ? vectorChunkSize : dim - start;
                         AscendC::Cast(quantHalf[start], quantInt32[start], AscendC::RoundMode::CAST_ROUND, count);
                     }
                     AscendC::PipeBarrier<PIPE_V>();
                     for (uint32_t chunkId = 0; chunkId < vectorChunks; ++chunkId) {
-                        const uint32_t start = chunkId * 512U;
-                        const uint32_t count = (start + 512U <= dim) ? 512U : dim - start;
+                        const uint32_t start = chunkId * vectorChunkSize;
+                        const uint32_t count = (start + vectorChunkSize <= dim) ? vectorChunkSize : dim - start;
                         AscendC::Cast(quantInt8[start], quantHalf[start], AscendC::RoundMode::CAST_TRUNC, count);
                     }
                     scaleOut.SetValue(0, outputScale);
@@ -1228,21 +1380,17 @@ struct RopeScatterKernel {
         uint32_t t;
         // Local Q head count: qOutput is [t, headNum, kHeadDim].
         uint32_t headNum;
-        // true (default): scatter the computed row into `cache` at the row
-        // named by `slots` (fused behavior; `kvOut` is never written).
-        // false: write the same [t,kHeadDim] BF16 row to the fresh `kvOut`
-        // output and NEVER read `slots` or read/write `cache`. The Q branch is
-        // unchanged in both modes.
-        bool updateKvCache;
-        GM_ADDR kvOut;
+        // Token slots per cache page; kv_cache is [P, cacheRows, kKv] with
+        // P/cacheRows chosen by the caller.
+        uint32_t cacheRows;
     };
     using Arguments = Params;
 
     static bool CanImplement(const Arguments& args)
     {
         return args.qOutput != nullptr && args.kv != nullptr && args.ropeCos != nullptr && args.ropeSin != nullptr &&
-               (args.updateKvCache ? args.slots != nullptr && args.cache != nullptr : args.kvOut != nullptr) &&
-               args.t > 0 && args.t <= kMaxT && args.headNum >= kMinHeads && args.headNum <= kMaxHeads;
+               args.slots != nullptr && args.cache != nullptr && args.t > 0 && args.t <= kMaxT &&
+               args.headNum >= kMinHeads && args.headNum <= kMaxHeads;
     }
 
     static size_t GetWorkspaceSize(const Arguments&)
@@ -1320,20 +1468,13 @@ struct RopeScatterKernel {
         AscendC::GlobalTensor<float> gmSin;
         AscendC::GlobalTensor<int32_t> gmSlots;
         AscendC::GlobalTensor<bfloat16_t> gmCache;
-        AscendC::GlobalTensor<bfloat16_t> gmKvOut;
         gmQ.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.qOutput));
         gmKv.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.kv));
         gmCos.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(params.ropeCos));
         gmSin.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(params.ropeSin));
-        if (params.updateKvCache) {
-            // Fused mode: `slots`/`cache` are the only KV write target.
-            gmSlots.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params.slots));
-            gmCache.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.cache));
-        } else {
-            // Diagnostic mode: `slots`/`cache` are never bound, so neither the
-            // slot scalars nor any cache row can be read or written.
-            gmKvOut.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.kvOut));
-        }
+        // Fused mode: `slots`/`cache` are the only KV write target.
+        gmSlots.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params.slots));
+        gmCache.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.cache));
 
         auto* pipe = GetTPipePtr();
         const int32_t inputReady[2] = {pipe->AllocEventID<AscendC::HardEvent::MTE2_V>(),
@@ -1429,17 +1570,10 @@ struct RopeScatterKernel {
             AscendC::Cast(rowLocal[kvSlot][kNopeDim], rotated[kvSlot], AscendC::RoundMode::CAST_RINT, kRopeDim);
             AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(vMte3);
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(vMte3);
-            if (params.updateKvCache) {
-                const int32_t page = gmSlots.GetValue(static_cast<uint64_t>(token) * 2U);
-                const int32_t row = gmSlots.GetValue(static_cast<uint64_t>(token) * 2U + 1U);
-                const uint64_t cacheRow = static_cast<uint64_t>(page) * kCacheRowsPerPage + static_cast<uint32_t>(row);
-                AscendC::DataCopy(gmCache[cacheRow * kHeadDim], rowLocal[kvSlot], kHeadDim);
-            } else {
-                // Same bytes the fused path scatters into the cache row,
-                // written to the fresh [t, kHeadDim] output instead. No slot
-                // read and no cache access happen in this branch.
-                AscendC::DataCopy(gmKvOut[kvOffset], rowLocal[kvSlot], kHeadDim);
-            }
+            const int32_t page = gmSlots.GetValue(static_cast<uint64_t>(token) * 2U);
+            const int32_t row = gmSlots.GetValue(static_cast<uint64_t>(token) * 2U + 1U);
+            const uint64_t cacheRow = static_cast<uint64_t>(page) * params.cacheRows + static_cast<uint32_t>(row);
+            AscendC::DataCopy(gmCache[cacheRow * kHeadDim], rowLocal[kvSlot], kHeadDim);
             AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(slotFree[kvSlot]);
             pending[kvSlot] = true;
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(vMte2);
@@ -1517,8 +1651,8 @@ struct UnifiedMlaPrologKernel {
     {
         NormQuantKernel normQuant;
         normQuant.template operator()<AscendC::AIV>(params.normQuant);
-        Arch::CrossCoreBarrier<0x0, PIPE_MTE3>();
-        Arch::CrossCoreSetFlag<0x2, PIPE_MTE3>(normReady);
+        // normReady (flag 5) is raised inside NormQuant after the Q rows and
+        // before the KV RMSNorm. Do not set it again here.
 
         quantMatmul.template operator()<AscendC::AIV>(params.quantMatmul);
         if constexpr (kEnableRopeScatter) {
