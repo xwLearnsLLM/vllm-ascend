@@ -26,7 +26,7 @@ print(cap.to_dict())
 | `ascendc` | 本仓 v2 op-package，ACLNN + TorchNPU 桥 | 每个原生实现绑定一个物理 SoC |
 | `triton` | 后端目录内的 Triton kernel，首次需要时 JIT | 例如 Matmul 与 Gemma fused Add RMSNorm |
 | `tilelang` | 后端目录内的 TileLang kernel，调用时 JIT | 当前只有 `deepseek.engram_gate_fwd` 的 Ascend950 一条记录；需要可选依赖 `tilelang`，且 `FLASHINFER_NPU_JIT_DISABLE=1` 时不可用 |
-| `catlass_dsl` | 后端目录内的 CATLASS DSL（`catlass.tla`）kernel，调用时 JIT | 当前只有 `single_prefill_catlass` 的 Ascend950 一条记录；需要可选依赖 `ascend-catlass`，且 `FLASHINFER_NPU_JIT_DISABLE=1` 时不可用 |
+| `catlass_dsl` | 后端目录内的 CATLASS DSL（`catlass.tla`）kernel，调用时 JIT | Ascend950 的 `single_prefill_catlass` 和 `mla_prolog_opt`。需要可选依赖 `ascend-catlass`，且 `FLASHINFER_NPU_JIT_DISABLE=1` 时不可用 |
 | `reference` | 显式参考计算 | 由调用者显式选择 |
 
 `custom`、`external` 是运行时扩展入口，当前没有内建数学算子记录；`aclnn`、`ascendc_aot`、`ascendc_jit` 是代码接受的后端枚举，当前全局目录没有对应记录。枚举存在不等于后端已部署。
@@ -74,6 +74,7 @@ print(cap.to_dict())
 | `attention.permute_qkv` | `ascendc` | bfloat16, float16 | Ascend910C | **Partial** — 共用 arch22 源码，A3 已交叉编译，真机精度待验证 | [test_permute_qkv](../../tests/operators/test_permute_qkv.py) |
 | <a id="op-attention-unpermute-qkv"></a>`attention.unpermute_qkv` | `ascendc` | bfloat16, float16 | Ascend910B | **Partial** — 按 split 拆出 Q/K/V，整行须容纳于 180 KiB UB | [test_unpermute_qkv](../../tests/operators/test_unpermute_qkv.py) |
 | `attention.unpermute_qkv` | `ascendc` | bfloat16, float16 | Ascend910C | **Partial** — arch22 交叉编译，真机精度待验证 | [test_unpermute_qkv](../../tests/operators/test_unpermute_qkv.py) |
+| <a id="op-attention-mla-prolog-opt"></a>[`attention.mla_prolog_opt`](../operators/attention/mla_prolog_opt.md) | `catlass_dsl` | float8_e4m3fn, float8_e8m0fnu, bfloat16, float32, int32, int64 | Ascend950 | **Partial** — MXFP8 投影，ND 或 FRACTAL_NZ 权重，BF16 Query，656 字节分页缓存槽。建议指定 `backend="catlass_dsl"`，依赖 `ascend-catlass` 和 JIT | [接口](../../tests/operators/test_mla_prolog_opt_api.py)、[数值](../../tests/operators/test_mla_prolog_opt.py) |
 | <a id="op-deepseek-engram-gate-fwd"></a>`deepseek.engram_gate_fwd` | `tilelang` | bfloat16, float32, bool | Ascend950 | **Partial** — 2 组完整能力组合（随 save_for_backward 切换辅助输出）；hc_mult=4；hidden_size 为 128 的倍数，上限 8192；连续 ND；JIT-only | [test_engram_gate_fwd](../../tests/operators/models/deepseek/test_engram_gate_fwd.py) |
 | <a id="op-deepseek-sparse-flash-attention"></a>`deepseek.sparse_flash_attention` | `ascendc` | bfloat16, float16, float32, int32 | Ascend910B | **Partial** — 2 组完整能力组合；MLA D=512; KV head=1; 连续 ND；BSND/TND/分页；AOT-only；原生 dtype 组合数=2 | [test_sparse_flash_attention](../../tests/operators/models/deepseek/test_sparse_flash_attention.py) |
 | `deepseek.sparse_flash_attention` | `ascendc` | bfloat16, float16, float32, int32 | Ascend910C | **Partial** — 共用 arch22 源码/runner；A3 真机数值未验证； 2 组完整能力组合；MLA D=512; KV head=1; 连续 ND；BSND/TND/分页；AOT-only；原生 dtype 组合数=2 | [test_sparse_flash_attention](../../tests/operators/models/deepseek/test_sparse_flash_attention.py) |

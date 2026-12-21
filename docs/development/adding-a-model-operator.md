@@ -35,7 +35,7 @@
 
 ## 参考实现
 
-下文以 `deepseek.sparse_flash_attention` 为例说明目录布局。跨模型对照可参考 [`longcat.dsa_sparse_prolog`](../operators/models/longcat/dsa_sparse_prolog.md)。
+下文以 `deepseek.sparse_flash_attention` 为例说明目录布局。
 
 ```text
 flashinfer/operators/models/__init__.py                              # 一行 docstring

@@ -1,6 +1,6 @@
 # DsaSparseProlog
 
-DsaSparseProlog 用于 DeepSeek Sparse Attention（DSA）模块吸收模式下的前向预处理。一次调用返回多头 Query、压缩 KV、各头共享的 Key 位置分量，以及供 Indexer 和反向计算使用的中间量。
+DsaSparseProlog 用于 longcat 模型中，DSA 模块吸收模式下的前向预处理。一次调用返回多头 Query、压缩 KV、各头共享的 Key 位置分量，以及供 Indexer 和反向计算使用的中间量。
 
 ## 产品支持情况
 

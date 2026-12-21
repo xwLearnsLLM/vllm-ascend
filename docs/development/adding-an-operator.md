@@ -56,7 +56,7 @@ CANN runner 调用已有原生 API；reference 按相同后端声明协议提供
 
 ### catlass_dsl
 
-范本：`catlass_dsl/attention/single_prefill_catlass/Ascend950`。matmul 没有 catlass_dsl 实现，而这是全仓唯一的一条 catlass_dsl 记录，所以本节用它。
+下表以 `catlass_dsl/attention/single_prefill_catlass/Ascend950` 为例，给已有的逻辑算子增加一个后端。
 
 | 交付件 | 文件 | 说明 |
 | --- | --- | --- |
@@ -64,7 +64,7 @@ CANN runner 调用已有原生 API；reference 按相同后端声明协议提供
 | 接口注册 | 同目录 [`implementation.py`](../../flashinfer/catlass_dsl/attention/single_prefill_catlass/implementation.py) 的 `IMPLEMENTATION` | `CatlassDslImplementation`，填 `kernel_id`、`target_soc`、`Support`、`KernelConstraints`、`source=PythonKernel(language="catlass_dsl")`、`runner_factory` |
 | 接口注册 | 同目录 [`runner.py`](../../flashinfer/catlass_dsl/attention/single_prefill_catlass/runner.py) | 必需：负责 `tla.compile`、`from_dlpack` 包装、block 数，以及按 `(device, dtype)` 缓存已编译结果 |
 | 接口注册 | 逻辑 op 的 `operator.py` | 已有逻辑 op 时复用，不新增 |
-| 测试脚本 | 当前没有 | 入口已具备：`public_cases(OP, backend="catlass_dsl")` 配合 `check_public_case(..., backend="catlass_dsl")` 即可展开该后端的实现并在调用上钉住它。缺的是逻辑 op 的 `cases.py`，补上即可接入 |
+| 测试脚本 | [`test_single_prefill_catlass_dsl.py`](../../tests/operators/test_single_prefill_catlass_dsl.py) | `public_cases(OP, backend="catlass_dsl")` 配合 `check_public_case(..., backend="catlass_dsl")` 展开并指定该后端。 |
 | 算子文档 | 对应的 [`docs/operators/<族>/<算子>.md`](../operators/) 的 `实现` 表 | 加一行 kernel ID，编译方式写 `jit`，并写明它不被默认路由选中 |
 | 算子文档 | [`docs/backends/overview.md`](../backends/overview.md) | 与 Ascend C 记录分行，注明依赖 `ascend-catlass`、须显式选择，以及是否有测试覆盖 |
 
