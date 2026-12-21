@@ -56,6 +56,12 @@
 | [`engram_gate_fwd`](models/deepseek/engram_gate_fwd.md) | A5 | Engram 门控前向，RMSNorm 点积经钳位带符号开方与 sigmoid 成门 |
 | [`sparse_flash_attention`](models/deepseek/sparse_flash_attention.md) | A2、A3 | MLA 稀疏注意力，可选 RoPE 与分页 KV |
 
+### DeepSeek V4.1 (`deepseek_v4_1`)
+
+| 算子 | SoC | 说明 |
+| --- | --- | --- |
+| [`mega_gate`](models/deepseek_v4_1/mega_gate.md) | A2、A3、A5 | 融合 BF16 门控投影、TopK 路由与专家副本映射 |
+
 ### Kimi V3.1
 
 | 算子 | SoC | 说明 |
