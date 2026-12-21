@@ -6,7 +6,7 @@ Ascend950（A5）、Ascend910B（A2）、Ascend910C（A3）。后端为 `ascendc
 
 ## 功能说明
 
-分页量化注意力，元数据为 C4A4（`quant_mode=5`）或 INT8（`quant_mode=12`）。
+分页量化注意力，元数据为 C4A4（`quant_mode=5` 或 `14`）或 INT8（`quant_mode=12`）。
 
 `flashinfer.quant_flash_attn_metadata` 生成设备侧 INT32 FA/FD 调度表。主算子 `flashinfer.quant_flash_attn` 接收兼容的调度表，返回 BF16 Attention 和可选的 FP32 LSE。两个算子各自构建并发布 Ascend950 AOT 包。
 
@@ -45,7 +45,6 @@ flashinfer.quant_flash_attn(
     return_softmax_lse=False,
     quant_schema=2,
     p_scale=None,
-    v_descale_mode='paged',
     out=None,
     backend=None,
     kernel_id=None,
@@ -64,7 +63,7 @@ flashinfer.quant_flash_attn(
 | `k`、`v` | FP4×2 | 见下方 KV 布局表 | 必填。分页 K、V 缓存使用相同 shape。 |
 | `q_descale` | E8M0 | `TND` 为 `[Tq,Hq,D/64,2]`，`N2TGD` 为 `[Hkv,Tq,G,D/64,2]` | 必填。形状由 `layout_q_descale` 决定。 |
 | `k_descale` | E8M0 | 见下方 KV 布局表 | 必填。按 `layout_kv` 分页存储。 |
-| `v_descale` | E8M0 | `"paged"` 见下表，`"static"` 为 `[Hkv,D,2]` | 必填。由 `v_descale_mode` 指定排布。 |
+| `v_descale` | E8M0 | 模式 5 见下表，模式 14 为 `[Hkv,D,2]` | 必填。由 `quant_mode` 指定排布。 |
 | `block_table` | INT32 | `[B,Pmax]` | 必填。每行列出一个请求使用的物理页。有效页号须指向当前 KV cache，页表须覆盖该请求的全部有效 KV token。`S * Pmax` 须在正 INT32 范围内。 |
 | `cu_seqlens_q` | INT32 | `[B+1]` | 必填。每个请求的 Q 累计长度，从 `0` 开始，末项为 `Tq`。相邻两项的差值是该请求对应的 Q token 数。 |
 | `seqused_kv` | INT32 | `[B]` | 必填。每个请求实际参与计算的 KV token 数。 |
@@ -72,21 +71,20 @@ flashinfer.quant_flash_attn(
 | `seqused_q` | INT32 | `[B]` | 可选，默认 `None`。提供时指定每个请求实际参与计算的 Q token 数，否则使用 `cu_seqlens_q` 的差值。 |
 | `attn_mask` | INT8 | `[2048,2048]` | `mask_mode=3` 时传入 causal 模板，`mask_mode=0` 时省略。计算时按 Q 和 KV 的有效长度确定右下 causal 边界。 |
 
-| `layout_kv` | `k`、`v` 的 shape | `k_descale` 的 shape | `v_descale_mode="paged"` 时的 `v_descale` shape |
+| `layout_kv` | `k`、`v` 的 shape | `k_descale` 的 shape | `quant_mode=5` 时的 `v_descale` shape |
 | --- | --- | --- | --- |
 | `PA_BBND` | `[P,S,Hkv,D/2]` | `[P,S,Hkv,D/64,2]` | `[P,S/64,Hkv,D,2]` |
 | `PA_BNBD` | `[P,Hkv,S,D/2]` | `[P,Hkv,S,D/64,2]` | `[P,Hkv,S/64,D,2]` |
 | `PA_NZ` | `[P,Hkv,D/64,S,32]` | `[P,Hkv,S/16,D/64,16,2]` | `[P,Hkv,D/16,S/64,16,2]` |
 
-当 `v_descale_mode="static"` 时，三种 KV 布局都使用连续的 `[Hkv,D,2]`。每个 KV 头的每个通道使用一个固定的 V 反量化系数，所有请求、页和 token 共用。调用方须提前将同一个 E8M0 编码写入末维的两个位置，分别用于每 64 个 token 中的前 32 个和后 32 个。静态模式只改变 `v_descale` 的排布，`k`、`v` 和 `k_descale` 仍按上表分页存储。
+当 `quant_mode=14` 时，三种 KV 布局都使用连续的 `[Hkv,D,2]`。每个 KV 头的每个通道使用一个固定的 V 反量化系数，所有请求、页和 token 共用。调用方须提前将同一个 E8M0 编码写入末维的两个位置，分别用于每 64 个 token 中的前 32 个和后 32 个。静态模式只改变 `v_descale` 的排布，`k`、`v` 和 `k_descale` 仍按上表分页存储。
 
 所有 Tensor 位于同一 NPU，物理存储格式为 ND，包括按 `PA_NZ` 逻辑排布的缓存。Q、Q descale、索引、长度、mask 和 metadata 要求连续存储。KV 缓存及分页存储的 descale 的内层维度要求连续。`PA_BBND` 可在物理页轴上保留 stride，`PA_BNBD` 和 `PA_NZ` 可在物理页轴和 KV 头轴上保留 stride。
 
 | 选项 | 类型 | 默认值 | 取值及用途 |
 | --- | --- | --- | --- |
-| `quant_mode` | `int` | `5` | 固定为 `5`，选择 C4A4。 |
+| `quant_mode` | `int` | `5` | `5` 为分页 V scale，`14` 为静态 V scale。A2/A3 INT8 使用 `12`。 |
 | `quant_schema` | `int` | `2` | `0` 为 OCP，`1` 为 CX，`2` 为 CX Delta。 |
-| `v_descale_mode` | `str` | `"paged"` | `"paged"` 按 KV 页读取 V 反量化系数。`"static"` 按 KV 头和通道读取固定系数，仅支持 `quant_mode=5`。 |
 | `softmax_scale` | `float` | `1.0` | 作用于 QK 分数。须为可用 FP32 表示的有限正数，常用 `D**-0.5`。 |
 | `mask_mode` | `int` | `0` | `0` 为无 mask，`3` 为右下 causal。 |
 | `win_left`、`win_right` | `int` | 均为 `-1` | 两项均固定为 `-1`，表示无额外窗口限制。 |
@@ -150,7 +148,7 @@ output, lse = flashinfer.quant_flash_attn(
 )
 ```
 
-若 V 使用静态反量化系数，可复用上面的 `metadata`。仅向主算子传入 `v_descale_mode="static"`。下面的 `codes` 是 CPU 上形状为 `[Hkv,D]` 的 `torch.uint8` 张量，保存量化 V 时使用的 E8M0 原始编码。使用 ACLGraph 时，在捕图前完成配对和上传。
+若 V 使用静态反量化系数，可复用上面的 `metadata`。主算子使用 `quant_mode=14`，metadata 接口也接受该值并生成同样的 C4A4 调度表。下面的 `codes` 是 CPU 上形状为 `[Hkv,D]` 的 `torch.uint8` 张量，保存量化 V 时使用的 E8M0 原始编码。使用 ACLGraph 时，在捕图前完成配对和上传。
 
 ```python
 paired = torch.stack((codes, codes), dim=-1)  # [Hkv, D, 2]
@@ -159,7 +157,7 @@ output, lse = flashinfer.quant_flash_attn(
     q, k, v, q_descale, k_descale, v_descale_static,
     block_table=page_table, cu_seqlens_q=cu_q, seqused_kv=used_kv,
     metadata=metadata, layout_kv="PA_BNBD", softmax_scale=head_dim**-0.5,
-    v_descale_mode="static", return_softmax_lse=True, backend="ascendc",
+    quant_mode=14, return_softmax_lse=True, backend="ascendc",
 )
 ```
 
@@ -211,7 +209,7 @@ out, lse = flashinfer.quant_flash_attn(
 
 Ascend950 上可以在同一张 ACLGraph 中先调用 `quant_flash_attn_metadata`，再把返回的调度表传给 `quant_flash_attn`。metadata 支持直接使用返回值，也支持传入预分配的 `out`。每次 replay 前可在原 `seqused_kv` 张量上原位更新有效 KV 长度，长度须在已分配的页表和缓存容量内。回放时 AICPU 重新生成调度表，随后 QFA 消费本次结果。调度固定时，也可以在图外生成 metadata 并复用。
 
-调用方负责维持图所引用张量的生命周期、地址、形状、数据类型和布局，并固定 batch 大小与捕获时的标量参数（含 `quant_schema` 和 `v_descale_mode`）。QFA 使用预分配的 `out`。 [ACLGraph 调用条件](../../npu_graph_extensions.md)
+调用方负责维持图所引用张量的生命周期、地址、形状、数据类型和布局，并固定 batch 大小与捕获时的标量参数（含 `quant_schema` 和 `quant_mode`）。QFA 使用预分配的 `out`。 [ACLGraph 调用条件](../../npu_graph_extensions.md)
 
 ## 实现
 

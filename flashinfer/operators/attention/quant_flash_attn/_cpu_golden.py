@@ -51,7 +51,7 @@ def generate_data(p):
     v = torch.randint(0, 256, k.shape, dtype=torch.uint8, generator=gen)
     qs = torch.randint(122, 126, (total, heads, dimension // 64, 2), dtype=torch.uint8, generator=gen)
     ks = torch.randint(122, 126, (pages, page, kv_heads, dimension // 64, 2), dtype=torch.uint8, generator=gen)
-    if p.get('v_descale_mode') == 'static':
+    if p.get('static_v_scale', False):
         vs = torch.randint(123, 129, (kv_heads, dimension), dtype=torch.uint8, generator=gen)
     else:
         vs = torch.randint(124, 128, (pages, page // 64, kv_heads, dimension, 2), dtype=torch.uint8, generator=gen)
@@ -92,7 +92,7 @@ def decode_inputs(data, p):
         ks = decode_scale(data['dequant_scale_k'][ids]).reshape(count, page, kv_heads, dimension // 32)
         keys.append((k * ks.repeat_interleave(32, -1)).reshape(count * page, kv_heads, dimension)[:length])
         v = unpack_fp4(data['v_fp4'][ids])
-        if p.get('v_descale_mode') == 'static':
+        if p.get('static_v_scale', False):
             vs = decode_scale(data['v_descale'])  # [Hkv, D] broadcasts over pages and tokens.
         else:
             vs = decode_scale(data['v_descale'][ids]).permute(0, 1, 4, 2, 3)

@@ -46,10 +46,10 @@ enum Attr : uint32_t {
     LAYOUT_OUT,
     RETURN_SOFTMAX_LSE,
     QUANT_SCHEMA,
-    V_DESCALE_MODE,
 };
 
 constexpr int64_t kC4A4 = 5;
+constexpr int64_t kC4A4StaticVScale = 14;
 constexpr int64_t kNoMask = 0;
 }  // namespace quant_flash_attn_host
 

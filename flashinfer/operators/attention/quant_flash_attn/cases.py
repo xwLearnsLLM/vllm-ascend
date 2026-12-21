@@ -12,10 +12,12 @@
 
 """Ascend 950 C4A4 acceptance samples and CPU golden."""
 
-from itertools import accumulate
 import math
+from itertools import accumulate
 
 from flashinfer.operators.attention.quant_flash_attn_metadata.cases import golden as metadata_golden
+
+from .operator import MXFP4_PAGED_QUANT_MODE, MXFP4_STATIC_QUANT_MODE
 
 
 def golden(torch, data, p, metadata):
@@ -125,13 +127,14 @@ def _sample_c4a4(
     heads=4,
     kv_heads=2,
     metadata_builder=None,
-    v_descale_mode="paged",
+    quant_mode=MXFP4_PAGED_QUANT_MODE,
 ):
     from ._cpu_golden import convert_bbnd_tensor, generate_data
 
     device = torch.device("npu", torch.npu.current_device())
     scale = dim**-0.5
     mask_mode = 3 if causal else 0
+    static_v_scale = quant_mode == MXFP4_STATIC_QUANT_MODE
     p = dict(
         B=len(q_lengths),
         D=dim,
@@ -147,7 +150,7 @@ def _sample_c4a4(
         quant_schema=schema,
         enable_lse=lse,
         seed=421,
-        v_descale_mode=v_descale_mode,
+        static_v_scale=static_v_scale,
     )
     data = generate_data(p)
 
@@ -157,7 +160,7 @@ def _sample_c4a4(
     fp4 = torch.float4_e2m1fn_x2
     e8m0 = torch.float8_e8m0fnu
     vs = data["v_descale"]
-    if v_descale_mode == "paged":
+    if not static_v_scale:
         vs = convert_bbnd_tensor(vs, kv_layout, "v_scale")
     else:
         # Pack on the CPU before upload. The independent golden keeps one code per channel.
@@ -191,7 +194,7 @@ def _sample_c4a4(
         )
         metadata = to_nd(schedule)
     else:
-        metadata = metadata_builder(heads, kv_heads, dim, **lengths, **layout, backend="ascendc")
+        metadata = metadata_builder(heads, kv_heads, dim, quant_mode=quant_mode, **lengths, **layout, backend="ascendc")
         schedule = metadata.cpu()
     options = dict(
         block_table=to_nd(data["block_table_torch"]),
@@ -204,8 +207,8 @@ def _sample_c4a4(
         **lengths,
         **layout,
     )
-    if v_descale_mode != "paged":
-        options["v_descale_mode"] = v_descale_mode
+    if static_v_scale:
+        options["quant_mode"] = quant_mode
     if causal:
         options["attn_mask"] = torch.ones((2048, 2048), dtype=torch.int8, device=device).triu(1)
     return args, options, golden(torch, data, p, schedule)
@@ -645,7 +648,7 @@ CASE_PARAMETERS = (
         schema=0,
         causal=True,
         lse=True,
-        v_descale_mode="static",
+        quant_mode=MXFP4_STATIC_QUANT_MODE,
     ),
     dict(
         dim=128,
@@ -660,7 +663,7 @@ CASE_PARAMETERS = (
         schema=1,
         causal=False,
         lse=True,
-        v_descale_mode="static",
+        quant_mode=MXFP4_STATIC_QUANT_MODE,
     ),
     dict(
         dim=128,
@@ -675,7 +678,7 @@ CASE_PARAMETERS = (
         schema=2,
         causal=False,
         lse=True,
-        v_descale_mode="static",
+        quant_mode=MXFP4_STATIC_QUANT_MODE,
     ),
     dict(
         dim=256,
@@ -690,7 +693,7 @@ CASE_PARAMETERS = (
         schema=2,
         causal=False,
         lse=True,
-        v_descale_mode="static",
+        quant_mode=MXFP4_STATIC_QUANT_MODE,
     ),
     dict(
         dim=256,
@@ -705,7 +708,7 @@ CASE_PARAMETERS = (
         schema=1,
         causal=True,
         lse=True,
-        v_descale_mode="static",
+        quant_mode=MXFP4_STATIC_QUANT_MODE,
     ),
     dict(
         dim=256,
@@ -720,7 +723,7 @@ CASE_PARAMETERS = (
         schema=0,
         causal=True,
         lse=True,
-        v_descale_mode="static",
+        quant_mode=MXFP4_STATIC_QUANT_MODE,
     ),
 )
 TOLERANCES = ((0.0001, 0.0078125), (0.000025, 0.005))
@@ -728,6 +731,7 @@ TOLERANCES = ((0.0001, 0.0078125), (0.000025, 0.005))
 
 def parameters_for(kernel_id):
     from flashinfer.runtime.targets import ARCH22_SOCS
+
     from . import _int8_cases
 
     if kernel_id.rsplit("/", 1)[-1] in ARCH22_SOCS:
@@ -735,12 +739,12 @@ def parameters_for(kernel_id):
     return CASE_PARAMETERS
 
 
-def sample(torch, torch_npu, *, quant_mode=5, **configuration):
+def sample(torch, torch_npu, *, quant_mode=MXFP4_PAGED_QUANT_MODE, **configuration):
     if quant_mode == 12:
         from ._int8_cases import sample as sample_int8
 
         return sample_int8(torch, torch_npu, **configuration)
-    return _sample_c4a4(torch, torch_npu, **configuration)
+    return _sample_c4a4(torch, torch_npu, quant_mode=quant_mode, **configuration)
 
 
 def tolerances(configuration):

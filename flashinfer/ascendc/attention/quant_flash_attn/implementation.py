@@ -3,12 +3,19 @@
 from flashinfer.ascendc.definition import AscendCImplementation, BuildConfig, NativeBinding
 from flashinfer.jit.aclnn_contract import AttributeParameter, TensorDtypeConversion
 from flashinfer.jit.recipe import ShapeConstraint, TensorParameter
-from flashinfer.operators.attention.quant_flash_attn.operator import E8M0, FP4, OPERATOR
+from flashinfer.operators.attention.quant_flash_attn.operator import (
+    E8M0,
+    FP4,
+    MXFP4_PAGED_QUANT_MODE,
+    MXFP4_STATIC_QUANT_MODE,
+    OPERATOR,
+)
 from flashinfer.operators.author_api import Support
 from flashinfer.runtime import GraphCapability
 from flashinfer.runtime.schema import GraphReplaySpec
-from .runner import admission, make_runner
+
 from ._int8 import IMPLEMENTATIONS as INT8_IMPLEMENTATIONS
+from .runner import admission, make_runner
 
 KERNEL_ID = "ascendc/attention/quant_flash_attn/native/Ascend950"
 SHARED_HEADER_DIR = "csrc/kernels/attention/common/op_kernel"
@@ -70,7 +77,9 @@ TENSORS = (
 )
 
 ATTRIBUTES = (
-    AttributeParameter("quant_compute_mode", "int64", 5, 5, 5),
+    AttributeParameter(
+        "quant_compute_mode", "int64", MXFP4_PAGED_QUANT_MODE, MXFP4_PAGED_QUANT_MODE, MXFP4_STATIC_QUANT_MODE
+    ),
     AttributeParameter("softmax_scale", "float64", 1.0, 0.0, 3.4028234663852886e38),
     AttributeParameter("mask_mode", "int64", 0, 0, 3),
     AttributeParameter("win_left", "int64", -1, -1, -1),
@@ -83,7 +92,6 @@ ATTRIBUTES = (
     AttributeParameter("layout_out", "string", "TND"),
     AttributeParameter("return_softmax_lse", "bool", False),
     AttributeParameter("quant_schema", "int64", 2, 0, 2),
-    AttributeParameter("v_descale_mode", "string", "paged"),
 )
 dimensions = sorted(
     {

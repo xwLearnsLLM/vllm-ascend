@@ -1,7 +1,13 @@
 """Public contract for C4A4 and INT8 attention schedule generation."""
 
 from flashinfer.operators import Invocation, OperatorDefinition, OutputSpec
-from flashinfer.operators.attention.quant_flash_attn.operator import check_layouts, check_tensor
+from flashinfer.operators.attention.quant_flash_attn.operator import (
+    MXFP4_PAGED_QUANT_MODE,
+    MXFP4_QUANT_MODES,
+    check_layouts,
+    check_tensor,
+)
+
 from ._int8 import infer as infer_int8
 
 # Ascend 950DT has up to 36 Cube and 72 Vector cores. The AICPU uses the
@@ -34,13 +40,13 @@ def infer(arguments, layouts):
 
     check_layouts(layout_q, layout_q_descale, layout_kv, layout_out, mask_mode)
     if (
-        quant_mode != 5
+        quant_mode not in MXFP4_QUANT_MODES
         or head_dim not in (128, 256)
         or arguments["head_dim_v"] not in (None, head_dim)
         or not 0 < num_heads_kv <= num_heads_q <= 2**31 - 1
         or num_heads_q % num_heads_kv
     ):
-        raise ValueError("metadata requires mode 5, matching D/Dv and valid GQA heads")
+        raise ValueError("metadata requires mode 5 or 14, matching D/Dv and valid GQA heads")
     if any(length != -1 and not 0 < length <= 2**31 - 1 for length in (max_seqlen_q, max_seqlen_kv)):
         raise ValueError("maximum lengths must be positive or -1")
     if cu_seqlens_q.ndim != 1 or cu_seqlens_q.shape[0] < 2:
@@ -74,7 +80,8 @@ def infer(arguments, layouts):
             num_heads_kv=num_heads_kv,
             head_dim=head_dim,
             head_dim_v=head_dim,
-            quant_mode=quant_mode,
+            # Both MXFP4 modes use the same native FA/FD schedule.
+            quant_mode=MXFP4_PAGED_QUANT_MODE,
             mask_mode=mask_mode,
             layout_q=layout_q,
             layout_q_descale=layout_q_descale,
@@ -98,5 +105,5 @@ OPERATOR = OperatorDefinition(
     ),
     output_names=("metadata",),
     infer=infer,
-    description="Generate a C4A4 FA/FD schedule (quant_mode=5) or INT8 V6 schedule (quant_mode=12).",
+    description="Generate a C4A4 FA/FD schedule (quant_mode=5 or 14) or INT8 V6 schedule (quant_mode=12).",
 )

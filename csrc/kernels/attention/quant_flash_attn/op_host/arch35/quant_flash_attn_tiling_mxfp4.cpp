@@ -166,23 +166,20 @@ ge::graphStatus ParseAttributes(gert::TilingContext* context, TilingAttributes& 
     const auto* outLayout = attrs->GetAttrPointer<char>(LAYOUT_OUT);
     const auto* returnLse = attrs->GetAttrPointer<bool>(RETURN_SOFTMAX_LSE);
     const auto* quantSchema = attrs->GetAttrPointer<int64_t>(QUANT_SCHEMA);
-    const auto* vDescaleMode = attrs->GetAttrPointer<char>(V_DESCALE_MODE);
 
-    if (quantMode == nullptr || *quantMode != kC4A4 || scale == nullptr || !std::isfinite(*scale) || *scale <= 0 ||
-        maskMode == nullptr || (*maskMode != kNoMask && *maskMode != kCausal) || winLeft == nullptr || *winLeft != -1 ||
-        winRight == nullptr || *winRight != -1 || maxQ == nullptr || (*maxQ != -1 && !ValidDimension(*maxQ)) ||
-        maxKv == nullptr || (*maxKv != -1 && !ValidDimension(*maxKv)) || returnLse == nullptr ||
-        quantSchema == nullptr || *quantSchema < 0 || *quantSchema > 2) {
-        return TilingError("expected C4A4 mode 5, schema 0..2, positive scale and mask mode 0 or 3");
+    if (quantMode == nullptr || (*quantMode != kC4A4 && *quantMode != kC4A4StaticVScale) || scale == nullptr ||
+        !std::isfinite(*scale) || *scale <= 0 || maskMode == nullptr ||
+        (*maskMode != kNoMask && *maskMode != kCausal) || winLeft == nullptr || *winLeft != -1 || winRight == nullptr ||
+        *winRight != -1 || maxQ == nullptr || (*maxQ != -1 && !ValidDimension(*maxQ)) || maxKv == nullptr ||
+        (*maxKv != -1 && !ValidDimension(*maxKv)) || returnLse == nullptr || quantSchema == nullptr ||
+        *quantSchema < 0 || *quantSchema > 2) {
+        return TilingError("expected C4A4 mode 5 or 14, schema 0..2, positive scale and mask mode 0 or 3");
     }
     if (qLayout == nullptr || std::strcmp(qLayout, "TND") != 0 || outLayout == nullptr ||
         std::strcmp(outLayout, "TND") != 0 || kvLayout == nullptr || qScaleLayout == nullptr) {
         return TilingError("expected TND query/output and a paged KV layout");
     }
-    const bool staticVScale = vDescaleMode != nullptr && std::strcmp(vDescaleMode, "static") == 0;
-    if (vDescaleMode != nullptr && !staticVScale && std::strcmp(vDescaleMode, "paged") != 0) {
-        return TilingError("v_descale_mode must be paged or static");
-    }
+    const bool staticVScale = *quantMode == kC4A4StaticVScale;
     const bool decodeLayout = std::strcmp(qScaleLayout, "N2TGD") == 0;
     if (!decodeLayout && std::strcmp(qScaleLayout, "TND") != 0) {
         return TilingError("expected TND or N2TGD query descale");
@@ -242,7 +239,7 @@ ge::graphStatus ParseQkvShapes(gert::TilingContext* context, const TilingAttribu
                              : bnbd             ? ShapeIs(vScale, {pages, kvHeads, pageSize / 64, d, 2})
                                                 : ShapeIs(vScale, {pages, pageSize / 64, kvHeads, d, 2});
     if (!validVScale) {
-        return TilingError("v_descale shape does not match v_descale_mode and layout_kv");
+        return TilingError("v_descale shape does not match quant_mode and layout_kv");
     }
     if (!validKv || !validQScale || !validKScale) {
         return TilingError("invalid FP4 payload or E8M0 descale shape for the layout");

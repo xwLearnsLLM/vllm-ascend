@@ -3,11 +3,15 @@
 import math
 
 from flashinfer.operators import Invocation, OperatorDefinition, OutputSpec
+
 from ._int8 import infer as infer_int8
 
 OP = "attention.quant_flash_attn"
 FP4 = "float4_e2m1fn_x2"
 E8M0 = "float8_e8m0fnu"
+MXFP4_PAGED_QUANT_MODE = 5
+MXFP4_STATIC_QUANT_MODE = 14
+MXFP4_QUANT_MODES = (MXFP4_PAGED_QUANT_MODE, MXFP4_STATIC_QUANT_MODE)
 KV_LAYOUTS = ("PA_BBND", "PA_BNBD", "PA_NZ")
 INPUTS = (
     "q",
@@ -40,7 +44,6 @@ ATTRIBUTES = (
     "layout_out",
     "return_softmax_lse",
     "quant_schema",
-    "v_descale_mode",
 )
 
 
@@ -53,7 +56,7 @@ def check_layouts(layout_q, layout_q_descale, layout_kv, layout_out, mask_mode):
         raise ValueError("mask_mode must be 0 or 3 for C4A4")
 
 
-def kv_shapes(layout, pages, page, heads, dim, mode):
+def kv_shapes(layout, pages, page, heads, dim, static_v_scale):
     if layout == "PA_BBND":
         kv_shape = (pages, page, heads, dim // 2)
         ks_shape = (pages, page, heads, dim // 64, 2)
@@ -66,7 +69,7 @@ def kv_shapes(layout, pages, page, heads, dim, mode):
         kv_shape = (pages, heads, dim // 64, page, 32)
         ks_shape = (pages, heads, page // 16, dim // 64, 16, 2)
         paged_vs_shape = (pages, heads, dim // 16, page // 64, 16, 2)
-    vs_shape = (heads, dim, 2) if mode == "static" else paged_vs_shape
+    vs_shape = (heads, dim, 2) if static_v_scale else paged_vs_shape
     return kv_shape, ks_shape, vs_shape
 
 
@@ -80,12 +83,8 @@ def check_tensor(tensor, name, expected_dtype, expected_shape):
 
 
 def infer(arguments, layouts):
-    mode = arguments["v_descale_mode"]
-    if mode not in ("paged", "static"):
-        raise ValueError("v_descale_mode must be 'paged' or 'static'")
-    if mode == "static" and arguments["quant_mode"] != 5:
-        raise ValueError("v_descale_mode='static' requires quant_mode=5")
-    if arguments["quant_mode"] == 12:
+    quant_mode = arguments["quant_mode"]
+    if quant_mode == 12:
         return infer_int8(arguments, layouts)
     if arguments["p_scale"] is not None:
         raise ValueError("p_scale is supported only with quant_mode=12")
@@ -101,12 +100,12 @@ def infer(arguments, layouts):
     mask_mode = arguments["mask_mode"]
     check_layouts(arguments["layout_q"], qscale_layout, layout, arguments["layout_out"], mask_mode)
     if (
-        arguments["quant_mode"] != 5
+        quant_mode not in MXFP4_QUANT_MODES
         or arguments["quant_schema"] not in (0, 1, 2)
         or arguments["win_left"] != -1
         or arguments["win_right"] != -1
     ):
-        raise ValueError("C4A4 requires quant_mode=5, quant_schema=0..2 and unrestricted windows")
+        raise ValueError("C4A4 requires quant_mode=5 or 14, quant_schema=0..2 and unrestricted windows")
     scale = arguments["softmax_scale"]
     if not math.isfinite(scale) or not 0 < scale <= 3.4028234663852886e38:
         raise ValueError("softmax_scale must be positive, finite and representable as float32")
@@ -132,7 +131,8 @@ def infer(arguments, layouts):
     groups = q_heads // kv_heads
     if q_heads > 256 or kv_heads > 256 or groups > 64:
         raise ValueError("C4A4 supports at most 256 Q and KV heads and 64 Q heads per KV head")
-    kv_shape, ks_shape, vs_shape = kv_shapes(layout, pages, page, kv_heads, dim, mode)
+    static_v_scale = quant_mode == MXFP4_STATIC_QUANT_MODE
+    kv_shape, ks_shape, vs_shape = kv_shapes(layout, pages, page, kv_heads, dim, static_v_scale)
     qs_shape = (tokens, q_heads, dim // 64, 2) if qscale_layout == "TND" else (kv_heads, tokens, groups, dim // 64, 2)
     for tensor, name, dtype, shape in (
         (q, "q", FP4, (tokens, q_heads, packed_dim)),
@@ -172,7 +172,7 @@ def infer(arguments, layouts):
     ):
         raise ValueError("C4A4 requires physical ND and contiguous inputs except at KV page/head axes")
     attrs = {name: arguments[name] for name in ATTRIBUTES[1:]}
-    attrs["quant_compute_mode"] = arguments["quant_mode"]
+    attrs["quant_compute_mode"] = quant_mode
     attrs["layout_q_descale"] = qscale_layout
     return Invocation(
         tensors,
@@ -196,9 +196,8 @@ OPERATOR = OperatorDefinition(
         "int quant_mode=5, Tensor? seqused_q=None, Tensor? attn_mask=None, float softmax_scale=1., int mask_mode=0, "
         "int win_left=-1, int win_right=-1, int max_seqlen_q=-1, int max_seqlen_kv=-1, "
         "str layout_q='TND', str? layout_q_descale=None, str layout_kv='PA_BBND', str layout_out='TND', "
-        "bool return_softmax_lse=False, int quant_schema=2, Tensor? p_scale=None, "
-        "str v_descale_mode='paged') -> (Tensor, Tensor)"
+        "bool return_softmax_lse=False, int quant_schema=2, Tensor? p_scale=None) -> (Tensor, Tensor)"
     ),
     output_names=("attn_out", "softmax_lse"),
-    description="Paged quantized attention with C4A4 (quant_mode=5) or INT8 (quant_mode=12) metadata.",
+    description="Paged quantized attention with C4A4 (quant_mode=5 or 14) or INT8 (quant_mode=12) metadata.",
 )

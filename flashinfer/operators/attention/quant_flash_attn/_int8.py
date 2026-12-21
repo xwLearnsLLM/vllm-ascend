@@ -72,7 +72,7 @@ def infer(args, layouts):
     if args["attn_mask"] is not None or args["win_left"] != -1 or args["win_right"] != -1:
         raise ValueError("INT8 QFA uses mask_mode and requires unrestricted windows")
     if args["quant_schema"] != 2:
-        raise ValueError("quant_schema is configurable only with quant_mode=5")
+        raise ValueError("quant_schema is configurable only for MXFP4")
     scale = args["softmax_scale"]
     if not math.isfinite(scale) or not 0 < scale <= 3.4028234663852886e38:
         raise ValueError("softmax_scale must be positive and finite as float32")
