@@ -289,3 +289,79 @@ def direct(kernel):
     )
     assert "asc_atomic_or(work + KEY_START" in text
     path.write_text(text)
+
+
+def inline_plan(kernel):
+    path = kernel / "qlih_plan.h"
+    text = path.read_text()
+    idx = text.index("__simt_vf__ __launch_bounds__(LANES) inline void PreparePlan(")
+    start = text.index("{", idx)
+    end = text.index("\n}", start)
+    header = text[idx:start]
+    text = (
+        text[:idx]
+        + header.replace(
+            "__simt_vf__ __launch_bounds__(LANES) inline void PreparePlan", "__simt_callee__ inline void StagePlan"
+        )
+        + text[start : end + 2]
+        + "\n\n"
+        + header
+        + "{\n    StagePlan(work, resident, hot, state, candidateCount, bitmap, snap, copyCount);"
+        + text[end:]
+    )
+    old = "    if (!cfg[11]) SetupPlan(work, resident, hot, state, candidateCount, snap, copyCount);"
+    assert text.count(old) == 1
+    text = text.replace(
+        old,
+        """    if (!cfg[11]) {
+        // The raw rows and masks are already staged. Neither aliases
+        // the candidate table or scratch touched by StagePlan.
+        if (!first && q == MAX_ROUTES && a <= WARP * UNION_WORDS && words <= 2 * CAP / WARP) {
+            StagePlan(work, resident, hot, state, candidateCount, bitmap, snap, copyCount);
+            if (!tid) cfg[11] = 1;
+        } else {
+            SetupPlan(work, resident, hot, state, candidateCount, snap, copyCount);
+        }
+    }""",
+    )
+    path.write_text(text)
+
+
+def overlap(kernel):
+    path = kernel / "hisparse_fused_quant_lightning_indexer_hit.cpp"
+    text = path.read_text()
+    i = text.index("        AscendC::DataCopy(work[TEMP]")
+    j = text.index("        SyncLocalPipe<", i)
+    dma = text[i:j]
+    text = text[:i] + "        if (!staged) StageRows(r);\n" + text[j:]
+    text = text.replace(
+        "    __aicore__ inline void Allocate(const Request &r)",
+        """
+    __aicore__ inline void StageRows(const Request &r)
+    {
+        auto work = arena.ReinterpretCast<int32_t>();
+        uint64_t b = r.b, start = uint64_t(r.begin) * TOPK;
+"""
+        + dma
+        + """    }
+
+    __aicore__ inline void Allocate(const Request &r, bool staged)""",
+    )
+    text = text.replace(
+        "void Configure(const Request &r, bool early)",
+        "void Configure(const Request &r, bool early, bool staged = false)",
+    )
+    text = text.replace(
+        "            asc_vf_call<PreparePlan>",
+        "            if (staged) StageRows(r);\n            asc_vf_call<PreparePlan>",
+    )
+    old = "                if (!prepared) Configure(req, false);\n                Allocate(req);"
+    assert text.count(old) == 1
+    text = text.replace(
+        old,
+        """                const bool stage = !prepared && !req.first && req.q == MAX_ROUTES &&
+                    req.a <= 32 * UNION_WORDS && t.bitmapWords <= 2 * CAP / WARP;
+                if (!prepared) Configure(req, stage, stage);
+                Allocate(req, stage);""",
+    )
+    path.write_text(text)
