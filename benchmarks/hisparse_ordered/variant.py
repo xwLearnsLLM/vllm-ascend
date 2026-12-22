@@ -248,11 +248,9 @@ def early_scales(kernel):
     path.write_text(text[:before] + text[begin:end] + text[before:begin] + text[end:])
 
 
-def shard_scales(kernel, bulk):
+def align_scale_windows(text):
     # A group starts relative to the first page of this shard, as in the
     # QLIv2 FP8 service. The absolute block-table page is still used for GM.
-    path = kernel / "qli_v2_score_vector.h"
-    text = path.read_text()
     overlap = "if (s2 == beginS2) PrepareWeights();" in text
     text = splice(
         text,
@@ -285,7 +283,15 @@ def shard_scales(kernel, bulk):
     {
 """,
     )
-    if bulk:
+    return text
+
+
+def shard_scales(kernel, mode):
+    path = kernel / "qli_v2_score_vector.h"
+    text = path.read_text()
+    if mode != "pages":
+        text = align_scale_windows(text)
+    if mode in ("bulk", "pages"):
         text = splice(
             text,
             "        const uint32_t pages = (length + BLOCK_SIZE",
@@ -424,7 +430,7 @@ def main():
     parser.add_argument("--weights", choices=("base", "fused", "overlap"), default="base")
     parser.add_argument("--fix-relu", action="store_true")
     parser.add_argument("--early-scales", action="store_true")
-    parser.add_argument("--scales", choices=("base", "shard", "bulk"), default="base")
+    parser.add_argument("--scales", choices=("base", "shard", "pages", "bulk"), default="base")
     parser.add_argument("--local-packed", action="store_true")
     args = parser.parse_args()
     if args.kernel.resolve() == SOURCE.resolve():
@@ -438,7 +444,7 @@ def main():
     if args.early_scales:
         early_scales(args.kernel)
     if args.scales != "base":
-        shard_scales(args.kernel, args.scales == "bulk")
+        shard_scales(args.kernel, args.scales)
     if args.local_packed:
         local_packed(args.kernel)
     if args.select == "vec":

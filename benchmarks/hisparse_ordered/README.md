@@ -49,3 +49,48 @@ and runs both forward and reverse sweeps. Each median uses
 `2 * --iters * --rotations` device task durations in microseconds from `kernel_details.csv`.
 State restoration, Python dispatch, profiling startup, KV transfer and attention are excluded.
 The sum of the two ordered medians estimates serial kernel work only. It does not predict ITL.
+
+## Isolate QLIH changes on A5
+
+After `build.sh`, use a fresh tag per build. The variant script copies the generated
+sources and vendor tree to `build/ordered/variants/TAG`. It rebuilds QLIH with
+the same OPC recipes. Each run loads one private OPP tree in a fresh process.
+The experiment scripts never install an operator into the container or change
+the framework kernel sources.
+
+```bash
+cd /path/to/checkout
+b=benchmarks/hisparse_ordered
+bash "$b/variant.sh" control
+bash "$b/variant.sh" sorted --select ordered
+bash "$b/variant.sh" grouped --scales bulk
+npu-smi info
+# Set ASCEND_RT_VISIBLE_DEVICES to a free physical NPU before running.
+: "${ASCEND_RT_VISIBLE_DEVICES:?Select one idle NPU}"
+for tag in control sorted grouped control; do
+    out=$(mktemp -d build/ordered/round.XXXXXXXX)
+    QLIH_VARIANT="$tag" bash "$b/run.sh" "$out/$tag" --bs 2 4 6 8 \
+        --lengths 64068 65604 131071 --q 4 --hot 10240 --miss 400 \
+        --seed 31 --shuffle-pages --hash-scores --iters 16 --rotations 2 | tee "$out/log"
+done
+```
+
+Compare `SCORES` lines from runs with the same data and page layout. The digest
+covers every causal score row in logical order, excluding inactive and padded
+elements. The harness checks TopK membership, sorted miss prefixes, miss
+union, destination slots and the bitmap of slots protected for FE.
+Use `--check-only --ties --miss 0 400 2048` for all-equal scores.
+
+| Candidate | Change |
+| --- | --- |
+| `--select vec` | Keep the two-pass GT/EQ order and skip the scalar recount and repair. |
+| `--select presort` | Use PR 27000's ordered selection without a cutoff tag. Keep the QLIH miss sort as a control. |
+| `--select ordered` | Also compact misses directly in source order. The order of hits can change. |
+| `--dma`, `--unpack` | Batch LD partial reads by stride, or widen 16-bit indices while loading for the final gather. |
+| `--weights fused`, `--weights overlap` | Batch BF16 tile loads and pre-scale both rows in one vector function. The second option shares a wait with the first K scale group. |
+| `--early-scales`, `--fix-relu` | Move K scale loads above the head loop, or split FP32 Fixpipe writes and apply ReLU there. |
+| `--scales shard`, `--scales pages`, `--scales bulk` | Align K scale windows to the shard, specialize the full-page loop, or combine both. |
+| `--local-packed` | For packed H32/Q4 shards up to 13,312 tokens, retain two UB score rows for selection while still writing GM for FE. |
+
+All choices are experimental. Without `QLIH_VARIANT`, `run.sh` uses the original
+kernel from the regular benchmark build.
