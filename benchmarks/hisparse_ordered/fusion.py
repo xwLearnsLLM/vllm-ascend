@@ -198,3 +198,52 @@ static_assert(FE_BITMAP + LANES <= STAGED_DST);""",
         }""",
         )
     path.write_text(s)
+
+
+def direct(kernel):
+    # Only the indexed union consumes IDs directly. Retain row DMA for Merge.
+    path = kernel / "hisparse_fused_quant_lightning_indexer_hit.cpp"
+    s = once(
+        path.read_text(),
+        "        uint64_t b = r.b;\n\n        // The mask pitch",
+        """        uint64_t b = r.b;
+        if (r.q == 1 || r.a > 32 * UNION_WORDS) {
+            uint64_t start = uint64_t(r.begin) * TOPK;
+            AscendC::DataCopy(work[TEMP], GM<int32_t>((GM_ADDR)x.topSrc)[start], r.q * TOPK);
+        }
+        // The mask pitch""",
+    )
+    path.write_text(s)
+    path = kernel / "qlih_plan.h"
+    s = path.read_text()
+    a = s.index("    // The hit suffix stays")
+    b = s.index("    const int mode = meta[5];", a)
+    s = (
+        s[:a]
+        + """    if (tid < q) work[ROUTE_LENGTHS + tid] = work[STAGED_DST + tid * pitch + words] >> 1;
+    if (!cfg[11]) SetupPlan(work, resident, hot, state, candidateCount, snap, copyCount);
+    // Prepared multi-route requests consume the staged counts directly.
+    // Their first union barrier also publishes ROUTE_LENGTHS for remapping.
+    if (!cfg[11] || q == 1) asc_syncthreads();
+"""
+        + s[b:]
+    )
+    s = once(s, "int q, int words, int &got)", "int q, int words, int &got,\n    __gm__ const int *src)")
+    s = once(
+        s,
+        "    auto sizes = work + ROUTE_LENGTHS;",
+        "    const int nwords = work[CONFIG + 8], pitch = (nwords + 8) & ~7;",
+    )
+    s = once(s, "(route < q ? sizes[route] : 0)", "(route < q ? work[STAGED_DST + route * pitch + nwords] >> 1 : 0)")
+    s = once(
+        s,
+        "    for (int j = first; j < limit; j += stride) Mark(bits, raw[j]);",
+        """    // Fetch each sorted miss just once. Retain its ID for rank remapping.
+    for (int j = first; j < limit; j += stride) {
+        int id = L2Load(src + j);
+        raw[j] = id;
+        Mark(bits, id);
+    }""",
+    )
+    s = once(s, "IndexMisses(work, q, wordsNeeded, got)", "IndexMisses(work, q, wordsNeeded, got, topSrc)")
+    path.write_text(s)
