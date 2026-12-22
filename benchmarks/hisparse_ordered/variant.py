@@ -4,8 +4,6 @@
 import argparse
 from pathlib import Path
 
-import fusion
-
 ROOT = Path(__file__).resolve().parents[2]
 ATTN = ROOT / "csrc/attention"
 SOURCE = ATTN / "hisparse_fused_quant_lightning_indexer_hit/op_kernel"
@@ -521,14 +519,6 @@ def main():
     parser.add_argument("--scales", choices=("base", "shard", "pages", "bulk"), default="base")
     parser.add_argument("--local-packed", action="store_true")
     parser.add_argument("--diagnostic", action="store_true")
-    parser.add_argument("--rows", type=int, choices=(0, 128, 256, 512, 2048))
-    parser.add_argument("--alloc", choices=("a", "s", "f", "as", "af"))
-    parser.add_argument("--direct", action="store_true")
-    parser.add_argument("--mark", action="store_true")
-    parser.add_argument("--reuse", action="store_true")
-    parser.add_argument("--pitch", type=int, choices=(256, 512, 2048))
-    parser.add_argument("--flags", action="store_true")
-    parser.add_argument("--wide", action="store_true")
     args = parser.parse_args()
     if args.kernel.resolve() == SOURCE.resolve():
         parser.error("Pass a staged op_kernel directory")
@@ -544,22 +534,6 @@ def main():
         shard_scales(args.kernel, args.scales)
     if args.local_packed:
         local_packed(args.kernel)
-    if args.rows is not None:
-        fusion.rows(args.kernel, args.rows)
-    if args.alloc:
-        fusion.allocate(args.kernel, args.alloc)
-    if args.direct:
-        fusion.direct(args.kernel)
-    if args.mark:
-        fusion.mark(args.kernel)
-    if args.reuse:
-        fusion.premark(args.kernel)
-    if args.pitch:
-        fusion.pitched(args.kernel, args.pitch)
-    if args.flags:
-        fusion.flags(args.kernel)
-    if args.wide:
-        fusion.wide(args.kernel)
     if args.diagnostic:
         if args.select != "base":
             parser.error("The diagnostic needs the original classifier")
