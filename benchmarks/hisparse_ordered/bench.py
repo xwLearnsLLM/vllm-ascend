@@ -230,7 +230,11 @@ class Hit:
             assert len(np.unique(table[r, selected])) == len(selected)
             np.testing.assert_array_equal(dst[span], np.where(tokens < x.offload, table[r, tokens], -1))
             is_miss = np.isin(tokens, misses[r])
-            np.testing.assert_array_equal(cpu(self.row_counts)[span], is_miss.sum(axis=1))
+            counts = is_miss.sum(axis=1)
+            np.testing.assert_array_equal(cpu(self.row_counts)[span], counts)
+            np.testing.assert_array_equal(is_miss, np.arange(K) < counts[:, None])
+            for row, n in zip(tokens, counts):
+                assert np.all(np.diff(row[:n]) > 0), "Unsorted QLIH miss prefix"
 
 
 class Resolve:
@@ -458,6 +462,7 @@ def main():
     parser.add_argument("--iters", type=int, default=16)
     parser.add_argument("--rotations", type=int, default=2)
     parser.add_argument("--check-only", action="store_true")
+    parser.add_argument("--ties", action="store_true", help="Use zero weights and require the first 2048 token IDs")
     args = parser.parse_args()
     if (
         args.hot < K * args.q
@@ -475,8 +480,13 @@ def main():
     for length in args.lengths:
         for b in args.bs:
             x = Inputs(b, args.q, length, args.hot, args.seed)
+            if args.ties:
+                x.w.zero_()
             for miss in args.miss:
-                cases.append(Case(x, miss))
+                case = Case(x, miss)
+                if args.ties:
+                    np.testing.assert_array_equal(case.logical, np.tile(np.arange(K), (x.t, 1)))
+                cases.append(case)
     print("VALIDATED", len(cases))
     if not args.check_only:
         profile(cases, args)
