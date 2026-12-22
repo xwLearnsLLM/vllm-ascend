@@ -33,8 +33,37 @@ def launch(hit, op):
     op()
 
 
-def instrument(case):
+def candidates(case, clean):
+    """Compare the fixed FE list with an oracle of the same size, outside timing."""
+    x, hit = case.x, case.hit
+    pool = hit.op.args[18]
+    old = cpu(pool)
+    assert old.shape == (x.b, 1024)
+    count = case.desc["miss"]
+    usable = []
+    for b, ids in enumerate(case.logical.reshape(x.b, -1)):
+        slots = hit.forward[b, ids]
+        occupied = np.zeros(x.hot, dtype=bool)
+        occupied[slots[slots >= 0]] = True
+        if clean:
+            old[b] = np.flatnonzero(~occupied)[:1024]
+        assert np.unique(old[b]).size == 1024 and np.all((old[b] >= 0) & (old[b] < x.hot))
+        usable.append(int((~occupied[old[b]]).sum()))
+    if clean:
+        pool.copy_(device(old))
+    case.desc.update(
+        clean=clean,
+        available_min=min(usable),
+        available_max=max(usable),
+        short_requests=sum(n < count for n in usable),
+        mean_shortfall=round(float(np.maximum(count - np.array(usable), 0).mean()), 2),
+    )
+    return old, usable
+
+
+def instrument(case, clean):
     hit, x = case.hit, case.x
+    choices, usable = candidates(case, clean)
     phases = {}
     for name, mode in CUTS.items():
         args = list(hit.op.args)
@@ -64,6 +93,9 @@ def instrument(case):
         for name in ("nopack", "nohot", "full"):
             phases["qlih_" + name]()
             hit.check(x, case.logical, case.misses)
+        count = case.desc["miss"]
+        for b, victims in enumerate(cpu(hit.victims)[:, :count]):
+            assert np.isin(victims, choices[b]).sum() == min(count, usable[b])
 
     verify()
     case.check = verify
@@ -80,6 +112,7 @@ def main():
     parser.add_argument("--miss", type=int, default=400)
     parser.add_argument("--iters", type=int, default=12)
     parser.add_argument("--rotations", type=int, default=2)
+    parser.add_argument("--clean-candidates", action="store_true", help="Supply 1024 non-hit slots per request")
     args = parser.parse_args()
     options = (BUILD / "variants" / os.environ["QLIH_VARIANT"] / "options").read_text()
     if not __debug__ or "--diagnostic" not in options.splitlines():
@@ -95,7 +128,7 @@ def main():
             x = Inputs(b, 4, length, 10240, args.seed)
             x.table = device(np.random.default_rng(args.seed).permutation(x.blocks * b).reshape(b, x.blocks))
             case = Case(x, args.miss)
-            instrument(case)
+            instrument(case, args.clean_candidates)
             cases.append(case)
     print("VALIDATED", len(cases))
     profile(cases, args)
