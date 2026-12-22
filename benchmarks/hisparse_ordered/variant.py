@@ -421,6 +421,92 @@ static_assert(PackedLocal::ROWS + 2 * PackedLocal::TOKENS * sizeof(uint16_t) <= 
     path.write_text(text)
 
 
+def diagnostic(kernel):
+    # Test binary only. High bits of the device row count select the cut,
+    # so all AIC/AIV lanes take the same path without a second GM input.
+    path = kernel / "hisparse_fused_quant_lightning_indexer_hit.cpp"
+    text = path.read_text()
+    text = text.replace("    Inputs x;", "    int phase = 0;\n    Inputs x;")
+    text = text.replace(
+        "        bool validBatch =",
+        """        phase = static_cast<uint32_t>(valid) >> 16;
+        valid &= 0xffff;
+        bool validBatch =""",
+    )
+    text = text.replace(
+        "prefetch = t.hasReverse", "prefetch = (phase == 0 || phase == 4 || phase == 5 || phase == 7) && t.hasReverse"
+    )
+    text = text.replace(
+        "            AivPhaseBarrier();\n            if (jobs",
+        """            AivPhaseBarrier();
+            if (phase == 11) return;
+            if (jobs""",
+    )
+    text = text.replace(
+        "                if (groups == 1 &&",
+        "                if (phase != 1 && phase != 2 && phase != 3 && phase != 12 && groups == 1 &&",
+    )
+    text = text.replace(
+        "        // One AIV per active request",
+        """        if ((phase >= 1 && phase <= 4) || phase == 10 || phase == 12) return;
+        // One AIV per active request""",
+    )
+    text = text.replace(
+        "        // Capture can pad",
+        """        if (phase == 5) {
+            GlobalWritePipeBarrier();
+            return;
+        }
+        // Capture can pad""",
+    )
+    text = text.replace(
+        "        sink.packed = CanPackSlots(r, parts);",
+        """        sink.phase = phase;
+        sink.packed = phase != 1 && phase != 7 && phase != 11 && CanPackSlots(r, parts);""",
+    )
+    text = text.replace("            vec.SelectRows(", "            if (phase != 11) vec.SelectRows(")
+    text = text.replace(
+        "        cfg.SetValue(11, early ? 1 : 0);",
+        """        cfg.SetValue(11, early ? 1 : 0);
+        cfg.SetValue(12, phase);""",
+    )
+    assert text.count("phase == 11") == 1 and text.count("sink.phase") == 1
+    path.write_text(text)
+    path = kernel / "qlih_classify.h"
+    text = path.read_text().replace("    bool packed;", "    bool packed;\n    int phase;")
+    text = text.replace(
+        "        auto out = src + row * TOPK;",
+        """        auto out = src + row * TOPK;
+        if (phase == 1 || phase == 2) {
+            AscendC::GlobalTensor<int32_t> output;
+            output.SetGlobalBuffer(out);
+            SyncLocalPipe<AscendC::HardEvent::V_MTE3>(AscendC::HardEvent::V_MTE3);
+            AscendC::DataCopy(output, ids, TOPK);
+            SyncLocalPipe<AscendC::HardEvent::MTE3_V>(AscendC::HardEvent::MTE3_V);
+            return;
+        }""",
+    )
+    text = text.replace(
+        "        SyncLocalPipe<AscendC::HardEvent::V_S>",
+        """        if (phase == 12) {
+            VectorPipeBarrier();
+            return;
+        }
+        SyncLocalPipe<AscendC::HardEvent::V_S>""",
+    )
+    path.write_text(text)
+    path = kernel / "qlih_plan.h"
+    text = path.read_text().replace(
+        "        const int wordsNeeded =", "        if (cfg[12] == 8) return;\n        const int wordsNeeded ="
+    )
+    text = text.replace(
+        "        if (work[ERROR_FLAG] || n > c)",
+        "        if (cfg[12] == 9) return;\n        if (work[ERROR_FLAG] || n > c)",
+    )
+    assert text.count("cfg[12]") == 2
+    path.write_text(text)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kernel", type=Path)
@@ -432,6 +518,7 @@ def main():
     parser.add_argument("--early-scales", action="store_true")
     parser.add_argument("--scales", choices=("base", "shard", "pages", "bulk"), default="base")
     parser.add_argument("--local-packed", action="store_true")
+    parser.add_argument("--diagnostic", action="store_true")
     args = parser.parse_args()
     if args.kernel.resolve() == SOURCE.resolve():
         parser.error("Pass a staged op_kernel directory")
@@ -447,6 +534,10 @@ def main():
         shard_scales(args.kernel, args.scales)
     if args.local_packed:
         local_packed(args.kernel)
+    if args.diagnostic:
+        if args.select != "base":
+            parser.error("The diagnostic needs the original classifier")
+        diagnostic(args.kernel)
     if args.select == "vec":
         text = vector_only(text)
     if args.select in ("ordered", "presort"):

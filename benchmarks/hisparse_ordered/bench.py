@@ -390,7 +390,7 @@ def summarize(cases, directory, iters, rotations):
     if len(files) != 1:
         raise RuntimeError(f"Expected one kernel_details.csv, found {files}")
     rows = tasks(files[0])
-    expected = len(cases) * 2 * rotations * 5 * iters
+    expected = sum(len(case.calls) for case in cases) * 2 * rotations * iters
     print("TASKS", len(rows), "expected", expected, "names", sorted({r[3] for r in rows})[:12])
     if len(rows) != expected:
         raise ValueError("Profiler dropped or added device tasks")
@@ -404,7 +404,7 @@ def summarize(cases, directory, iters, rotations):
                 times = {}
                 for name in order:
                     chunk = rows[offset : offset + iters]
-                    kind = name if name in ("resolve", "qlih") else "indexer"
+                    kind = "qlih" if name.startswith("qlih") else "resolve" if name == "resolve" else "indexer"
                     if not all(k == kind and 0 < t < math.inf for _, k, t, _ in chunk):
                         raise ValueError(f"Unexpected {name} tasks at offset {offset}: {chunk[:2]}")
                     offset += iters
