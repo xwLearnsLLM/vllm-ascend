@@ -4,8 +4,6 @@
 import argparse
 from pathlib import Path
 
-import post
-
 ROOT = Path(__file__).resolve().parents[2]
 ATTN = ROOT / "csrc/attention"
 SOURCE = ATTN / "hisparse_fused_quant_lightning_indexer_hit/op_kernel"
@@ -521,15 +519,6 @@ def main():
     parser.add_argument("--scales", choices=("base", "shard", "pages", "bulk"), default="base")
     parser.add_argument("--local-packed", action="store_true")
     parser.add_argument("--diagnostic", action="store_true")
-    parser.add_argument("--late", action="store_true")
-    parser.add_argument("--warp", action="store_true")
-    parser.add_argument("--slots", choices=("unroll", "issue", "normal"))
-    parser.add_argument("--fuse", action="store_true")
-    parser.add_argument("--two-piece", action="store_true")
-    parser.add_argument("--stream", action="store_true")
-    parser.add_argument("--direct", action="store_true")
-    parser.add_argument("--inline-plan", action="store_true")
-    parser.add_argument("--overlap", action="store_true")
     args = parser.parse_args()
     if args.kernel.resolve() == SOURCE.resolve():
         parser.error("Pass a staged op_kernel directory")
@@ -545,24 +534,6 @@ def main():
         shard_scales(args.kernel, args.scales)
     if args.local_packed:
         local_packed(args.kernel)
-    if args.two_piece:
-        post.two_piece(args.kernel)
-    if args.stream:
-        post.stream(args.kernel)
-    if args.direct:
-        post.direct(args.kernel)
-    if args.inline_plan:
-        post.inline_plan(args.kernel)
-    if args.overlap:
-        post.overlap(args.kernel)
-    if args.late:
-        post.late(args.kernel)
-    if args.warp:
-        post.warp(args.kernel)
-    if args.fuse:
-        post.fuse(args.kernel)
-    if args.slots:
-        post.slots(args.kernel, args.slots)
     if args.diagnostic:
         if args.select != "base":
             parser.error("The diagnostic needs the original classifier")
