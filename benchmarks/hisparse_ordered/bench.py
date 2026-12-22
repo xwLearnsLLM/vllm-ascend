@@ -3,6 +3,7 @@
 
 import argparse
 import csv
+import hashlib
 import json
 import math
 from functools import partial
@@ -174,6 +175,7 @@ class Hit:
         self.src, self.dst, self.row_counts = buf(t, 1, K), buf(t, 1, K), buf(t)
         self.copy, self.victims, self.counts = buf(b, 32768), buf(b, 32768), buf(b)
         self.snapshot = buf(b, 8)
+        self.scores = buf(b, 4, x.blocks * PAGE, dtype=torch.uint16)
         self.op = partial(
             torch.ops._C_ascend.hisparse_fused_quant_lightning_indexer_hit,
             x.w,
@@ -197,7 +199,7 @@ class Hit:
             device(np.tile(np.arange(1024), (b, 1))),
             device([1024] * b),
             self.bits,
-            buf(b, 4, x.blocks * PAGE, dtype=torch.uint16),
+            self.scores,
             self.snapshot,
             self.src,
             self.dst,
@@ -217,6 +219,7 @@ class Hit:
         check_members(logical, src, "QLIH")
         np.testing.assert_array_equal(cpu(self.snapshot)[:, 0], 5)
         np.testing.assert_array_equal(cpu(self.counts), misses.shape[1])
+        protected = np.unpackbits(cpu(self.bits).view(np.uint8), axis=1, bitorder="little")
         table = self.forward.copy()
         m = misses.shape[1]
         moves, victims = cpu(self.copy)[:, :m], cpu(self.victims)[:, :m]
@@ -228,6 +231,7 @@ class Hit:
             tokens = src[span]
             selected = np.unique(tokens[tokens < x.offload])
             assert len(np.unique(table[r, selected])) == len(selected)
+            np.testing.assert_array_equal(np.flatnonzero(protected[r]), np.sort(table[r, selected]))
             np.testing.assert_array_equal(dst[span], np.where(tokens < x.offload, table[r, tokens], -1))
             is_miss = np.isin(tokens, misses[r])
             counts = is_miss.sum(axis=1)
@@ -462,6 +466,8 @@ def main():
     parser.add_argument("--iters", type=int, default=16)
     parser.add_argument("--rotations", type=int, default=2)
     parser.add_argument("--check-only", action="store_true")
+    parser.add_argument("--shuffle-pages", action="store_true", help="Permute physical key pages")
+    parser.add_argument("--hash-scores", action="store_true", help="Hash all causal score keys for exact A/B checks")
     parser.add_argument("--ties", action="store_true", help="Use zero weights and require the first 2048 token IDs")
     args = parser.parse_args()
     if (
@@ -480,12 +486,22 @@ def main():
     for length in args.lengths:
         for b in args.bs:
             x = Inputs(b, args.q, length, args.hot, args.seed)
+            if args.shuffle_pages:
+                rng = np.random.default_rng(args.seed)
+                x.table = device(rng.permutation(x.blocks * b).reshape(b, x.blocks))
             if args.ties:
                 x.w.zero_()
             for miss in args.miss:
                 case = Case(x, miss)
                 if args.ties:
                     np.testing.assert_array_equal(case.logical, np.tile(np.arange(K), (x.t, 1)))
+                if args.hash_scores:
+                    digest = hashlib.sha256()
+                    data = cpu(case.hit.scores.view(torch.int16))
+                    for route in range(x.q):
+                        end = x.length - x.q + route + 1
+                        digest.update(data[:, route, :end].tobytes())
+                    print("SCORES", b, x.q, length, miss, digest.hexdigest())
                 cases.append(case)
     print("VALIDATED", len(cases))
     if not args.check_only:
