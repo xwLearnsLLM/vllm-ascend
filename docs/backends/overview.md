@@ -171,6 +171,7 @@ print(cap.to_dict())
 | `sampling.top_p_renorm_probs` | `reference` | bfloat16, float16, float32 | 未按 SoC 限制（仍受执行实现约束） | **Partial** — logical=ND；显式参考；Host/数值对照测试不覆盖所有登记组合 | 无（本仓不实现该 kernel） |
 | <a id="op-sampling-top-p-sampling-from-probs"></a>`sampling.top_p_sampling_from_probs` | `cann` | bfloat16, float16, float32 | Ascend950 | **Supported** — logical=ND | 无（本仓不实现该 kernel） |
 | `sampling.top_p_sampling_from_probs` | `reference` | bfloat16, float16, float32 | 未按 SoC 限制（仍受执行实现约束） | **Partial** — logical=ND；显式参考；Host/数值对照测试不覆盖所有登记组合 | 无（本仓不实现该 kernel） |
+| <a id="op-step-v5-swa-prolog"></a>`step_v5.swa_prolog` | `catlass_dsl` | bfloat16, float32, int32, int64, float8_e4m3fn | Ascend950 | **Supported** — Step5 BF16，K=4096，Q/KV 头数 16/1，head_dim=192，原地写入 FP8 分页 KV 缓存 | [test_swa_prolog](../../tests/operators/models/step_v5/test_swa_prolog.py) |
 
 上述限制来自每个后端的 `implementation.py`、Support/NativeBinding 与 runner，而非旧文档计数。测试定义存在不表示执行过当前 dtype × shape × 设备矩阵。
 
