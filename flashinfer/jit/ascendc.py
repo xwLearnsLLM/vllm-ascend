@@ -308,10 +308,12 @@ def compile_recipe(spec, resolved: ResolvedBuildRecipe, toolchain: AscendCToolch
         if recipe.task_type == "aicpu":
             cmake_source = inputs / "csrc/cmake/operator/aicpu"
         jobs = build_parallelism()
-        timeout_setting = os.environ.get("FLASHINFER_NPU_BUILD_TIMEOUT_SECONDS", "600")
-        if not timeout_setting.isdecimal() or int(timeout_setting) < 1:
-            raise SchemaError("FLASHINFER_NPU_BUILD_TIMEOUT_SECONDS must be a positive integer")
-        timeout = int(timeout_setting)
+        timeout_setting = os.environ.get("FLASHINFER_NPU_BUILD_TIMEOUT_SECONDS")
+        timeout = None
+        if timeout_setting is not None:
+            if not timeout_setting.isdecimal() or int(timeout_setting) < 1:
+                raise SchemaError("FLASHINFER_NPU_BUILD_TIMEOUT_SECONDS must be a positive integer")
+            timeout = int(timeout_setting)
         commands = [
             [
                 str(toolchain.cmake),
