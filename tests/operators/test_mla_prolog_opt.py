@@ -85,6 +85,20 @@ def test_numerical_acceptance(npu_runtime, configuration):
         assert not skipped[2].view(torch.uint8).cpu().any()
         assert skipped[0] is not outputs[0]
 
+    if configuration["model"] == "dcp" and configuration["tokens"] == 128:
+        # Each AIV reuses its FP8 buffer for a second row. Reverse the slots
+        # and skip the last token so even a stray write to slot zero is visible.
+        cache = args[9].view(torch.uint8)
+        rows = cache.cpu().view(-1, 656)
+        slots = args[11].cpu().flip(0)
+        slots[-1] = -1
+        expected_rows = torch.full_like(rows, 0xA5)
+        expected_rows[slots[:-1]] = rows[:-1]
+        cache.fill_(0xA5)
+        args[11].copy_(slots)
+        mla_prolog_opt(*args, **options, backend=BACKEND)
+        assert torch.equal(cache.cpu().view(-1, 656), expected_rows), "KV bytes changed after slot remapping"
+
     if configuration["model"] == "dcp":
         # Omit all optional attributes, including the backend. Empty input
         # returns empty query rows and preserves the populated cache.
@@ -109,3 +123,38 @@ def test_numerical_acceptance(npu_runtime, configuration):
         assert head_major[1].numel() == 0
         assert torch.equal(head_major[0].cpu(), merged.cpu())
         _check_outputs(torch, cache_args, head_major, expected_head_major)
+
+
+def test_cache_offset_above_4gib(npu_runtime):
+    """An INT32 slot number can address a byte beyond the 32-bit range."""
+    torch, _ = npu_runtime
+    if torch.npu.mem_get_info()[0] < 5 * (1 << 30):
+        pytest.skip("large KV cache regression requires 5 GiB of free NPU memory")
+    args = [arg.npu() for arg in cases._inputs(torch, "dcp", 2)]
+    reference = mla_prolog_opt(*args, backend=BACKEND)[2].view(torch.uint8).cpu().view(-1, 656)
+
+    # The first offset above 4 GiB wraps into the first two rows if truncated.
+    slot = (1 << 32) // 656 + 1
+    cache = torch.empty((slot // 128 + 1, 128, 1, 656), dtype=torch.uint8, device=args[0].device)
+    rows = cache.view(-1, 656)
+    rows[:2].fill_(0xA5)
+    rows[slot - 1 : slot + 2].fill_(0xA5)
+    args[9] = cache.view(torch.float8_e4m3fn)
+    args[11].copy_(torch.tensor([-1, slot]))
+    mla_prolog_opt(*args, backend=BACKEND)
+    window = rows[slot - 1 : slot + 2].cpu()
+    assert torch.equal(window[1], reference[1])
+    assert (window[[0, 2]] == 0xA5).all()
+    assert (rows[:2].cpu() == 0xA5).all()
+
+
+@pytest.mark.parametrize("heads,tokens,layout", [(257, 3, 0), (5, 257, 1)])
+def test_generic_rope_tiles(npu_runtime, heads, tokens, layout):
+    """Cover a projection wider than UB and a partial second token tile."""
+    torch, _ = npu_runtime
+    with patch.dict(cases._MODELS, generic=(512, 256, heads, 128)):
+        host = cases._inputs(torch, "generic", tokens)
+    expected = cases.golden(torch, *host, query_layout=layout)
+    args = [arg.npu() for arg in host]
+    outputs = mla_prolog_opt(*args, query_layout=layout, backend=BACKEND)
+    _check_outputs(torch, args, outputs, expected)

@@ -16,7 +16,8 @@ _THREADS = 128
 _KV = 512
 _KR = 64
 _HALF = 32
-_CACHE = 656
+_SCALE_OFFSET = _KV + 2 * _KR
+_CACHE = _SCALE_OFFSET + 4 * 4  # Four FP32 dequantization scales.
 _GENERIC, _DCP, _LTP, _D192 = range(4)
 
 
@@ -198,11 +199,14 @@ def _mx_stage_math(
             tla.wait_flag(l0_ready)
             tla.mmad_mx(acc, a0, b0, init_c=(kk == first_k and within == 0), unit_flag=0b10)
             tla.set_flag(l0_free)
+            # Both L0 operand slots accumulate into the same L0C tile.
+            tla.pipe_barrier(tla.pipes.CUBE)
             tla.wait_flag(pair_ready)
             tla.mmad_mx(
                 acc, a1, b1, init_c=False, unit_flag=0b11 if kk == first_k + k_tiles - 1 and within == 1 else 0b10
             )
             tla.set_flag(pair_free)
+            tla.pipe_barrier(tla.pipes.CUBE)
         tla.set_flag(l1_free)
     elif tla.const_expr(pair_ready is not None):
         # With Q already resident, select this K tile before splitting it across L0 banks.
@@ -263,6 +267,8 @@ def _mx_stage_math(
         if tla.const_expr(pair_free is not None):
             # The next K panel can fill the first slot during the second MMA.
             tla.set_flag(l0_free)
+        # Slot ownership alone does not order the shared accumulator.
+        tla.pipe_barrier(tla.pipes.CUBE)
         tla.wait_flag(pair_ready)
         if tla.const_expr(unit_sync):
             tla.mmad_mx(acc, a1, b1, init_c=False, unit_flag=0b11 if kk == first_k + k_tiles - 1 else 0b10)
@@ -270,6 +276,7 @@ def _mx_stage_math(
             tla.mmad_mx(acc, a1, b1, init_c=False)
         if tla.const_expr(pair_free is not None):
             tla.set_flag(pair_free)
+            tla.pipe_barrier(tla.pipes.CUBE)
         else:
             tla.set_flag(l0_free)
     elif tla.const_expr(inner_k):
@@ -1308,8 +1315,9 @@ def _dense_rows(tensor, rows, width):
 def _simt_row(tensor, row):
     """SIMT needs a static view. Compute the dynamic row address before outlining."""
     width = tensor.origin_shape[1]
+    # Widen both operands before multiplying. Valid KV slots can be more than 4 GiB from the base.
     return tla.make_tensor(
-        tensor.ptr + row * width,
+        tensor.ptr + row.to(tla.Int64) * tla.Int64(width),
         tla.make_layout(tla.make_shape(1, width), tla.make_stride(width, 1), layoutTag=tla.arch.RowMajor),
     )
 
@@ -1428,7 +1436,7 @@ def _simd_query_quant(
 
 @tla.jit
 def _simd_kv_cache(mm2, sin, cos, index, cache, ub_row, ub_gamma, params, scratch, codes, pack, partial, vectors):
-    """RMSNorm, per-128 quant and the 656-byte cache pack from one UB row."""
+    """RMSNorm, per-128 quant and the 656-byte cache writeback from one UB row."""
     aiv = tla.arch.block_idx() * vectors + tla.arch.sub_block_idx()
     nav = tla.arch.block_num() * vectors
     rows = mm2.origin_shape[0]
@@ -1514,31 +1522,38 @@ def _simd_kv_cache(mm2, sin, cos, index, cache, ub_row, ub_gamma, params, scratc
         tla.pipe_barrier(tla.pipes.ALL)
         with tla.vec.func(mode="simt", thread_block_dim=_THREADS):
             tid, _, _ = tla.arch.thread_idx()
-            if tid < 4:
-                scale_bits = codes[tid * 64].bitcast(tla.UInt32)
-                pack[640 + tid * 4] = (scale_bits % tla.UInt32(256)).to(tla.UInt8)
-                pack[640 + tid * 4 + 1] = ((scale_bits // tla.UInt32(256)) % tla.UInt32(256)).to(tla.UInt8)
-                pack[640 + tid * 4 + 2] = ((scale_bits // tla.UInt32(65536)) % tla.UInt32(256)).to(tla.UInt8)
-                pack[640 + tid * 4 + 3] = (scale_bits // tla.UInt32(16777216)).to(tla.UInt8)
-            if tid < _HALF:
-                even = row_f[0, _KV + tid * 2]
-                odd = row_f[0, _KV + tid * 2 + 1]
-                if tla.const_expr(partial is not None):
-                    even = even + partial[0, _KV + tid * 2]
-                    odd = odd + partial[0, _KV + tid * 2 + 1]
-                lower = even * cos_row[0, tid].to(tla.Float32) - odd * sin_row[0, tid].to(tla.Float32)
-                upper = even * sin_row[0, _HALF + tid].to(tla.Float32) + odd * cos_row[0, _HALF + tid].to(tla.Float32)
-                low_bits = lower.to(tla.BFloat16).bitcast(tla.UInt16)
-                up_bits = upper.to(tla.BFloat16).bitcast(tla.UInt16)
-                pack[_KV + tid * 2] = (low_bits % tla.UInt16(256)).to(tla.UInt8)
-                pack[_KV + tid * 2 + 1] = (low_bits // tla.UInt16(256)).to(tla.UInt8)
-                pack[_KV + _KR + tid * 2] = (up_bits % tla.UInt16(256)).to(tla.UInt8)
-                pack[_KV + _KR + tid * 2 + 1] = (up_bits // tla.UInt16(256)).to(tla.UInt8)
-            tla.arch.sync_threads()
+            # Each thread stores its own RoPE and scale bytes. Only the
+            # SIMD-produced FP8 prefix needs to be read from the UB pack.
             if slot >= 0:
-                for byte_s in tla.range(tid, _CACHE, _THREADS):
+                for byte_s in tla.range(tid, _KV, _THREADS):
                     cache_row[0, byte_s] = pack[byte_s]
-        # The next token reuses this UB pack. Drain the cache store first.
+                if tid < 4:
+                    scale_bits = codes[tid * 64].bitcast(tla.UInt32)
+                    cache_row[0, _SCALE_OFFSET + tid * 4] = (scale_bits % tla.UInt32(256)).to(tla.UInt8)
+                    cache_row[0, _SCALE_OFFSET + tid * 4 + 1] = ((scale_bits // tla.UInt32(256)) % tla.UInt32(256)).to(
+                        tla.UInt8
+                    )
+                    cache_row[0, _SCALE_OFFSET + tid * 4 + 2] = (
+                        (scale_bits // tla.UInt32(65536)) % tla.UInt32(256)
+                    ).to(tla.UInt8)
+                    cache_row[0, _SCALE_OFFSET + tid * 4 + 3] = (scale_bits // tla.UInt32(16777216)).to(tla.UInt8)
+                if tid < _HALF:
+                    even = row_f[0, _KV + tid * 2]
+                    odd = row_f[0, _KV + tid * 2 + 1]
+                    if tla.const_expr(partial is not None):
+                        even = even + partial[0, _KV + tid * 2]
+                        odd = odd + partial[0, _KV + tid * 2 + 1]
+                    lower = even * cos_row[0, tid].to(tla.Float32) - odd * sin_row[0, tid].to(tla.Float32)
+                    upper = even * sin_row[0, _HALF + tid].to(tla.Float32) + odd * cos_row[0, _HALF + tid].to(
+                        tla.Float32
+                    )
+                    low_bits = lower.to(tla.BFloat16).bitcast(tla.UInt16)
+                    up_bits = upper.to(tla.BFloat16).bitcast(tla.UInt16)
+                    cache_row[0, _KV + tid * 2] = (low_bits % tla.UInt16(256)).to(tla.UInt8)
+                    cache_row[0, _KV + tid * 2 + 1] = (low_bits // tla.UInt16(256)).to(tla.UInt8)
+                    cache_row[0, _KV + _KR + tid * 2] = (up_bits % tla.UInt16(256)).to(tla.UInt8)
+                    cache_row[0, _KV + _KR + tid * 2 + 1] = (up_bits // tla.UInt16(256)).to(tla.UInt8)
+        # Drain the FP8 reads before the next token reuses the UB buffer.
         tla.pipe_barrier(tla.pipes.ALL)
 
 
@@ -1634,50 +1649,22 @@ def _store_rope_d192(mm3, sin, cos, query_rope, ub_fp, ub_trig):
 
 @tla.jit
 def _store_rope(mm3, sin, cos, weight_uk, query_rope, ub_fp, ub_trig):
-    """Rotate BF16 MM3 columns and store directly in the requested output layout."""
-    aiv = tla.arch.block_idx() * 2 + tla.arch.sub_block_idx()
-    nav = tla.arch.block_num() * 2
+    """Tile by head and token so UB usage is independent of the projection width."""
     rows, width = mm3.origin_shape
     weight_k = weight_uk.origin_shape[0]
     heads = (width - weight_k) // _KR
     head_dim = weight_k // heads
-    span = head_dim + _KR
-    out_dim = query_rope.origin_shape[1] // heads
-    rope_offset = out_dim - _KR
-    row_bf = tla.make_tensor(
-        tla.recast_ptr(ub_fp.ptr, dtype=tla.BFloat16),
-        tla.make_layout(tla.make_shape(1, 49152), tla.make_stride(49152, 1)),
-    )
-    for row in tla.range(aiv, rows, nav):
-        rope_row = _simt_row(query_rope, row)
-        tla.copy(
-            tla.get_tile(row_bf, tla.make_coord(0, 0), tla.make_shape(1, width)),
-            tla.get_tile(mm3, tla.make_coord(row, 0), tla.make_shape(1, width)),
+    # Each of the two AIVs handles at most 128 rows of sin and cos.
+    tile_rows = 256
+    jobs = (rows + tile_rows - 1) // tile_rows * heads
+    for job in tla.range(tla.arch.block_idx(), jobs, tla.arch.block_num()):
+        start = (job // heads) * tile_rows
+        take = tla.as_numeric(tile_rows)
+        if start + take > rows:
+            take = rows - start
+        _rotate_owned_head(
+            mm3, sin, cos, query_rope, ub_fp, ub_trig, job % heads, 2, heads, start, take, tile_rows // 2, head_dim
         )
-        tla.copy(
-            tla.get_tile(ub_trig, tla.make_coord(0, 0), tla.make_shape(1, _KR)),
-            tla.get_tile(sin, tla.make_coord(row, 0), tla.make_shape(1, _KR)),
-        )
-        tla.copy(
-            tla.get_tile(ub_trig, tla.make_coord(0, _KR), tla.make_shape(1, _KR)),
-            tla.get_tile(cos, tla.make_coord(row, 0), tla.make_shape(1, _KR)),
-        )
-        tla.pipe_barrier(tla.pipes.ALL)
-        with tla.vec.func(mode="simt", thread_block_dim=_THREADS):
-            tid, _, _ = tla.arch.thread_idx()
-            for head in tla.range(0, heads, 1):
-                if tid < _HALF:
-                    qr = head * span + head_dim
-                    dst = head * out_dim + rope_offset + tid
-                    even = row_bf[0, qr + tid * 2].to(tla.Float32)
-                    odd = row_bf[0, qr + tid * 2 + 1].to(tla.Float32)
-                    lower = even * ub_trig[0, _KR + tid].to(tla.Float32) - odd * ub_trig[0, tid].to(tla.Float32)
-                    upper = even * ub_trig[0, tid + _HALF].to(tla.Float32) + odd * ub_trig[0, _KR + _HALF + tid].to(
-                        tla.Float32
-                    )
-                    rope_row[0, dst] = lower.to(tla.BFloat16)
-                    rope_row[0, dst + _HALF] = upper.to(tla.BFloat16)
-        tla.pipe_barrier(tla.pipes.ALL)
 
 
 @tla.jit
@@ -2743,8 +2730,8 @@ def _mla_prolog_kernel(
     l0b = tla.allocate(512 * _TN, token_x.ptr.dtype, tla.AddressSpace.l0b, 1024)
     l0c = tla.allocate(256 * 256, tla.Float32, tla.AddressSpace.l0c, 1024)
     pack = tla.make_tensor(
-        tla.allocate(_CACHE, tla.UInt8, tla.AddressSpace.ub, 256),
-        tla.make_layout(tla.make_shape(_CACHE), tla.make_stride(1)),
+        tla.allocate(_KV, tla.UInt8, tla.AddressSpace.ub, 256),
+        tla.make_layout(tla.make_shape(_KV), tla.make_stride(1)),
     )
     cast_f = tla.make_tensor(
         tla.allocate(2048, tla.Float32, tla.AddressSpace.ub, 256),
