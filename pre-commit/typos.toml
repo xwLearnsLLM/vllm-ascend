@@ -20,7 +20,8 @@ extend-ignore-identifiers-re = [".*Unc.*", ".*_thw",
     ".*UE8M0.*", ".*[UE4M3|ue4m3].*", ".*eles.*", ".*fo.*", ".*ba.*",
     ".*ot.*", ".*[Tt]h[rR].*"]
 extend-ignore-words-re = ["CANN", "cann","ND","alog","thw","THW","BA"]
-extend-ignore-re = []
+# The OBS bucket name is fixed by the nightly publishing service.
+extend-ignore-re = ['"ascend-artifcat-packages"']
 
 [default.extend-identifiers]
 nd_to_nz_2d = "nd_to_nz_2d"
