@@ -462,9 +462,32 @@ def check_plan_edges(case):
     digest = hashlib.sha256()
     m = case.desc["miss"]
 
+    def check_order():
+        # FE order, then circular order over slots unused in the previous
+        # step, then the remaining slots. Check the mapping as well as its set.
+        starts = cpu(args[17])[:, 3]
+        previous = np.unpackbits(cpu(hit.old).view(np.uint8), axis=1, bitorder="little")
+        choices, sizes = cpu(cand), cpu(count)
+        np.testing.assert_array_equal(cpu(hit.copy)[:, :m], case.misses)
+        victims = cpu(hit.victims)[:, :m]
+        for r, tokens in enumerate(case.logical.reshape(x.b, -1)):
+            occupied = np.zeros(x.hot, dtype=bool)
+            mapped = hit.forward[r, tokens[tokens < x.offload]]
+            occupied[mapped[mapped >= 0]] = True
+            take = choices[r, : sizes[r]]
+            take = take[(take >= 0) & (take < x.hot)]
+            take = take[np.sort(np.unique(take, return_index=True)[1])]
+            take = take[~occupied[take]]
+            occupied[take] = True
+            ring = (int(starts[r]) + np.arange(x.hot)) % x.hot
+            ring = ring[~occupied[ring]]
+            expect = np.concatenate([take, ring[previous[r, ring] == 0], ring[previous[r, ring] != 0]])
+            np.testing.assert_array_equal(victims[r], expect[:m])
+
     def valid():
         hit()
         hit.check(x, case.logical, case.misses)
+        check_order()
         for t in (hit.snapshot, hit.src, hit.dst, hit.row_counts, hit.bits, hit.copy[:, :m], hit.victims[:, :m]):
             digest.update(cpu(t).tobytes())
 
@@ -487,6 +510,19 @@ def check_plan_edges(case):
         valid()
     cand.copy_(old)
     count.fill_(1024)
+    # Exercise wraparound, both supplementary passes, and the split
+    # first word at the 512-lane boundary. Restore all inputs for timing.
+    history = hit.old.clone()
+    cursor = args[17][:, 3]
+    for start in (1, 31, 32, x.hot - 1):
+        cursor.fill_(start)
+        valid()
+    count.fill_(31)
+    hit.old.fill_(-1)
+    valid()
+    hit.old.copy_(history)
+    count.fill_(1024)
+    cursor.zero_()
     # A missing page inside the hot prefix, a stale epoch and a null
     # partial tail must independently invalidate each request.
     for tensor, col in ((x.hot_table, 1), (args[17], 0), (x.resident, -1)):
