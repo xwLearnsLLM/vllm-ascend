@@ -312,6 +312,109 @@ def shard_scales(kernel, bulk):
     path.write_text(text)
 
 
+def local_packed(kernel):
+    # Keep the GM write for FE. Reuse both live score rows as the ordered
+    # selector's input when the slot map fits above two rows and scratch.
+    path = kernel / "qli_v2_ub.h"
+    text = path.read_text()
+    layout = """// Packed H32/Q4 shards only. The 64 KiB QK ring remains live throughout.
+// Histogram storage reuses the key scales once the last score has drained.
+struct PackedLocal {
+    static constexpr uint32_t TOKENS = 13U * 1024U;
+    static constexpr uint32_t MAP = UB_BYTES - TOKENS * sizeof(uint32_t);
+    static constexpr uint32_t TMP = MAP - TOKENS * sizeof(uint16_t);
+    static constexpr uint32_t HIST = SINGLE_PASS_UB_START;
+    static constexpr uint32_t HIGH = HIST + LD_HISTOGRAM_BYTES;
+    static constexpr uint32_t LOW = HIGH + LD_HISTOGRAM_BYTES;
+    static constexpr uint32_t KTH = LOW + LD_HISTOGRAM_BYTES;
+    static constexpr uint32_t VALUES = KTH + LD_KTH_BYTES;
+    static constexpr uint32_t END = VALUES + TOPK * sizeof(uint16_t);
+    static constexpr uint32_t ROWS = 83U * 1024U;
+};
+static_assert(PackedLocal::TOKENS % VECTOR_BYTES == 0);
+static_assert(PackedLocal::END <= PackedLocal::ROWS);
+static_assert(PackedLocal::ROWS + 2 * PackedLocal::TOKENS * sizeof(uint16_t) <= PackedLocal::TMP);
+
+"""
+    path.write_text(text.replace("static_assert(LD_STAGE_BYTES", layout + "static_assert(LD_STAGE_BYTES"))
+    path = kernel / "qli_v2_topk.h"
+    text = path.read_text()
+    text = text.replace(
+        "PrefetchPool(uint32_t begin, uint32_t end)", "PrefetchPool(uint32_t begin, uint32_t end, bool keep)"
+    )
+    text = text.replace("auto map = arena_[SLOT_MAP]", "auto map = arena_[keep ? PackedLocal::MAP : SLOT_MAP]")
+    local = """    __aicore__ inline void ProcessPackedLocalRow(
+        const AscendC::LocalTensor<uint16_t> &scores, uint32_t tokenStart, uint32_t length,
+        AscendC::GlobalTensor<uint32_t> &partialPayload,
+        AscendC::GlobalTensor<uint16_t> &partialScores, uint64_t partialOffset)
+    {
+        using Layout = PackedLocal;
+        auto tmp = arena_[Layout::TMP].template ReinterpretCast<uint16_t>();
+        auto histogram = arena_[Layout::HIST].template ReinterpretCast<uint32_t>();
+        auto high = arena_[Layout::HIGH].template ReinterpretCast<uint32_t>();
+        auto low = arena_[Layout::LOW].template ReinterpretCast<uint32_t>();
+        auto rank = arena_[Layout::KTH].template ReinterpretCast<uint32_t>();
+        auto values = arena_[Layout::VALUES].template ReinterpretCast<uint16_t>();
+        const uint32_t aligned = Align256(length);
+        if (length != aligned) {
+            ClearScoreTail((__ubuf__ uint16_t *)scores[aligned - VECTOR_BYTES].GetPhyAddr(),
+                length % VECTOR_BYTES);
+            VectorPipeBarrier();
+        }
+        SelectTopK2048(tmp, values, scores, histogram, high, low, rank, aligned);
+        VectorPipeBarrier();
+        // Recycle this row only after gathering its winning scores.
+        auto ids = scores.template ReinterpretCast<int32_t>();
+        ResolveFirstSlots2048((__ubuf__ uint32_t *)ids.GetPhyAddr(),
+            (__ubuf__ uint16_t *)tmp.GetPhyAddr(), tokenStart,
+            (__ubuf__ uint32_t *)arena_[Layout::MAP].GetPhyAddr());
+        VectorPipeBarrier();
+        Publish(ids, values, true, partialPayload, partialScores, partialOffset, 0U);
+    }
+
+"""
+    anchor = "    __aicore__ inline void ProcessLocalRow("
+    path.write_text(text.replace(anchor, local + anchor))
+    path = kernel / "qli_v2_score_vector.h"
+    text = path.read_text()
+    text = text.replace(
+        "        localPitch_ = (layout",
+        """        packedRoom_ = layout.output == PackedLocal::ROWS;
+        localPitch_ = (layout""",
+    )
+    text = splice(
+        text,
+        "        // The local second row",
+        "        const uint32_t firstCount",
+        """        const bool keep = topk_.sink.packed && packedRoom_ && splitPages > 0 &&
+                          splitPages <= PackedLocal::TOKENS / BLOCK_SIZE;
+        local_ = keep || (!topk_.sink.packed && splitPages != 0 &&
+                          splitPages <= TOPK_MERGE_SCORE_ELEMENTS / BLOCK_SIZE);
+        ubPitch_ = keep ? PackedLocal::TOKENS : (local_ ? localPitch_ : SCORE_STORE_ROW_ELEMENTS);
+""",
+    )
+    text = text.replace("topk_.PrefetchPool(beginS2, endS2);", "topk_.PrefetchPool(beginS2, endS2, local_);")
+    text = text.replace(
+        "        const uint32_t tokenStart = beginS2 * BLOCK_SIZE;",
+        """        if (local_ && topk_.sink.packed) {
+            SyncLocalPipe<AscendC::HardEvent::MTE2_V>(AscendC::HardEvent::MTE2_V);
+        }
+        const uint32_t tokenStart = beginS2 * BLOCK_SIZE;""",
+    )
+    text = text.replace(
+        "            if (local_ && length >= TOPK) {",
+        """            if (local_ && topk_.sink.packed && length >= TOPK) {
+                topk_.ProcessPackedLocalRow(output_[row * ubPitch_], tokenStart, length,
+                    partialPayload, partialScores, partial);
+                continue;
+            }
+            if (local_ && length >= TOPK) {""",
+    )
+    text = text.replace("    bool local_ = false;", "    bool local_ = false;\n    bool packedRoom_ = false;")
+    assert text.count("packedRoom_") == 3 and text.count("local_ && topk_.sink.packed") == 2
+    path.write_text(text)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kernel", type=Path)
@@ -322,6 +425,7 @@ def main():
     parser.add_argument("--fix-relu", action="store_true")
     parser.add_argument("--early-scales", action="store_true")
     parser.add_argument("--scales", choices=("base", "shard", "bulk"), default="base")
+    parser.add_argument("--local-packed", action="store_true")
     args = parser.parse_args()
     if args.kernel.resolve() == SOURCE.resolve():
         parser.error("Pass a staged op_kernel directory")
@@ -335,6 +439,8 @@ def main():
         early_scales(args.kernel)
     if args.scales != "base":
         shard_scales(args.kernel, args.scales == "bulk")
+    if args.local_packed:
+        local_packed(args.kernel)
     if args.select == "vec":
         text = vector_only(text)
     if args.select in ("ordered", "presort"):
