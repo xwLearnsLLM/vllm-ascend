@@ -121,6 +121,12 @@
 | [`sparse_flash_attention_grad`](models/glm_v5/sparse_flash_attention_grad.md) | A5 | BSND 稀疏注意力反向，计算 Q、K、V 和可选的 RoPE 梯度 |
 | [`sparse_flash_mla_grad`](models/glm_v5/sparse_flash_mla_grad.md) | A5 | BSND 双路 MLA 反向，结合 128-token 滑窗与因果稀疏注意力 |
 
+### Qwen
+
+| 算子 | SoC | 说明 |
+| --- | --- | --- |
+| [`mega_gdn_decode`](models/qwen/mega_gdn_decode.md) | A2、A3 | GDN Decode / MTP-Verify 单核大融合（QKVZ/BA 投影、因果卷积、RecoverSSM verify、门控归一化与 O 投影） |
+
 ## GEMM
 
 | 算子 | SoC | 说明 |

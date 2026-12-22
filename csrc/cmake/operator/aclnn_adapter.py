@@ -147,7 +147,8 @@ def torch_call(recipe):
         fmt = sum({"ND": 1, "NZ": 2}[f] for f in param.get("physical_layouts", ("ND",)))
         flags = ", ".join(str(b).lower() for b in flags)
         cpu = str(param.get("device") == "cpu").lower()
-        strided = ", true" if param.get("allow_strided") else ""
+        paged = param.get("paged_span")
+        strided = ", true, true" if paged else ", true" if param.get("allow_strided") else ""
         lines.append(f'    auto t{i} = operands.take({flags}, {fmt}, {cpu}{strided});')
         if listed:
             value = f't{i}' if optional else f'*t{i}'
@@ -169,6 +170,8 @@ def torch_call(recipe):
                 conversion[0]["native_dtype"]
             ]
             value = f'StorageView{{{value}, StorageKind::{kind}}}'
+        if paged:
+            value = f'PagedSpanView{{{value}}}'
         lines.append(f'    auto p{i} = {value};')
         arguments.append(f'p{i}')
 

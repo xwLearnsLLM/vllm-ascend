@@ -79,8 +79,36 @@ def _reject_output_overlap(parameters, tensors, *, layouts=None):
             ):
                 continue
             lo, hi = spans[tensor_index]
-            if max(lo, out_lo) < min(hi, out_hi):
+            if max(lo, out_lo) < min(hi, out_hi) and _pages_overlap(
+                parameter, output, (out_lo, out_hi), parameters[tensor_index], tensor, (lo, hi)
+            ):
                 raise ValueError("output tensors must not overlap other arguments")
+
+
+def _pages_overlap(left, a, a_span, right, b, b_span):
+    def footprint(parameter, tensor, span):
+        if getattr(parameter, "paged_span", False) and not tensor.is_contiguous():
+            item = tensor.element_size()
+            return tensor.numel() // tensor.shape[0] * item, tensor.stride(0) * item
+        size = span[1] - span[0]
+        return size, size
+
+    a_width, a_pitch = footprint(left, a, a_span)
+    b_width, b_pitch = footprint(right, b, b_span)
+    x, x_end = a_span
+    y, y_end = b_span
+    if a_pitch == b_pitch:
+        delta = (y - x) % a_pitch
+        if delta >= a_width and a_pitch - delta >= b_width:
+            return False
+    while x < x_end and y < y_end:
+        if x + a_width <= y:
+            x += ((y - x - a_width) // a_pitch + 1) * a_pitch
+        elif y + b_width <= x:
+            y += ((x - y - b_width) // b_pitch + 1) * b_pitch
+        else:
+            return True
+    return False
 
 
 def package_tensor_runner(module, recipe, *, spec):

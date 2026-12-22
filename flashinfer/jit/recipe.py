@@ -126,6 +126,7 @@ class TensorParameter:
     allow_strided: bool = False
     alias_of: Optional[str] = None
     host_int_array: bool = False
+    paged_span: bool = False
 
     def __post_init__(self):
         if (
@@ -170,6 +171,19 @@ class TensorParameter:
         object.__setattr__(self, "physical_layouts", layouts)
         if type(self.allow_strided) is not bool or self.allow_strided and (self.device != "npu" or "ND" not in layouts):
             raise SchemaError("strided storage requires a declared NPU ND layout")
+        if (
+            type(self.paged_span) is not bool
+            or self.paged_span
+            and (
+                not self.allow_strided
+                or layouts != ("ND",)
+                or self.tensor_list
+                or self.optional
+                or self.native_conversions
+                or len(self.shape) < 2
+            )
+        ):
+            raise SchemaError("paged_span requires an ND Tensor with contiguous slots and an explicit slot axis")
         if self.alias_of is not None and (
             self.role != "output"
             or self.device != "npu"
@@ -220,6 +234,7 @@ class TensorParameter:
             ("allow_strided", False),
             ("alias_of", None),
             ("host_int_array", False),
+            ("paged_span", False),
         ):
             if getattr(self, name) == default:
                 value.pop(name)

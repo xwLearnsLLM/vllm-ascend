@@ -29,6 +29,7 @@ class Operands {
     at::TensorList inputs_, outputs_;
     at::IntArrayRef widths_;
     std::vector<std::pair<size_t, size_t>> aliases_;
+    c10::SmallVector<const at::Tensor*, 5> pitched_;
     const c10_npu::NPUStream stream_ = c10_npu::getCurrentNPUStream();
 
     static size_t flat_index(at::TensorList values, const at::Tensor* slot)
@@ -83,6 +84,44 @@ class Operands {
         return {begin, begin + bytes};
     }
 
+    std::pair<size_t, size_t> page_geometry(const at::Tensor& tensor, size_t bytes) const
+    {
+        if (std::find(pitched_.begin(), pitched_.end(), &tensor) == pitched_.end()) return {bytes, bytes};
+        const auto itemsize = tensor.element_size();
+        return {tensor.nbytes() / tensor.size(0), tensor.stride(0) * itemsize};
+    }
+
+    bool overlaps(const at::Tensor& a, std::pair<uintptr_t, uintptr_t> a_range, const at::Tensor& b) const
+    {
+        if (a.device() != b.device()) return false;
+        const auto [b_first, b_end] = range(b);
+        const auto [a_first, a_end] = a_range;
+        if (std::max(a_first, b_first) >= std::min(a_end, b_end)) return false;
+        if (pitched_.empty()) return true;
+        const auto [a_width, a_pitch] = page_geometry(a, a_end - a_first);
+        const auto [b_width, b_pitch] = page_geometry(b, b_end - b_first);
+        if (a_pitch == b_pitch) {
+            const auto delta = b_first >= a_first ? (b_first - a_first) % a_pitch
+                                                  : (a_pitch - (a_first - b_first) % a_pitch) % a_pitch;
+            if (delta >= a_width && a_pitch - delta >= b_width) return false;
+        }
+        auto x = a_first, y = b_first;
+        while (x < a_end && y < b_end) {
+            if (x + a_width <= y) {
+                const auto skip = (y - x - a_width) / a_pitch + 1;
+                if (skip > (a_end - x - 1) / a_pitch) return false;
+                x += skip * a_pitch;
+            } else if (y + b_width <= x) {
+                const auto skip = (x - y - b_width) / b_pitch + 1;
+                if (skip > (b_end - y - 1) / b_pitch) return false;
+                y += skip * b_pitch;
+            } else {
+                return true;
+            }
+        }
+        return false;
+    }
+
 public:
     const std::shared_ptr<Owners> keepalive;
     explicit Operands(const Call& c)
@@ -103,7 +142,7 @@ public:
     }
     // -1 is an absent optional argument. Zero is a present empty TensorList.
     c10::optional<at::TensorList> take(bool output, bool list, bool optional, int layouts, bool cpu,
-                                       bool allow_strided = false)
+                                       bool allow_strided = false, bool paged_span = false)
     {
         auto& source = output ? outputs_ : inputs_;
         int64_t width = 1;
@@ -132,6 +171,20 @@ public:
             if (!tensor.is_contiguous()) {
                 TORCH_CHECK(allow_strided && base_format, "ACLNN tensor violates its declared device/format");
                 strided_bytes(tensor, output);
+                if (paged_span) {
+                    TORCH_CHECK(tensor.dim() >= 2 && tensor.size(0) > 1 && tensor.numel() > 0,
+                                "ACLNN paged span requires nonempty slots");
+                    int64_t width = 1;
+                    for (int64_t i = tensor.dim() - 1; i > 0; --i) {
+                        TORCH_CHECK(tensor.size(i) <= 1 || tensor.stride(i) == width,
+                                    "ACLNN cache slots must be internally contiguous");
+                        width *= tensor.size(i);
+                    }
+                    TORCH_CHECK(tensor.stride(0) >= width && tensor.stride(0) * tensor.element_size() % 32 == 0 &&
+                                    reinterpret_cast<uintptr_t>(tensor.data_ptr()) % 32 == 0,
+                                "ACLNN paged span requires disjoint slots and 32-byte slot alignment");
+                    pitched_.push_back(&tensor);
+                }
             }
             if (format == ACL_FORMAT_FRACTAL_NZ && tensor.dim() == 2 && tensor.scalar_type() == at::kChar) {
                 // INT8 NZ stores N in groups of 32 and M in groups of 16.
@@ -161,23 +214,38 @@ public:
         for (size_t out = 0; out < call_.outputs.size(); ++out) {
             const auto& target = call_.outputs[out];
             const auto a = range(target);
-            auto overlaps = [&](const at::Tensor& other) {
-                if (other.device() != target.device()) return false;
-                const auto b = range(other);
-                return std::max(a.first, b.first) < std::min(a.second, b.second);
-            };
             for (size_t input = 0; input < call_.inputs.size(); ++input) {
                 const auto pair = std::make_pair(input, out);
                 TORCH_CHECK(std::find(aliases_.begin(), aliases_.end(), pair) != aliases_.end() ||
-                                !overlaps(call_.inputs[input]),
+                                !overlaps(target, a, call_.inputs[input]),
                             "ACLNN output tensors must not overlap other arguments");
             }
             for (size_t prior = 0; prior < out; ++prior) {
-                TORCH_CHECK(!overlaps(call_.outputs[prior]), "ACLNN outputs must not overlap");
+                TORCH_CHECK(!overlaps(target, a, call_.outputs[prior]), "ACLNN outputs must not overlap");
             }
         }
     }
 };
+
+// Present the backing extent to ACLNN without a strided-to-contiguous copy.
+// The operator receives the logical slot geometry as attributes.
+struct PagedSpanView {
+    at::Tensor tensor;
+};
+inline aclTensor* ConvertType(const PagedSpanView& view)
+{
+    const auto& t = view.tensor;
+    if (t.is_contiguous()) return ::ConvertType(t);
+    const auto slots = t.size(0);
+    const int64_t span = (slots - 1) * t.stride(0) + t.numel() / slots;
+    const int64_t stride = 1;
+    const auto type = kATenScalarTypeToAclDataTypeTable[static_cast<int64_t>(t.scalar_type())];
+    static const auto create = GET_OP_API_FUNC(aclCreateTensor);
+    TORCH_CHECK(create && type != ACL_DT_UNDEFINED, "ACLNN paged span type unavailable");
+    auto* descriptor = create(&span, 1, type, &stride, 0, ACL_FORMAT_ND, &span, 1, t.data_ptr());
+    TORCH_CHECK(descriptor, "aclCreateTensor failed for paged span");
+    return descriptor;
+}
 
 // NativeBinding storage conversions change the descriptor, without copying the Tensor.
 enum class StorageKind { Int4, UInt64, Float4E2M1, Float8E8M0 };
