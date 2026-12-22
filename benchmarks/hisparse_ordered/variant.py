@@ -318,6 +318,45 @@ def shard_scales(kernel, mode):
     path.write_text(text)
 
 
+def scale_issue(kernel, mode):
+    """Schedule independent block-table lookups only within complete pages."""
+    path = kernel / "qli_v2_score_vector.h"
+    text = path.read_text()
+    begin = "        for (uint32_t page = 0; page < full; ++page) {"
+    if text.count(begin) != 1:
+        raise ValueError("Needs the fixed-size page loop")
+    body = text[text.index(begin) : text.index("        if (tail) {", text.index(begin))]
+    if mode == "unroll":
+        code = "#pragma unroll 4\n" + body
+    elif mode == "tile":
+        code = (
+            """        if (full == CUBE_TILE_ROWS) {
+#pragma unroll 4
+            for (uint32_t page = 0; page < CUBE_TILE_ROWS; ++page) {
+                const int32_t physical = blockTableGm_.GetValue(base + page);
+                AscendC::DataCopyPad(destination[page * BLOCK_SIZE],
+                    keyScaleGm_[static_cast<uint64_t>(physical) * scaleStride_], copy, pad);
+            }
+        } else {
+"""
+            + "".join("    " + line for line in body.splitlines(keepends=True))
+            + "        }\n"
+        )
+    else:
+        count = 2 if mode == "pair" else 4
+        code = f"""        uint32_t page = 0;
+        for (; page + {count}U <= full; page += {count}U) {{
+"""
+        for i in range(count):
+            code += f"            const int32_t p{i} = blockTableGm_.GetValue(base + page + {i}U);\n"
+        for i in range(count):
+            code += f"""            AscendC::DataCopyPad(destination[(page + {i}U) * BLOCK_SIZE],
+                keyScaleGm_[static_cast<uint64_t>(p{i}) * scaleStride_], copy, pad);
+"""
+        code += "        }\n" + body.replace("uint32_t page = 0;", ";")
+    path.write_text(text.replace(body, code))
+
+
 def local_packed(kernel):
     # Keep the GM write for FE. Reuse both live score rows as the ordered
     # selector's input when the slot map fits above two rows and scratch.
@@ -519,6 +558,7 @@ def main():
     parser.add_argument("--scales", choices=("base", "shard", "pages", "bulk"), default="base")
     parser.add_argument("--local-packed", action="store_true")
     parser.add_argument("--diagnostic", action="store_true")
+    parser.add_argument("--issue", choices=("tile", "pair", "quad", "unroll"))
     args = parser.parse_args()
     if args.kernel.resolve() == SOURCE.resolve():
         parser.error("Pass a staged op_kernel directory")
@@ -532,6 +572,8 @@ def main():
         early_scales(args.kernel)
     if args.scales != "base":
         shard_scales(args.kernel, args.scales)
+    if args.issue:
+        scale_issue(args.kernel, args.issue)
     if args.local_packed:
         local_packed(args.kernel)
     if args.diagnostic:
