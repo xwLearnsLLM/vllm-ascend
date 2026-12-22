@@ -141,11 +141,10 @@ def fused_weights(kernel, overlap):
     begin = text.index(start, text.index("inline void LoadWeights()"))
     end = text.index("    __aicore__ inline void LoadKeyScale(", begin)
     if overlap:
-        text = text.replace(
-            "            // Preload only a scale block",
-            """            if (s2 == beginS2) PrepareWeights();
-            // Preload only a scale block""",
-        )
+        wait = "            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(scaleReady_);"
+        if text.count(wait) != 1:
+            raise ValueError("Expected one K scale synchronization point")
+        text = text.replace(wait, wait + "\n            if (s2 == beginS2) PrepareWeights();")
         begin = text.index(start, text.index("inline void LoadWeights()"))
         end = text.index("    __aicore__ inline void LoadKeyScale(", begin)
     fence = (
@@ -248,70 +247,62 @@ def early_scales(kernel):
     path.write_text(text[:before] + text[begin:end] + text[before:begin] + text[end:])
 
 
-def align_scale_windows(text):
-    # A group starts relative to the first page of this shard, as in the
-    # QLIv2 FP8 service. The absolute block-table page is still used for GM.
-    overlap = "if (s2 == beginS2) PrepareWeights();" in text
-    text = splice(
-        text,
-        "        if (s2 == beginS2) {",
-        "        const uint32_t group = (relative",
-        """        const uint32_t relative = s2 - beginS2;
-        const uint32_t scaleSlot = (relative / CUBE_TILE_ROWS) & 1U;
-        if (relative % CUBE_TILE_ROWS == 0U) {
-            const uint32_t shardEnd = endS2 * BLOCK_SIZE;
-            const uint32_t limit = scanLength < shardEnd ? scanLength : shardEnd;
-            if (relative == 0U) {
-                LoadWeights();
-                LoadKeyScale(s2, limit, 0U);
-                if (topk_.sink.packed) topk_.PrefetchPool(beginS2, endS2);
-            }
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(scaleReady_);
-"""
-        + ("            if (relative == 0U) PrepareWeights();\n" if overlap else "")
-        + """            const uint32_t next = s2 + CUBE_TILE_ROWS;
-            if (next < endS2) LoadKeyScale(next, limit, scaleSlot ^ 1U);
-        }
-        const uint32_t scaleOffset = scaleSlot * TOPK + relative % CUBE_TILE_ROWS * BLOCK_SIZE;
-""",
-    )
-    text = splice(
-        text,
-        "    __aicore__ inline void LoadKeyScale(",
-        "        uint32_t length = scanLength",
-        """    __aicore__ inline void LoadKeyScale(uint32_t scaleGroup, uint32_t scanLength, uint32_t slot)
-    {
-""",
-    )
-    return text
-
-
-def shard_scales(kernel, mode):
+def scale_variant(kernel, mode):
+    """Undo one or both P4 changes in a private benchmark copy."""
     path = kernel / "qli_v2_score_vector.h"
     text = path.read_text()
-    if mode != "pages":
-        text = align_scale_windows(text)
-    if mode in ("bulk", "pages"):
+    if mode in ("base", "pages"):
         text = splice(
             text,
-            "        const uint32_t pages = (length + BLOCK_SIZE",
+            "        // Begin the first scale window at this shard's first logical page.",
+            "        const uint32_t group = (relative",
+            """        if (s2 == beginS2) {
+            LoadWeights();
+            LoadKeyScale(s2, scanLength);
+            if (topk_.sink.packed) topk_.PrefetchPool(beginS2, endS2);
+        }
+        if (s2 == beginS2 || s2 % CUBE_TILE_ROWS == 0U) {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(scaleReady_);
+            // Preload only a scale block that this shard will consume.
+            uint32_t next = (s2 / CUBE_TILE_ROWS + 1U) * CUBE_TILE_ROWS;
+            if (next < endS2) LoadKeyScale(next, scanLength);
+        }
+        const uint32_t scaleSlot = (s2 / CUBE_TILE_ROWS) & 1U;
+        const uint32_t scaleOffset = scaleSlot * TOPK + s2 % CUBE_TILE_ROWS * BLOCK_SIZE;
+        // Restart grouping at each shard, including odd and partial first pages.
+        const uint32_t relative = s2 - beginS2;
+""",
+        )
+        text = splice(
+            text,
+            "    __aicore__ inline void LoadKeyScale(",
+            "        uint32_t length = scanLength",
+            """    __aicore__ inline void LoadKeyScale(uint32_t s2, uint32_t scanLength)
+    {
+        const uint32_t slot = (s2 / CUBE_TILE_ROWS) & 1U;
+        const uint32_t scaleGroup = s2 / CUBE_TILE_ROWS * CUBE_TILE_ROWS;
+""",
+        )
+    if mode in ("base", "shard"):
+        text = splice(
+            text,
+            "        // Physical pages may be scattered.",
             "        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(scaleReady_);",
-            """        const uint32_t full = length / BLOCK_SIZE;
-        const uint32_t base = batch_ * blockTableWidth_ + scaleGroup;
-        AscendC::DataCopyExtParams copy{1U, BLOCK_SIZE * sizeof(float), 0U, 0U, 0U};
-        AscendC::DataCopyPadExtParams<float> pad{false, 0U, 0U, 0.0F};
-        for (uint32_t page = 0; page < full; ++page) {
-            const int32_t physical = blockTableGm_.GetValue(base + page);
+            """        const uint32_t pages = (length + BLOCK_SIZE - 1U) / BLOCK_SIZE;
+        for (uint32_t page = 0; page < pages; ++page) {
+            uint32_t count = length - page * BLOCK_SIZE;
+            if (count > BLOCK_SIZE) {
+                count = BLOCK_SIZE;
+            }
+            const int32_t physical = blockTableGm_.GetValue(
+                batch_ * blockTableWidth_ + scaleGroup + page);
+            AscendC::DataCopyExtParams copy{
+                1U, static_cast<uint32_t>(count * sizeof(float)), 0U, 0U, 0U};
+            constexpr uint32_t dmaElements = ALIGNMENT_BYTES / sizeof(float);
+            const uint8_t padding = static_cast<uint8_t>((dmaElements - count % dmaElements) % dmaElements);
+            AscendC::DataCopyPadExtParams<float> pad{true, 0U, padding, 0.0F};
             AscendC::DataCopyPad(destination[page * BLOCK_SIZE],
                 keyScaleGm_[static_cast<uint64_t>(physical) * scaleStride_], copy, pad);
-        }
-        if (tail) {
-            const int32_t physical = blockTableGm_.GetValue(base + full);
-            copy.blockLen = tail * sizeof(float);
-            AscendC::DataCopyPadExtParams<float> endPad{
-                true, 0U, static_cast<uint8_t>((8U - tail % 8U) % 8U), 0.0F};
-            AscendC::DataCopyPad(destination[full * BLOCK_SIZE],
-                keyScaleGm_[static_cast<uint64_t>(physical) * scaleStride_], copy, endPad);
         }
 """,
         )
@@ -516,7 +507,7 @@ def main():
     parser.add_argument("--weights", choices=("base", "fused", "overlap"), default="base")
     parser.add_argument("--fix-relu", action="store_true")
     parser.add_argument("--early-scales", action="store_true")
-    parser.add_argument("--scales", choices=("base", "shard", "pages", "bulk"), default="base")
+    parser.add_argument("--scales", choices=("base", "shard", "pages", "bulk"), default="bulk")
     parser.add_argument("--local-packed", action="store_true")
     parser.add_argument("--diagnostic", action="store_true")
     args = parser.parse_args()
@@ -524,14 +515,14 @@ def main():
         parser.error("Pass a staged op_kernel directory")
     path = args.kernel / "qli_v2_topk_vf.h"
     text = path.read_text()
+    if args.scales != "bulk":
+        scale_variant(args.kernel, args.scales)
     if args.weights != "base":
         fused_weights(args.kernel, args.weights == "overlap")
     if args.fix_relu:
         fixpipe_relu(args.kernel)
     if args.early_scales:
         early_scales(args.kernel)
-    if args.scales != "base":
-        shard_scales(args.kernel, args.scales)
     if args.local_packed:
         local_packed(args.kernel)
     if args.diagnostic:

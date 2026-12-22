@@ -1,7 +1,9 @@
 # Ascend 950 ordered HiSparse microbenchmark
 
 This standalone benchmark uses [PR 27000 at 407e325f9](https://github.com/vllm-project/vllm-ascend/pull/27000)
-and the [QLIH implementation at cd2103c1f](https://github.com/xwLearnsLLM/vllm-ascend/commit/cd2103c1f9787306793946c2e8d71b5113547e08).
+and the [QLIH implementation based on cd2103c1f](https://github.com/xwLearnsLLM/vllm-ascend/commit/cd2103c1f9787306793946c2e8d71b5113547e08).
+The A5 kernel includes P0 candidate preparation and P4 key-scale loading.
+P4 uses shard-relative double buffering and unrolls the full 16-page loop by four.
 The isolated build includes FP8 QLI, QLI scheduling metadata, HisparseOrderedResolve and QLIH.
 It leaves the installed vLLM plugin unchanged.
 
@@ -61,9 +63,9 @@ the framework kernel sources.
 ```bash
 cd /path/to/checkout
 b=benchmarks/hisparse_ordered
-bash "$b/variant.sh" control
+bash "$b/variant.sh" control --scales base
 bash "$b/variant.sh" sorted --select ordered
-bash "$b/variant.sh" grouped --scales bulk
+bash "$b/variant.sh" grouped
 npu-smi info
 # Set ASCEND_RT_VISIBLE_DEVICES to a free physical NPU before running.
 : "${ASCEND_RT_VISIBLE_DEVICES:?Select one idle NPU}"
@@ -89,8 +91,8 @@ Use `--check-only --ties --miss 0 400 2048` for all-equal scores.
 | `--dma`, `--unpack` | Batch LD partial reads by stride, or widen 16-bit indices while loading for the final gather. |
 | `--weights fused`, `--weights overlap` | Batch BF16 tile loads and pre-scale both rows in one vector function. The second option shares a wait with the first K scale group. |
 | `--early-scales`, `--fix-relu` | Move K scale loads above the head loop, or split FP32 Fixpipe writes and apply ReLU there. |
-| `--scales shard`, `--scales pages`, `--scales bulk` | Align K scale windows to the shard, specialize the full-page loop, or combine both. |
+| `--scales base`, `--scales shard`, `--scales pages`, `--scales bulk` | Use P0, shard-relative windows only, specialized full-page loads only, or P0 with both changes (default). |
 | `--local-packed` | For packed H32/Q4 shards up to 13,312 tokens, retain two UB score rows for selection while still writing GM for FE. |
 
-All choices are experimental. Without `QLIH_VARIANT`, `run.sh` uses the original
+Variant overrides only affect private benchmark builds. Without `QLIH_VARIANT`, `run.sh` uses the default
 kernel from the regular benchmark build.
