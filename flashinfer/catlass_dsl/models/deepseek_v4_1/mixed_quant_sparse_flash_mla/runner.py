@@ -76,15 +76,16 @@ class CatlassMixedQuantSparseFlashMlaRunner:
             "return_softmax_lse": bool(return_softmax_lse),
         }
 
-    def _matching(self, inputs, options):
+    def _matching(self, inputs, options, out):
         return (
             self._signature is not None
             and self._prepared.on_current_stream()
+            and self._signature[2] is out
             and all(left is right for left, right in zip(self._signature[0], inputs))
             and self._signature[1] == options
         )
 
-    def _prepare(self, inputs, options):
+    def _prepare(self, inputs, options, out):
         q, *rest = inputs
         ori_kv = inputs[1]
         if ori_kv is None or int(ori_kv.shape[-1]) != 528:
@@ -96,6 +97,7 @@ class CatlassMixedQuantSparseFlashMlaRunner:
         want_lse = bool(run_options.pop("return_softmax_lse", False))
         self._prepared = prepare_run_records(
             q,
+            out=out,
             **dict(
                 zip(
                     (
@@ -119,7 +121,7 @@ class CatlassMixedQuantSparseFlashMlaRunner:
                 return_softmax_lse=want_lse,
             ),
         )
-        self._signature = (inputs, options)
+        self._signature = (inputs, options, out)
         return self._prepared
 
     def __call__(
@@ -191,8 +193,6 @@ class CatlassMixedQuantSparseFlashMlaRunner:
         )
 
         def _result(prepared):
-            if out is not None:
-                out.copy_(prepared.output)
             if return_softmax_lse and lse is not None and lse.numel() > 0:
                 lse.copy_(prepared.lse)
             if out is not None:
@@ -203,9 +203,9 @@ class CatlassMixedQuantSparseFlashMlaRunner:
 
         with torch.npu.device(q.device):
             with self._lock:
-                matching = self._matching(inputs, options)
+                matching = self._matching(inputs, options, out)
                 if not matching:
-                    prepared = self._prepare(inputs, dict(options))
+                    prepared = self._prepare(inputs, dict(options), out)
                     return _result(prepared)
                 self._prepared.run()
                 return _result(self._prepared)

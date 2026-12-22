@@ -5577,7 +5577,8 @@ def gather_kv_rows_ring(
 
 
 KV_STAGE_STRIDE = KV_BLOCK * 512
-WS_BLOCKS = 32
+# 最大支持的 cube block 数：28/32/36 核设备按实际核数启动，workspace 按此上限分配。
+WS_BLOCKS = 36
 CSA_PRELOAD_NUM = 3
 
 
@@ -7003,6 +7004,8 @@ def _prefetch_next_decode_input(
                 next_hi = ori_length - q_span + next_row + 1
             leaf = tla.as_numeric(0)
             valid = next_hi if next_hi < KV_BLOCK else KV_BLOCK
+            if valid < 0:
+                valid = tla.as_numeric(0)
             _prefetch_decode_tile(
                 sync,
                 bufs,
@@ -7064,6 +7067,8 @@ def _prefetch_next_decode_input(
                 r_bound = next_hi + ori_win_right
                 d_hi = ori_length - r_bound
                 next_hi_r = r_bound + d_hi * (d_hi < 0).to(tla.Int32)
+                if next_hi_r < 0:
+                    next_hi_r = tla.as_numeric(0)
                 p_valid = next_hi_r - p_leaf
                 p_valid = p_valid * (p_valid > 0).to(tla.Int32)
             p_valid = p_valid if p_valid < KV_BLOCK else KV_BLOCK
@@ -7120,7 +7125,11 @@ def _prefetch_next_decode_input(
             ori_length = ori_span if uniform_ori else cu_kv[next_seq + 1] - cu_kv[next_seq]
             next_hi = ori_length - q_span + next_row + 1
             next_valid = next_hi if next_hi < win_span else win_span
+            if next_valid < 0:
+                next_valid = tla.as_numeric(0)
             leaf = next_hi - next_valid
+            if leaf < 0:
+                leaf = tla.as_numeric(0)
             _prefetch_decode_tile(
                 sync,
                 bufs,
@@ -7140,6 +7149,70 @@ def _prefetch_next_decode_input(
                 topk_value_mode=topk_value_mode,
                 page_stride=ori_page_stride,
             )
+
+
+@tla.jit
+def _csa_batched_first_visible_row(
+    ori_length,
+    q_span: tla.Constexpr[int],
+    full_ori: tla.Constexpr[bool],
+    dense_ori: tla.Constexpr[bool],
+    ori_win_right: tla.Constexpr[int],
+):
+    """First query row of a sequence whose original-KV window is non-empty."""
+    first = tla.as_numeric(q_span)
+    if ori_length > 0:
+        if tla.const_expr(dense_ori):
+            first = tla.as_numeric(0)
+        elif tla.const_expr(full_ori):
+            first = q_span - ori_length
+        elif tla.const_expr(ori_win_right > 0):
+            first = q_span - ori_length - ori_win_right
+        else:
+            first = q_span - ori_length
+        if first < 0:
+            first = tla.as_numeric(0)
+        if first >= q_span:
+            first = tla.as_numeric(q_span)
+    return first
+
+
+@tla.jit
+def _csa_batched_next_visible_task(
+    task,
+    task_end,
+    q_span: tla.Constexpr[int],
+    ori_span,
+    uniform_ori: tla.Constexpr[bool],
+    cu_kv,
+    full_ori: tla.Constexpr[bool],
+    dense_ori: tla.Constexpr[bool],
+    ori_win_right: tla.Constexpr[int],
+):
+    """Next task in [task+1, task_end) with a non-empty original-KV window, or -1."""
+    nxt = tla.as_numeric(-1)
+    if q_span > 0 and task < task_end:
+        seq = task // q_span
+        row = task - seq * q_span
+        cur_len = ori_span if tla.const_expr(uniform_ori) else cu_kv[seq + 1] - cu_kv[seq]
+        first = _csa_batched_first_visible_row(cur_len, q_span, full_ori, dense_ori, ori_win_right)
+        next_row = row + 1
+        if next_row < first:
+            next_row = first + tla.as_numeric(0)
+        if next_row < q_span:
+            nxt = task - row + next_row
+        else:
+            last_task = task_end - 1
+            end_seq = last_task // q_span
+            for s in tla.range(seq + 1, end_seq + 1):
+                if nxt < 0:
+                    olen = ori_span if tla.const_expr(uniform_ori) else cu_kv[s + 1] - cu_kv[s]
+                    fv = _csa_batched_first_visible_row(olen, q_span, full_ori, dense_ori, ori_win_right)
+                    if fv < q_span:
+                        cand = s * q_span + fv
+                        if cand < task_end:
+                            nxt = cand
+    return nxt
 
 
 @tla.jit
@@ -7258,6 +7331,10 @@ def _csa_decode_schedule(
     done = tla.as_numeric(0)
     local_slot = tla.as_numeric(0)
     has_partial = tla.as_numeric(0)
+    next_pref_task = tla.as_numeric(-1)
+    pref_next_task = tla.as_numeric(-1)
+    pref_before_next = tla.as_numeric(0)
+    qk_next_task = tla.as_numeric(-1)
     for step in tla.range(steps + 1):
         if tla.const_expr(batched):
             task = task_start + step
@@ -7295,6 +7372,8 @@ def _csa_decode_schedule(
                     visible = ori_length + tla.as_numeric(0)
                 else:
                     visible = hi + tla.as_numeric(0)
+                if visible < 0:
+                    visible = tla.as_numeric(0)
                 ori_tiles = (visible + KV_BLOCK - 1) // KV_BLOCK
                 if tla.const_expr(split_kv > 1):
                     t_base = ori_tiles // split_kv
@@ -7314,8 +7393,12 @@ def _csa_decode_schedule(
                 ori_tiles = (visible + KV_BLOCK - 1) // KV_BLOCK
             else:
                 visible = hi if hi < win_span else win_span
+                if visible < 0:
+                    visible = tla.as_numeric(0)
                 lo = hi - visible
-                ori_tiles = tla.as_numeric(1)
+                if lo < 0:
+                    lo = tla.as_numeric(0)
+                ori_tiles = (visible + KV_BLOCK - 1) // KV_BLOCK
             count = topk[task]
             count = count if count > 0 else 0
             count = count if count < idx_width else idx_width
@@ -7333,6 +7416,28 @@ def _csa_decode_schedule(
                 else:
                     cmp_count = left_count
             tiles = ori_tiles + (cmp_count + KV_BLOCK - 1) // KV_BLOCK
+            next_pref_task = tla.as_numeric(-1)
+            if tla.const_expr(batched):
+                if tiles > 0:
+                    next_pref_task = _csa_batched_next_visible_task(
+                        task,
+                        task_start + steps,
+                        q_span,
+                        ori_span,
+                        uniform_ori,
+                        cu_kv,
+                        full_ori,
+                        dense_ori,
+                        ori_win_right,
+                    )
+            pref_next_task = tla.as_numeric(-1)
+            pref_before_next = tla.as_numeric(0)
+            if tla.const_expr(batched):
+                pref_next_task = next_pref_task + tla.as_numeric(0)
+                pref_before_next = (next_pref_task >= 0).to(tla.Int32)
+            else:
+                pref_next_task = task + core_count
+                pref_before_next = (step + 1 < steps).to(tla.Int32)
         iterations = 2 if step == steps else tiles
         for i in tla.range(iterations):
             x = done + i
@@ -7373,6 +7478,7 @@ def _csa_decode_schedule(
                                 bank,
                                 record_bytes=record_bytes,
                                 topk_value_mode=topk_value_mode,
+                                page_stride=ori_page_stride,
                             )
                         else:
                             _prefetch_decode_tile(
@@ -7423,8 +7529,8 @@ def _csa_decode_schedule(
                             cu_kv,
                             ori_span,
                             task,
-                            task + (1 if tla.const_expr(batched) else core_count),
-                            step + 1 < steps,
+                            pref_next_task,
+                            pref_before_next != 0,
                             i,
                             tiles,
                             1 - bank,
@@ -7482,8 +7588,8 @@ def _csa_decode_schedule(
                             cu_kv,
                             ori_span,
                             task,
-                            task + (1 if tla.const_expr(batched) else core_count),
-                            step + 1 < steps,
+                            pref_next_task,
+                            pref_before_next != 0,
                             i,
                             tiles,
                             1 - bank,
@@ -7537,6 +7643,7 @@ def _csa_decode_schedule(
                                 prefix_ready=kv_prefix_ready,
                                 topk_value_mode=topk_value_mode,
                                 dtype=dtype,
+                                page_stride=ori_page_stride,
                             )
                         elif tla.const_expr(ori_win_right > 0):
                             o_off = (tla.as_numeric(0) + i) * KV_BLOCK
@@ -7562,6 +7669,7 @@ def _csa_decode_schedule(
                                 prefix_ready=kv_prefix_ready,
                                 topk_value_mode=topk_value_mode,
                                 dtype=dtype,
+                                page_stride=ori_page_stride,
                             )
                         else:
                             current_count = visible
@@ -7584,6 +7692,7 @@ def _csa_decode_schedule(
                                 prefix_ready=kv_prefix_ready,
                                 topk_value_mode=topk_value_mode,
                                 dtype=dtype,
+                                page_stride=ori_page_stride,
                             )
                     else:
                         column = (i - ori_tiles) * KV_BLOCK
@@ -7610,6 +7719,7 @@ def _csa_decode_schedule(
                             prefix_ready=kv_prefix_ready,
                             topk_value_mode=topk_value_mode,
                             dtype=dtype,
+                            page_stride=cmp_page_stride,
                         )
             if x >= 1 and i < tiles + 1:
                 score_slot = (x - 1) % P_SLOTS
@@ -7617,8 +7727,8 @@ def _csa_decode_schedule(
                 first = qk_index == 0
                 last = qk_index + 1 == qk_tiles
                 if tla.const_expr(batched):
-                    next_task = qk_task + 1
-                    before_next = next_task < task_start + steps
+                    next_task = qk_next_task
+                    before_next = next_task >= 0
                 else:
                     next_task = split_query
                     before_next = takes_split and qk_task < core_count
@@ -7907,6 +8017,7 @@ def _csa_decode_schedule(
                 qk_index = i
                 qk_tiles = tiles
                 qk_count = current_count
+                qk_next_task = next_pref_task
         done = done + tiles
     return (local_slot, has_partial)
 
@@ -11961,7 +12072,16 @@ def _cube_cores(device):
     return cores
 
 
-def _tla_tensor(value, layout_tag=None, element_type=None):
+def _tla_tensor(value, layout_tag=None, element_type=None, cache=True):
+    if not cache:
+        contiguous = value.contiguous()
+        bound = from_dlpack(
+            contiguous,
+            layout_tag=layout_tag or tla.arch.RowMajor,
+            element_type=element_type,
+        )
+        bound._torch_storage = contiguous
+        return bound
     key = (
         value.device,
         value.data_ptr(),
@@ -11993,6 +12113,18 @@ def _dummy(device, dtype):
         cached = torch.zeros(1, dtype=dtype, device=device)
         _DUMMY_CACHE[key] = cached
     return cached
+
+
+def _check_out(q, out):
+    if (
+        not isinstance(out, torch.Tensor)
+        or tuple(out.shape) != tuple(q.shape)
+        or out.dtype != q.dtype
+        or out.device != q.device
+        or not out.is_contiguous()
+    ):
+        raise ValueError("out must be a contiguous tensor with q's shape, dtype and device")
+    return out
 
 
 def _align128(n):
@@ -12181,7 +12313,9 @@ def _block_table_impl(bt, kv, device):
     _check_tensor("block_table", bt, i32, 2)
     b = bt.to(i32).contiguous()
     block_size = int(kv.shape[1])
-    pa_stride = int(kv.stride(0)) if kv.is_contiguous() else int(kv.shape[1]) * int(kv.stride(1))
+    # PA_BBND 视图可能带页间 padding（如 vLLM 共享 KV 池 stride(0) > page * width），
+    # kernel 已原生支持任意页步长，必须透传真实 stride(0) 而不是稠密页步长。
+    pa_stride = int(kv.stride(0))
     max_blocks = int(b.shape[1])
     pages = 1 + (KV_BLOCK - 1 + max(block_size, 1) - 1) // max(block_size, 1)
     return (b.reshape(-1), block_size, pa_stride, max_blocks, pages)
@@ -12316,6 +12450,17 @@ def _flatten_sparse(indices, lengths, total_rows, width, selection):
 
 
 def _bind_record_destination(value, width, indices, paged=False):
+    if paged and indices is None and value.ndim == 4 and not value.is_contiguous():
+        # PA_BBND 带页间 padding 时 reshape 会深拷贝整张 KV Cache（且 replay 绑到
+        # 一次性副本）；用逻辑 2D 连续视图透传原始 data_ptr，页步长由 pa_*_stride
+        # 传给 kernel。
+        total_rows = int(value.numel()) // width
+        return torch.as_strided(
+            value,
+            (total_rows, width),
+            (width, 1),
+            storage_offset=value.storage_offset(),
+        )
     matrix = value.reshape(-1, width)
     return _select_rows(matrix, indices).contiguous()
 
@@ -12363,6 +12508,7 @@ def attention_run(
     layout_kv,
     return_softmax_lse,
     *,
+    out=None,
     compile_only=False,
     return_plan=False,
     fused_dequant=0,
@@ -12398,7 +12544,7 @@ def attention_run(
         int(fused_dequant),
         int(topk_value_mode),
     )
-    plan = _LAUNCH_PLAN.get(sig)
+    plan = _LAUNCH_PLAN.get(sig) if out is None else None
     if plan is not None:
         # cu_* 重算已是 _launch（plan[0]）的固有步骤，eager / capture / replay
         # 语义一致；不再按 is_current_stream_capturing() 选择性执行，也不静默
@@ -12701,7 +12847,13 @@ def attention_run(
         and (ori_mask_mode != 4 or int(ori_win_left) < KV_BLOCK)
         and cmp_w <= 1024
     )
-    output = torch.empty_like(q) if split_decode else _pooled_output(q)
+    # batched_records 与 split_decode/split_records 条件存在重叠（如 cmp_mask_mode=0、
+    # TND 且 block_num < run_rows <= block_num*3//2）；batched_records 路由使用
+    # 批量 kernel 及 _pooled_output / _dummy workspace，必须保持路由互斥。
+    if batched_records:
+        split_decode = False
+        split_records = False
+    output = _check_out(q, out) if out is not None else (torch.empty_like(q) if split_decode else _pooled_output(q))
     pad_heads_e = 0
     pad_out_e = None
     pad_lse_e = None
@@ -12993,6 +13145,7 @@ def attention_run(
         elif not split_decode:
             stage_slots = KV_SLOTS + int(linear_pairs and run_rows % KV_BLOCK == 0)
             ws = _scratch(device, WS_BLOCKS * stage_slots * KV_STAGE_STRIDE, dtype)
+        swa_split_kv = 1
         if fold_runs:
             folded_idx = torch.empty_like(idx)
             folded_topk = torch.empty(run_rows * 8, dtype=i32, device=device) if paired_fold else torch.empty_like(topk)
@@ -13073,7 +13226,7 @@ def attention_run(
             _tla_tensor(cu_kv_t),
             _tla_tensor(cu_cmp_t),
             _tla_tensor(sinks_use2),
-            _tla_tensor(out_use),
+            _tla_tensor(out_use, cache=False),
             _tla_tensor(lse_use),
             _tla_tensor(tiling),
             _tla_tensor(ws),
@@ -13291,10 +13444,11 @@ def attention_run(
                 lse.zero_()
             lse.reshape(total_rows, heads).index_copy_(0, q_rows_idx, lse_flat.reshape(run_rows, heads))
 
-    if len(_LAUNCH_PLAN) >= _PLAN_LIMIT:
-        _LAUNCH_PLAN.clear()
     plan = (_launch, _post, output, lse, cu_replay)
-    _LAUNCH_PLAN[sig] = plan
+    if out is None:
+        if len(_LAUNCH_PLAN) >= _PLAN_LIMIT:
+            _LAUNCH_PLAN.clear()
+        _LAUNCH_PLAN[sig] = plan
     _launch()
     _post()
     return (output, lse, plan) if return_plan else (output, lse)
@@ -13739,6 +13893,7 @@ def run(
     topk_value_mode=1,
     return_softmax_lse=False,
     return_plan=False,
+    out=None,
 ):
     """Run mixed-quantized MLA (SWA/CSA) on the current NPU stream."""
     if cmp_kv is not None and cmp_sparse_indices is None:
@@ -13771,7 +13926,7 @@ def run(
             if _cmp_len is None:
                 _cmp_len = 1
     if _ori_len == 0 and _cmp_len == 0:
-        _empty_out = q.new_zeros(q.shape)
+        _empty_out = _check_out(q, out).zero_() if out is not None else q.new_zeros(q.shape)
         if return_softmax_lse:
             # 与 attention_run 的 [total_rows, heads] 契约保持一致。
             _rows = int(q.shape[0]) if layout_q == "TND" else int(q.shape[0]) * int(q.shape[1])
@@ -13861,7 +14016,7 @@ def run(
             )
 
         _out_e, _lse_e = _small_heads_call()
-        _out = q.new_empty(q.shape)
+        _out = _check_out(q, out) if out is not None else q.new_empty(q.shape)
         _out.copy_(_out_e.narrow(_haxis, 0, _heads))
         _lse = _lse_e.narrow(-1, 0, _heads).contiguous() if return_softmax_lse else _lse_e
         if return_plan:
@@ -13947,6 +14102,7 @@ def run(
         layout_q,
         kv_layout_call,
         bool(return_softmax_lse),
+        out=out,
         return_plan=bool(return_plan),
         fused_dequant=fused,
         topk_value_mode=topk_value_mode,
@@ -14981,7 +15137,7 @@ def _swa_via_csa_args(
     if info is None:
         return None
     batch, q_span, rows = info
-    if int(ori_mask_mode) == 4 and rows < 32:
+    if int(ori_mask_mode) == 4 and rows < 32 and int(ori_kv.shape[0]) <= 64:
         return None
     if int(ori_mask_mode) in (0, 3) and rows < 1:
         return None
@@ -15378,9 +15534,10 @@ class _PreparedMixedQuantSparseFlashMlaRecords:
                     stacklevel=2,
                 )
             full_out = self._full.run()
-            # 全量页计划有自己的输出缓冲；拷回公开输出张量，使 runner 在
-            # eager / capture / replay 下返回同一对象。
-            self.output.copy_(full_out)
+            # 传入 out 时紧凑/全量页计划共享调用方输出缓冲，无需回拷；
+            # 仅在未传入 out、两份计划各自使用内部缓冲时拷贝一次。
+            if full_out is not self.output:
+                self.output.copy_(full_out)
             return self.output
         for launch in self._launches:
             launch()
@@ -15391,6 +15548,7 @@ def prepare_run_records(q, ori_kv=None, cmp_kv=None, **kwargs):
     """编译并绑定 528B 路径的反量化 + 主计算，供 graph capture 复用。"""
     if kwargs.pop("return_plan", False):
         raise ValueError("prepare_run owns the launch plan")
+    out = kwargs.pop("out", None)
     if ori_kv is None:
         raise ValueError("ori_kv is required")
     layout_q = kwargs.get("layout_q", "BSND")
@@ -15449,6 +15607,7 @@ def prepare_run_records(q, ori_kv=None, cmp_kv=None, **kwargs):
                 q,
                 ori_kv=ori_kv,
                 cmp_kv=_cmp_kv,
+                out=out,
                 **swa_kw,
             )
             return _PreparedMixedQuantSparseFlashMlaRecords([], inner)
@@ -15473,7 +15632,7 @@ def prepare_run_records(q, ori_kv=None, cmp_kv=None, **kwargs):
         kwargs.get("seqused_ori_kv"),
     ):
         try:
-            inner = prepare_run(q, ori_kv=ori_kv, cmp_kv=cmp_kv, **_record_kwargs(kwargs))
+            inner = prepare_run(q, ori_kv=ori_kv, cmp_kv=cmp_kv, out=out, **_record_kwargs(kwargs))
         except ValueError as exc:
             if "bulk prefetch schedule" not in str(exc):
                 raise
@@ -15551,7 +15710,7 @@ def prepare_run_records(q, ori_kv=None, cmp_kv=None, **kwargs):
                 _src = cmp_dense
                 launches.append(lambda _s=_src, _d=cmp_fp: _d.copy_(_s))
                 cmp_dense = cmp_fp
-        inner = prepare_run(q, ori_kv=ori_dense, cmp_kv=cmp_dense, **kw)
+        inner = prepare_run(q, ori_kv=ori_dense, cmp_kv=cmp_dense, out=out, **kw)
         return launches, inner, compact
 
     launches, inner, compact = _build(False)
