@@ -132,6 +132,8 @@ print(cap.to_dict())
 | `gemm.mm_bf16` | `reference` | 由完整组合约束 | 未按 SoC 限制（仍受执行实现约束） | **Partial** — 显式参考；Host/数值对照测试不覆盖所有登记组合 | 无（本仓不实现该 kernel） |
 | <a id="op-gemm-segment-gemm"></a>`gemm.segment_gemm` | `cann` | bfloat16, float16, float32, int32, int64 | Ascend910B, Ascend910C, Ascend950 | **Supported** — 使用公共 Tensor 契约及 runner 校验；存在目标后端数值测试定义 | 无（本仓不实现该 kernel） |
 | `gemm.segment_gemm` | `reference` | 由完整组合约束 | 未按 SoC 限制（仍受执行实现约束） | **Partial** — 显式参考；Host/数值对照测试不覆盖所有登记组合 | 无（本仓不实现该 kernel） |
+| <a id="op-glm-glm-kda-pd-verify"></a>`glm.glm_kda_pd_verify` | `ascendc` | bfloat16, float32, int32 | Ascend910B | **Partial** — CATLASS C++；H64/D128/S≤6，普通 PD 投影后的融合段；AOT-only | [test_glm_kda_pd_verify](../../tests/operators/models/glm/test_glm_kda_pd_verify.py) |
+| `glm.glm_kda_pd_verify` | `ascendc` | bfloat16, float32, int32 | Ascend910C | **Partial** — 共用 arch22 源码；A3 真机数值未验证 | [test_glm_kda_pd_verify](../../tests/operators/models/glm/test_glm_kda_pd_verify.py) |
 | <a id="op-norm-fused-add-rmsnorm"></a>`norm.fused_add_rmsnorm` | `cann` | bfloat16, float16, float32 | Ascend910B, Ascend910C, Ascend950 | **Supported** — 使用公共 Tensor 契约及 runner 校验；存在目标后端数值测试定义 | 无（本仓不实现该 kernel） |
 | `norm.fused_add_rmsnorm` | `reference` | 由完整组合约束 | 未按 SoC 限制（仍受执行实现约束） | **Partial** — 显式参考；Host/数值对照测试不覆盖所有登记组合 | 无（本仓不实现该 kernel） |
 | <a id="op-norm-gemma-fused-add-rmsnorm"></a>`norm.gemma_fused_add_rmsnorm` | `reference` | 由完整组合约束 | 未按 SoC 限制（仍受执行实现约束） | **Partial** — 显式参考；Host/数值对照测试不覆盖所有登记组合 | 无（本仓不实现该 kernel） |

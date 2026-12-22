@@ -157,7 +157,9 @@ class TorchOpPackageRunner:
                 continue
             if t.device != device:
                 raise ValueError("Ascend C tensors must share one device")
-            layout = {2: "ND", 29: "NZ"}.get(torch_npu.get_npu_format(t))
+            # Dense NCHW/NHWC/NCDHW storage follows the same stride-based CANN
+            # conversion as ND. Copying mutable inputs would lose their writes.
+            layout = {0: "ND", 1: "ND", 2: "ND", 30: "ND", 29: "NZ"}.get(torch_npu.get_npu_format(t))
             if layout not in p.physical_layouts or (not t.is_contiguous() and not (p.allow_strided and layout == "ND")):
                 raise ValueError(
                     "Ascend C tensor adapter requires contiguous %s tensors for %s"

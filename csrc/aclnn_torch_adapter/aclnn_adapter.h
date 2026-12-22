@@ -124,11 +124,13 @@ public:
             }
             TORCH_CHECK(tensor.device() == stream_.device(), "ACLNN tensor violates its declared device/format");
             const auto format = at_npu::native::get_npu_format(tensor);
-            const int mask = format == ACL_FORMAT_ND ? 1 : format == ACL_FORMAT_FRACTAL_NZ ? 2 : 0;
+            // CANN converts dense base-format views to tensor descriptors using
+            // their sizes and strides. Preserve the storage of mutable inputs.
+            const bool base_format = IsOpInputBaseFormat(tensor);
+            const int mask = base_format ? 1 : format == ACL_FORMAT_FRACTAL_NZ ? 2 : 0;
             TORCH_CHECK(layouts & mask, "ACLNN tensor violates its declared device/format");
             if (!tensor.is_contiguous()) {
-                TORCH_CHECK(allow_strided && format == ACL_FORMAT_ND,
-                            "ACLNN tensor violates its declared device/format");
+                TORCH_CHECK(allow_strided && base_format, "ACLNN tensor violates its declared device/format");
                 strided_bytes(tensor, output);
             }
             if (format == ACL_FORMAT_FRACTAL_NZ && tensor.dim() == 2 && tensor.scalar_type() == at::kChar) {
