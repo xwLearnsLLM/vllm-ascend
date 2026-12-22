@@ -97,9 +97,8 @@ ge::graphStatus KeyPoolNormTiling::ConvertContext(gert::TilingContext& context,
         *key_pool_normContext.rotaryMode != 0 && *key_pool_normContext.rotaryMode != 1,
         OP_LOGE(context.GetNodeName(), "rotaryMode must be 0 or 1, but got %ld", *key_pool_normContext.rotaryMode),
         return ge::GRAPH_FAILED);
-    OP_CHECK_IF(key_pool_normContext.cos.desc != nullptr || key_pool_normContext.sin.desc != nullptr,
-                OP_LOGE(context.GetNodeName(), "cos and sin must be nullptr; RoPE is not supported"),
-                return ge::GRAPH_FAILED);
+    OP_CHECK_IF((key_pool_normContext.cos.desc == nullptr) != (key_pool_normContext.sin.desc == nullptr),
+                OP_LOGE(context.GetNodeName(), "RoPE requires cos and sin together"), return ge::GRAPH_FAILED);
     key_pool_normContext.batchConsistency = context.GetDeterministicLevel();
     OP_LOGD(context.GetNodeName(), "deterministic_level=%d", context.GetDeterministicLevel());
     OP_CHECK_IF(context.GetWorkspaceSizes(1) == nullptr,
@@ -852,6 +851,21 @@ static ge::graphStatus TileNoCache(gert::TilingContext* context, const KeyPoolNo
         out.GetDim(2) != 128 || params.pooledKey.desc->GetDataType() != (rms ? ge::DT_BF16 : ge::DT_FLOAT)) {
         return ge::GRAPH_FAILED;
     }
+    if (params.cos.desc) {
+        OP_CHECK_IF(!rms || *params.rotaryMode != 1,
+                    OP_LOGE(context->GetNodeName(), "RoPE requires RMSNorm and rotary_mode=1"),
+                    return ge::GRAPH_FAILED);
+        for (const auto* factor : {&params.cos, &params.sin}) {
+            if (!factor->shape || factor->desc->GetDataType() != ge::DT_FLOAT) {
+                return ge::GRAPH_FAILED;
+            }
+            const auto& shape = factor->shape->GetStorageShape();
+            if (shape.GetDimNum() != 3 || shape.GetDim(0) != out.GetDim(0) || shape.GetDim(1) != out.GetDim(1) ||
+                shape.GetDim(2) != 32) {
+                return ge::GRAPH_FAILED;
+            }
+        }
+    }
     platform_ascendc::PlatformAscendC platform(params.platformInfo);
     uint32_t cores = platform.GetCoreNumAic();
     if (platform.GetCurNpuArch() != NpuArch::DAV_3510 || !cores) {
@@ -887,7 +901,7 @@ CMP_EXTERN_C ge::graphStatus TilingKeyPoolNorm(gert::TilingContext* context)
     if (noCache) {
         return TileNoCache(context, key_pool_normContext);
     }
-    if (context->GetOptionalInputDesc(RMS_NORM_WEIGHT_INPUT_INDEX)) {
+    if (context->GetOptionalInputDesc(RMS_NORM_WEIGHT_INPUT_INDEX) || key_pool_normContext.cos.desc) {
         return ge::GRAPH_FAILED;
     }
     KeyPoolNormTiling key_pool_normTiling(&key_pool_normContext);

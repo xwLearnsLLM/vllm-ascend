@@ -28,8 +28,8 @@ TENSORS = (
     TensorParameter("state_cache", "input", "float32", ("N", "BS", "Width"), optional=True, allow_strided=True),
     TensorParameter("cache_block_table", "input", "int32", ("B", "L"), optional=True),
     TensorParameter("start_pos", "input", "int32", ("B",), optional=True),
-    TensorParameter("cos", "input", "bfloat16", ("Rotary",), optional=True),
-    TensorParameter("sin", "input", "bfloat16", ("Rotary",), optional=True),
+    TensorParameter("cos", "input", "float32", ("B", "P", "Rotary"), optional=True),
+    TensorParameter("sin", "input", "float32", ("B", "P", "Rotary"), optional=True),
     TensorParameter("cu_seqlens", "input", "int32", ("Offsets",), optional=True),
     TensorParameter("rms_norm_weight", "input", "float32", ("D",), optional=True),
     TensorParameter("pooled_key", "output", "float32", ("B", "P", "D"), shape_alternatives=(("Rows", "D"),)),
@@ -48,8 +48,9 @@ IMPLEMENTATION = AscendCImplementation(
         tensors=TENSORS,
         dimensions=tuple(
             ShapeConstraint(name, 1, 2**31 - 1)
-            for name in ("B", "S", "H", "T", "D", "R", "N", "BS", "Width", "L", "Rotary", "Offsets", "P", "Rows")
-        ),
+            for name in ("B", "S", "H", "T", "D", "R", "N", "BS", "Width", "L", "Offsets", "P", "Rows")
+        )
+        + (ShapeConstraint("Rotary", 32, 32),),
         dtype_signatures=(
             _signature("float32", "float32"),
             _signature("float32", "bfloat16"),

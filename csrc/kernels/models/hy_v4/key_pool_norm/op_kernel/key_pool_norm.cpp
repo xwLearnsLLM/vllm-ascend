@@ -45,7 +45,7 @@ __global__ __aicore__ void fi_key_pool_norm(__gm__ uint8_t* hidden_states, __gm_
         if ASCEND_IS_AIC {
             NoCache::Project(hidden_states, wk, gateWeight, ub, p->seqSize, p->tokenSize);
         } else {
-            NoCache::PoolAndStore(ub, ape, rmsWeight, pooledKeyOut, p->tokenSize, p->normEps);
+            NoCache::PoolAndStore(ub, ape, rmsWeight, cos, sin, pooledKeyOut, p->tokenSize, p->normEps);
         }
         return;
     }

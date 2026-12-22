@@ -22,12 +22,18 @@ y = (P * K).sum(dim=0)
 | 无缓存 | 全部为 `None` | 每条序列从头分组。只投影完整组，跳过不足一组的尾部。 |
 | 分页缓存 | 全部传入 | 按 `start_pos` 从缓存取出上一组尚未凑齐的投影，与当前输入拼接。将本次末尾未成组的新投影原地写入缓存。 |
 
-无缓存时可传入 `rms_norm_weight`，对每行池化结果沿最后一维做 RMSNorm，再转换为 BF16。省略该权重时直接返回池化结果。
+无缓存时可传入 `rms_norm_weight`，对每行池化结果的 128 个通道做 RMSNorm。此时同时传入 `cos` 和 `sin` 可启用 RoPE。前 64 个通道保留归一化结果，后 64 个通道按相邻奇偶通道配对旋转，先存放 32 个实部，再存放 32 个虚部。RMSNorm 和 RoPE 均使用 FP32 计算，最后统一转换为 BF16。省略权重和旋转因子时直接返回 FP32 池化结果。
 
 ```python
 scale = rsqrt(y.square().mean(dim=-1, keepdim=True) + norm_eps)
-pooled_key = (y * scale * rms_norm_weight).bfloat16()
+y = y * scale * rms_norm_weight
+if cos is not None:
+    even, odd = y[..., 64::2], y[..., 65::2]
+    y = torch.cat((y[..., :64], even * cos - odd * sin, odd * cos + even * sin), dim=-1)
+pooled_key = y.bfloat16()
 ```
+
+调用方按每个完整组首个 token 的原始位置准备旋转因子。对于 `S=9`、`R=4`，每条序列提供第 0 和第 4 个 token 对应的两行因子。尾部第 8 个 token 跳过。与先输出 BF16 再单独执行 RoPE 的路径相比，融合路径省去一次中间舍入，后 64 个通道可能出现数值差异。
 
 ## 函数原型
 
@@ -68,11 +74,11 @@ flashinfer.hy_v4.key_pool_norm(
 | `state_cache` | 输入、原地更新 | FP32 | `[N, BS, 2*D]` | 前 D 列存 K，后 D 列存加偏置前的 G。 |
 | `cache_block_table` | 输入 | INT32 | `[B, L]` | 将每条序列的逻辑页映射到物理页。 |
 | `start_pos` | 输入 | INT32 | `[B]` | 每条序列本次首个 token 的绝对位置，从 0 开始。 |
-| `cos`、`sin` | 输入 | `None` | — | RoPE 预留参数，均须为 `None`。 |
+| `cos`、`sin` | 输入 | FP32 | `[B, S // R, 32]` | 两者同时传入或同时省略。启用 RoPE 需使用无缓存模式，传入 `rms_norm_weight` 并设置 `rotary_mode=1`。 |
 | `cu_seqlens` | 输入 | INT32 | `[B+1]` | TH 必传的累积长度，首项为 0，末项为 T，单调不减。BSH 传 `None`。 |
 | `cmp_ratio` | 输入 | int | 标量 | 压缩率 R，默认 4，取值见下表。 |
 | `norm_eps` | 输入 | float | 标量 | RMSNorm 的稳定项，须为 FP32 可表示范围内的有限正数，默认 `1e-6`。 |
-| `rotary_mode` | 输入 | int | 标量 | 预留参数，可取 0 或 1，默认 1。当前版本不执行 RoPE。 |
+| `rotary_mode` | 输入 | int | 标量 | 默认 1，表示相邻通道配对、实部和虚部分半输出。省略旋转因子时可取 0 或 1。 |
 | `rms_norm_weight` | 输入 | FP32 | `[D]` | 仅无缓存时可传。分页缓存模式须为 `None`。 |
 | `backend` | 输入 | str 或 `flashinfer.Backend` | — | 默认为 `None`，可指定 `"ascendc"`。 |
 | `kernel_id` | 输入 | str | — | 默认为 `None`，可指定下方实现表中的 Kernel ID。 |
@@ -83,7 +89,7 @@ flashinfer.hy_v4.key_pool_norm(
 | 模式 | 布局 | 输入及投影权重 | H | D | R | 输出 |
 | --- | --- | --- | --- | --- | --- | --- |
 | 无缓存 | BSH | FP32 | 128 | 128 | 4 | FP32 |
-| 无缓存，融合 RMSNorm | BSH | FP32 | 128 | 128 | 4 | BF16 |
+| 无缓存，融合 RMSNorm，可选 RoPE | BSH | FP32 | 128 | 128 | 4 | BF16 |
 | 分页缓存 | BSH、TH | FP32 | 128 | 128 | 4 | FP32 |
 | 分页缓存 | BSH、TH | FP16 或 BF16 | 1024 至 10240，且为 512 的倍数 | 128 或 512 | 2 至 128 | 同输入 |
 
@@ -123,6 +129,15 @@ gamma = torch.ones(D, dtype=torch.float32, device="npu")
 pooled = flashinfer.hy_v4.key_pool_norm(x, wk, gate, ape, rms_norm_weight=gamma)
 assert pooled.shape == (B, 1, D) and pooled.dtype == torch.bfloat16
 
+# 示例中每条序列从不同位置开始，按完整组的首个位置生成旋转因子。
+positions = torch.arange(B, device="npu")[:, None] + torch.arange(S // 4, device="npu") * 4
+inv_freq = 10000.0 ** (-torch.arange(32, dtype=torch.float32, device="npu") / 32)
+phase = positions[..., None].float() * inv_freq
+rotated = flashinfer.hy_v4.key_pool_norm(
+    x, wk, gate, ape, rms_norm_weight=gamma, cos=phase.cos(), sin=phase.sin()
+)
+assert rotated.shape == (B, S // 4, D) and rotated.dtype == torch.bfloat16
+
 # 每条序列独占一页，物理页 0 保留。前 3 个 token 只更新缓存。
 cache = torch.zeros(B + 1, 16, 2 * D, dtype=torch.float32, device="npu")
 table = torch.arange(1, B + 1, dtype=torch.int32, device="npu").view(B, 1)
@@ -149,5 +164,5 @@ assert pooled.shape == (B, 1, D) and pooled.dtype == torch.float32
 
 ## 数值验证
 
-- [CPU 参考实现](../../../../flashinfer/operators/models/hy_v4/key_pool_norm/cases.py)使用 FP64 计算无缓存池化和融合 RMSNorm，覆盖空输入、非整组尾部、长序列及 `[1024, 4, 128]`。分页缓存另有用例检查有效输出及尾部写回。
-- [公开接口测试](../../../../tests/operators/models/hy_v4/test_key_pool_norm.py)在 Ascend 950DT、CANN 9.3.0、torch_npu 2.11.0.post3 上验证了 16 组 ACL Graph 用例。每组交替更新输入并回放 4 次，有效输出和更新后的整份缓存均与对应 Eager 结果一致。覆盖 FP32 无缓存、融合 RMSNorm，以及 FP32、FP16、BF16 的分页 BSH 和 TH。
+- [CPU 参考实现](../../../../flashinfer/operators/models/hy_v4/key_pool_norm/cases.py)使用 FP64 计算无缓存池化、RMSNorm 和可选 RoPE，覆盖空输入、非整组尾部、长序列及 `[1024, 4, 128]`。分页缓存另有用例检查有效输出及尾部写回。
+- [公开接口测试](../../../../tests/operators/models/hy_v4/test_key_pool_norm.py)在 Ascend 950DT、CANN 9.3.0、torch_npu 2.11.0.post3 上验证了 19 组 ACL Graph 用例。每组交替更新输入并回放 4 次，有效输出和更新后的整份缓存均与对应 Eager 结果一致。覆盖 FP32 无缓存、融合 RMSNorm、融合 RMSNorm 和 RoPE，以及 FP32、FP16、BF16 的分页 BSH 和 TH。

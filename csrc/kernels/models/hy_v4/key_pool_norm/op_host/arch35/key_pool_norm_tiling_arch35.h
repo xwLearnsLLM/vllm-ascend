@@ -101,8 +101,8 @@ const std::map<std::string, std::vector<ge::DataType>> DTYPE_SUPPORT_MAP = {
     {CACHE_BLOCK_TABLE_NAME, {ge::DT_INT32}},
     {CU_SEQLENS_NAME, {ge::DT_INT32}},
     {START_POS_NAME, {ge::DT_INT32}},
-    {COS_NAME, {ge::DT_BF16}},
-    {SIN_NAME, {ge::DT_BF16}},
+    {COS_NAME, {ge::DT_FLOAT}},
+    {SIN_NAME, {ge::DT_FLOAT}},
     {POOLED_KEY_NAME, {ge::DT_BF16, ge::DT_FLOAT16, ge::DT_FLOAT}}};
 
 const std::map<std::string, std::vector<uint32_t>> DIM_NUM_MAP = {
@@ -114,8 +114,8 @@ const std::map<std::string, std::vector<uint32_t>> DIM_NUM_MAP = {
     {CACHE_BLOCK_TABLE_NAME, {KEY_POOL_NORM_DIM_NUM_2, KEY_POOL_NORM_DIM_NUM_1}},
     {CU_SEQLENS_NAME, {KEY_POOL_NORM_DIM_NUM_1}},
     {START_POS_NAME, {KEY_POOL_NORM_DIM_NUM_1}},
-    {COS_NAME, {KEY_POOL_NORM_DIM_NUM_2, KEY_POOL_NORM_DIM_NUM_3}},
-    {SIN_NAME, {KEY_POOL_NORM_DIM_NUM_2, KEY_POOL_NORM_DIM_NUM_3}},
+    {COS_NAME, {KEY_POOL_NORM_DIM_NUM_3}},
+    {SIN_NAME, {KEY_POOL_NORM_DIM_NUM_3}},
     {POOLED_KEY_NAME, {KEY_POOL_NORM_DIM_NUM_2, KEY_POOL_NORM_DIM_NUM_3}}};
 
 static const std::map<std::string, uint32_t> LAYOUT_DIM_MAP = {

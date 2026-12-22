@@ -15,6 +15,7 @@ constexpr uint32_t D = 128;
 constexpr uint32_t GROUP = 4;
 constexpr uint32_t ROWS = 16;
 constexpr uint32_t GROUPS = ROWS / GROUP;
+constexpr uint32_t ROPE_PAIRS = 32;
 constexpr uint32_t HALF_TILE = ROWS / 2 * D;
 constexpr FixpipeConfig UB_ND = {CO2Layout::ROW_MAJOR, true};
 
@@ -107,7 +108,7 @@ __aicore__ inline void Project(GM_ADDR input, GM_ADDR wk, GM_ADDR gate, LocalTen
 namespace Vec {
 using namespace AscendC::Reg;
 __simd_vf__ inline void Pool(__ubuf__ float* data, __ubuf__ float* ape, __ubuf__ float* gamma, __ubuf__ float* out,
-                             float eps, bool rms)
+                             float eps, bool rms, __ubuf__ float* cosine, __ubuf__ float* sine, bool rotate)
 {
     MaskReg mask = CreateMask<float, MaskPattern::ALL>();
     for (uint16_t part = 0; part < 2; ++part) {
@@ -175,13 +176,30 @@ __simd_vf__ inline void Pool(__ubuf__ float* data, __ubuf__ float* ape, __ubuf__
         LoadAlign(tmp, gamma + 64);
         Mul(hi, hi, tmp, mask);
         StoreAlign(out, lo, mask);
-        StoreAlign(out + 64, hi, mask);
+        if (rotate) {
+            // HY V4 pairs adjacent channels and stores the real half before the imaginary half.
+            RegTensor<float> even, odd, cosVal, sinVal, real, imag, product;
+            MaskReg pairs = CreateMask<float, MaskPattern::VL32>();
+            DeInterleave(even, odd, hi, hi);
+            LoadAlign(cosVal, cosine);
+            LoadAlign(sinVal, sine);
+            Mul(real, even, cosVal, pairs);
+            Mul(product, odd, sinVal, pairs);
+            Sub(real, real, product, pairs);
+            Mul(imag, odd, cosVal, pairs);
+            Mul(product, even, sinVal, pairs);
+            Add(imag, imag, product, pairs);
+            StoreAlign(out + 64, real, pairs);
+            StoreAlign(out + 64 + ROPE_PAIRS, imag, pairs);
+        } else {
+            StoreAlign(out + 64, hi, mask);
+        }
     }
 }
 }  // namespace Vec
 
-__aicore__ inline void PoolAndStore(LocalTensor<float> ub, GM_ADDR ape, GM_ADDR weight, GM_ADDR output, uint32_t count,
-                                    float eps)
+__aicore__ inline void PoolAndStore(LocalTensor<float> ub, GM_ADDR ape, GM_ADDR weight, GM_ADDR cos, GM_ADDR sin,
+                                    GM_ADDR output, uint32_t count, float eps)
 {
     GlobalTensor<float> bias, gamma, result;
     GlobalTensor<bfloat16_t> bfResult;
@@ -192,6 +210,15 @@ __aicore__ inline void PoolAndStore(LocalTensor<float> ub, GM_ADDR ape, GM_ADDR 
     auto scale = pos[GROUP * D];
     auto pooled = scale[D];
     auto cast = pooled[2 * D].ReinterpretCast<bfloat16_t>();
+    // The two BF16 rows occupy D floats. Pad both factor buffers for full-vector LoadAlign on row 2.
+    auto cosUb = pooled[3 * D];
+    auto sinUb = cosUb[D];
+    const bool rotate = cos != nullptr;
+    GlobalTensor<float> cosGm, sinGm;
+    if (rotate) {
+        cosGm.SetGlobalBuffer((__gm__ float*)cos);
+        sinGm.SetGlobalBuffer((__gm__ float*)sin);
+    }
     DataCopy(pos, bias, GROUP * D);
     if (weight != nullptr) {
         gamma.SetGlobalBuffer((__gm__ float*)weight);
@@ -200,14 +227,21 @@ __aicore__ inline void PoolAndStore(LocalTensor<float> ub, GM_ADDR ape, GM_ADDR 
     SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
     WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
     for (uint32_t first = GetBlockIdx() / 2 * GROUPS; first < count; first += GetBlockNum() * GROUPS) {
-        CrossCoreWaitFlag<2, PIPE_V>(0);
         uint32_t start = first + GetSubBlockIdx() * 2;
-        if (start < count) {
-            uint32_t groups = min(2U, count - start);
+        uint32_t groups = start < count ? min(2U, count - start) : 0;
+        if (rotate && groups > 0) {
+            DataCopy(cosUb, cosGm[start * ROPE_PAIRS], groups * ROPE_PAIRS);
+            DataCopy(sinUb, sinGm[start * ROPE_PAIRS], groups * ROPE_PAIRS);
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID1);
+            WaitFlag<HardEvent::MTE2_V>(EVENT_ID1);
+        }
+        CrossCoreWaitFlag<2, PIPE_V>(0);
+        if (groups > 0) {
             for (uint32_t i = 0; i < groups; ++i) {
                 Vec::Pool((__ubuf__ float*)ub.GetPhyAddr() + i * GROUP * D, (__ubuf__ float*)pos.GetPhyAddr(),
                           (__ubuf__ float*)scale.GetPhyAddr(), (__ubuf__ float*)pooled.GetPhyAddr() + i * D, eps,
-                          weight != nullptr);
+                          weight != nullptr, (__ubuf__ float*)cosUb.GetPhyAddr() + i * ROPE_PAIRS,
+                          (__ubuf__ float*)sinUb.GetPhyAddr() + i * ROPE_PAIRS, rotate);
             }
             if (weight != nullptr) {
                 PipeBarrier<PIPE_V>();

@@ -70,9 +70,9 @@ def test_meta():
         y = flashinfer.hy_v4.key_pool_norm(x, w, w, ape, rms_norm_weight=w[0])
         assert y.shape == (16, seq // 4, 128) and y.dtype == torch.bfloat16
         assert flashinfer.hy_v4.key_pool_norm(x, w, w, ape).dtype == torch.float32
-    for reserved in ("cos", "sin"):
-        with pytest.raises(ValueError, match="RoPE"):
-            flashinfer.hy_v4.key_pool_norm(x, w, w, ape, **{reserved: w.bfloat16()})
+        factor = torch.empty(16, seq // 4, 32, device="meta")
+        rotated = flashinfer.hy_v4.key_pool_norm(x, w, w, ape, rms_norm_weight=w[0], cos=factor, sin=factor)
+        assert rotated.shape == y.shape and rotated.dtype == y.dtype
     for removed in ("norm_weight", "norm_bias", "seqused"):
         with pytest.raises(TypeError, match=removed):
             flashinfer.hy_v4.key_pool_norm(x, w, w, ape, **{removed: None})
@@ -101,6 +101,33 @@ def test_meta():
         flashinfer.hy_v4.key_pool_norm(x, w, w, ape, rms_norm_weight=w[0].bfloat16())
 
 
+def test_rope_constraints():
+    import torch
+
+    x = torch.empty(2, 9, 128, device="meta")
+    w = torch.empty(128, 128, device="meta")
+    factor = torch.empty(2, 2, 32, device="meta")
+    options = dict(cos=factor, sin=factor, rms_norm_weight=w[0])
+    for invalid in (
+        dict(cos=None),
+        dict(sin=None),
+        dict(rms_norm_weight=None),
+        dict(rotary_mode=0),
+        dict(cos=factor.bfloat16()),
+        dict(sin=factor[:, :1].contiguous()),
+        dict(cos=factor[:1]),
+        dict(sin=factor.flatten(0, 1)),
+        dict(cos=torch.empty(2, 2, 64, device="meta")),
+        dict(
+            state_cache=torch.empty(3, 16, 256, device="meta"),
+            cache_block_table=torch.empty(2, 1, device="meta", dtype=torch.int32),
+            start_pos=torch.empty(2, device="meta", dtype=torch.int32),
+        ),
+    ):
+        with pytest.raises(ValueError, match="RoPE"):
+            flashinfer.hy_v4.key_pool_norm(x, w, w, w[:4], **(options | invalid))
+
+
 @pytest.mark.real_compile
 @pytest.mark.requires_soc("Ascend950")
 @pytest.mark.parametrize(
@@ -108,19 +135,23 @@ def test_meta():
     [
         (batch, seq, mode, "float32")
         for batch, seq in ((16, 4), (1024, 4), (3, 9))
-        for mode in ("plain", "fused", "cached", "packed")
+        for mode in ("plain", "fused", "rope", "cached", "packed")
     ]
     + [(16, 4, mode, dtype) for mode in ("cached", "packed") for dtype in ("float16", "bfloat16")],
 )
 def test_key_pool_norm_graph_replay(device_runtime, aot_runtime, batch, seq, mode, dtype):
     """Replay with new data at fixed addresses and compare all defined outputs with eager."""
     torch, _ = device_runtime
-    inputs, options, _ = cases.sample(torch, None, batch=batch, seq=seq, fused=mode == "fused")
+    inputs, options, _ = cases.sample(
+        torch, None, batch=batch, seq=seq, fused=mode in ("fused", "rope"), rope=mode == "rope"
+    )
     x, wk, gate, ape = inputs
     x.nan_to_num_()
     if dtype != "float32":
         x, wk, gate = (t.repeat_interleave(8, dim=-1).to(getattr(torch, dtype)) for t in (x, wk, gate))
     original = x.clone()
+    if mode == "rope":
+        original_sin = options["sin"].clone()
     cached = mode in ("cached", "packed")
     if cached:
         cache = torch.zeros(batch + 1, 16, 256, device=x.device)
@@ -134,6 +165,8 @@ def test_key_pool_norm_graph_replay(device_runtime, aot_runtime, batch, seq, mod
 
     def prepare(index):
         x.copy_(original if index == 0 else -original)
+        if mode == "rope":
+            options["sin"].copy_(original_sin if index == 0 else -original_sin)
         if cached:
             start.fill_(index)
             cache.fill_(0.25 + index)

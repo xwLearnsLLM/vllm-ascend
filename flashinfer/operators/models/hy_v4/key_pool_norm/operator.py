@@ -41,8 +41,12 @@ def infer(arguments, layouts):
     ratio, eps = arguments["cmp_ratio"], arguments["norm_eps"]
     if type(ratio) is not int or not 2 <= ratio <= 128 or not 2**-149 <= eps <= 3.4028234663852886e38:
         raise ValueError("invalid cmp_ratio or norm_eps")
-    if arguments["rotary_mode"] not in (0, 1) or cos is not None or sin is not None:
-        raise ValueError("RoPE is reserved")
+    if arguments["rotary_mode"] not in (0, 1):
+        raise ValueError("rotary_mode must be 0 or 1")
+    if (cos is None) != (sin is None):
+        raise ValueError("RoPE requires cos and sin together")
+    if cos is not None and (not no_cache or rms is None or arguments["rotary_mode"] != 1):
+        raise ValueError("RoPE requires cache-free RMSNorm and rotary_mode=1")
     if x.ndim not in (2, 3) or wk.ndim != 2 or (x.ndim == 2) != (cu is not None):
         raise ValueError("expected BSH or TH with cu_seqlens and rank-two weights")
     d, h = wk.shape
@@ -73,6 +77,10 @@ def infer(arguments, layouts):
         if cu is not None or x.dtype != torch.float32:
             raise ValueError("no-cache KeyPoolNorm requires FP32 BSH")
         shape = (x.shape[0], x.shape[1] // ratio, d)
+        if cos is not None:
+            for factor in (cos, sin):
+                if factor.dtype != torch.float32 or factor.shape != (*shape[:2], 32):
+                    raise ValueError("RoPE cos and sin must be FP32 [B, S // cmp_ratio, 32]")
         stride = 0
     else:
         if rms is not None or table.ndim != 2 or table.shape[1] < 1:
@@ -117,7 +125,11 @@ def key_pool_norm(
     backend=None,
     kernel_id=None,
 ):
-    """Pool complete groups. Supply all three cache arguments together or omit all three."""
+    """Pool complete groups. Supply all three cache arguments together or omit all three.
+
+    For cache-free RMSNorm, pass FP32 cos and sin of shape [B, S // 4, 32]
+    to rotate the last 64 channels before the final BF16 cast.
+    """
     arguments = locals().copy()
     import torch
     from flashinfer.aclnn._ops import ensure_registered
