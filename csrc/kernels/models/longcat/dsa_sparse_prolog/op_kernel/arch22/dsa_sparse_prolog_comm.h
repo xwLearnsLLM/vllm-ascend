@@ -68,10 +68,10 @@ template <typename T>
 struct MLAPType {
     using mmInputType = T;  // tokenX的类型与weight的类型一致
     using mmQcQrInputType = T;
-    using mmCqOutputType = T;     // matmul计算Cq的输出类型
-    using mmCkvKrOutputType = T;  // matmul计算CkvKr的输出类型
-    using mmQcQrOutputType = T;   // matmul计算QcQr的输出类型
-    using rmsNormGammaType = T;   // gamma的输入类型
+    using mmCqOutputType = T;         // matmul计算Cq的输出类型
+    using mmCkvKrOutputType = float;  // Keep Kr in FP32 until RoPE.
+    using mmQcQrOutputType = T;       // matmul计算QcQr的输出类型
+    using rmsNormGammaType = T;       // gamma的输入类型
     using rmsNormComputType = float;
     using rmsNormCqOutputType = T;
     using scaleQcQrComputType = float;

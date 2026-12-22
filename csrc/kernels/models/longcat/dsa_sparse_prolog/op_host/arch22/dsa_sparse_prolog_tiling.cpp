@@ -1,12 +1,12 @@
 /**
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
- * CANN Open Software License Agreement Version 2.0 (the "License").
- * Please refer to the License for details. You may not use this file except in compliance with the License.
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
- * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
- * See LICENSE in the root of the software repository for the full text of the License.
- */
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ */
 
 #include "dsa_sparse_prolog_tiling.h"
 #include <numeric>
@@ -163,7 +163,7 @@ ge::graphStatus DsaSparsePrologTiling::FillMatmul2Tiling()
     bmm2.SetAType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, bmm2DataType, false);
     bmm2.SetBType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::NZ, bmm2DataType, false);
 
-    bmm2.SetCType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, bmm2DataType);
+    bmm2.SetCType(matmul_tiling::TPosition::GM, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_FLOAT);
 
     bmm2.SetOrgShape(M, singlecoreHeadSizeCkvKr_, headSizeX_, headSizeX_);
     bmm2.SetBias(false);
@@ -780,7 +780,7 @@ ge::graphStatus DsaSparsePrologTiling::CalcWorkSpace()
     // mmCqRes + rmsNormCqRes
     workspaceSize_ += stepBatchSize_ * headSizeCq_ * NUM_BYTES_BF16 * 2;
     // mmCkvKrRes
-    workspaceSize_ += stepBatchSize_ * (headSizeCkv_ + dimHeadRope_) * NUM_BYTES_BF16;
+    workspaceSize_ += stepBatchSize_ * (headSizeCkv_ + dimHeadRope_) * NUM_BYTES_FP32;
     // mmQcQrRes (fp32 accumulate buffer reused by scale/rope stages)
     workspaceSize_ += stepBatchSize_ * numHeadSize_ * (dimHeadSizeQc_ + dimHeadRope_) * NUM_BYTES_FP32;
     // rstd scratch（每个 AIV 核 8 fp32 = 32B 独占槽位，q_rstd/ckv_rstd 分时复用）
@@ -799,7 +799,7 @@ ge::graphStatus DsaSparsePrologTiling::CalcUbBufferSize()
     uint32_t rmsNormCqBufferSize = headSizeCq_ * (NUM_BYTES_FP32 * 3 + NUM_BYTES_BF16) + 256;
     uint32_t scaleCol = headSizeQc_ + headSizeQr_;
     uint32_t scaleQcQrBufferSize = scaleCol * NUM_BYTES_FP32 + scaleCol * NUM_BYTES_BF16;
-    uint32_t rmsNormCkvBufSize = 8 * 1024 + 128 * 4;
+    uint32_t rmsNormCkvBufSize = headSizeCkv_ * (NUM_BYTES_FP32 * 3 + NUM_BYTES_BF16) + 256;
     uint32_t ropeKrBufferSize = 8 * 1024;
     uint32_t ropeQrBufferSize = headSizeQr_ * (4 * NUM_BYTES_FP32 + NUM_BYTES_BF16);
     std::vector<uint32_t> bufferSizeList = {gatherBufferSize,  rmsNormCqBufferSize, scaleQcQrBufferSize,

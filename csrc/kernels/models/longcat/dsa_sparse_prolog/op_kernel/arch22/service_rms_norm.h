@@ -70,7 +70,7 @@ __aicore__ inline float ReduceSumHalfInterval(const LocalTensor<float>& src_loca
 template <typename T1, typename T2, typename C, typename O>
 __aicore__ inline float RmsNorm(const GlobalTensor<T1>& inputGm, const GlobalTensor<T2>& gammaGm, float reciprocal,
                                 float epsilon, float scale, int64_t row, int64_t col, LocalTensor<uint8_t>& shareTmpUb,
-                                LocalTensor<O>& outputLocal, bool isTypeDemotion = false)
+                                LocalTensor<O>& outputLocal, LocalTensor<O>& preNormLocal, bool isTypeDemotion = false)
 {
     int64_t cnt = row * col;
     uint32_t gammaLocalOffset = (2 * col + 8) * 2;
@@ -81,19 +81,9 @@ __aicore__ inline float RmsNorm(const GlobalTensor<T1>& inputGm, const GlobalTen
     // load input [1, col]
     DataCopyExtParams copyParams{1, static_cast<uint32_t>(col * sizeof(T1)), 0, 0, 0};
     DataCopyPadExtParams<T1> padParams{false, 0, 0, 0};
-    if constexpr (std::is_same<T1, float>::value) {
-        DataCopyPad(xFp32Local, inputGm, copyParams, padParams);
-        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
-    } else {
-        LocalTensor<T1> inputLocal = shareTmpUb.ReinterpretCast<T1>()[gammaLocalOffset + col];
-        DataCopyPad(inputLocal, inputGm, copyParams, padParams);
-
-        SetFlag<HardEvent::MTE2_V>(EVENT_ID1);
-        WaitFlag<HardEvent::MTE2_V>(EVENT_ID1);
-        // Cast input to fp32 [1, col]
-        Cast(xFp32Local, inputLocal, RoundMode::CAST_NONE, cnt);
-        PipeBarrier<PIPE_V>();
-    }
+    static_assert(std::is_same<T1, C>::value, "KV projection must use the compute dtype");
+    DataCopyPad(xFp32Local, inputGm, copyParams, padParams);
+    SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
 
     // load gamma [col]
     LocalTensor<T2> gammaLocal = shareTmpUb.ReinterpretCast<T2>()[gammaLocalOffset];
@@ -101,9 +91,11 @@ __aicore__ inline float RmsNorm(const GlobalTensor<T1>& inputGm, const GlobalTen
     SetFlag<HardEvent::MTE2_V>(EVENT_ID2);
 
     // Calc: xSquare = xFp32 * xFp32, xSquare shape is [1, col]
-    if constexpr (std::is_same<T1, float>::value) {
-        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-    }
+    WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+    // The exported ckv_m and the normalization input must agree. Kr stays FP32.
+    Cast(preNormLocal, xFp32Local, RoundMode::CAST_RINT, cnt);
+    PipeBarrier<PIPE_V>();
+    Cast(xFp32Local, preNormLocal, RoundMode::CAST_NONE, cnt);
     LocalTensor<C> xSquareLocal = xFp32Local[col];
     PipeBarrier<PIPE_V>();
     Mul(xSquareLocal, xFp32Local, xFp32Local, cnt);
@@ -116,13 +108,7 @@ __aicore__ inline float RmsNorm(const GlobalTensor<T1>& inputGm, const GlobalTen
     Muls(xFp32Local, xFp32Local, rstdValue, cnt);
     PipeBarrier<PIPE_V>();
 
-    if (isTypeDemotion) {
-        LocalTensor<T1> yLocal = shareTmpUb.ReinterpretCast<T1>()[gammaLocalOffset + 2 * col];
-        Cast(yLocal, xFp32Local, RoundMode::CAST_RINT, cnt);
-        PipeBarrier<PIPE_V>();
-        Cast(xFp32Local, yLocal, RoundMode::CAST_NONE, cnt);
-        PipeBarrier<PIPE_V>();
-    }
+    // RMSNorm applies gamma in FP32. Only round the completed normalization.
 
     // Cast gammaLocal to xSquareLocal (bf16 -> fp32) [col]
     WaitFlag<HardEvent::MTE2_V>(EVENT_ID2);
@@ -148,7 +134,7 @@ __aicore__ inline float RmsNorm(const GlobalTensor<T1>& inputGm, const GlobalTen
 
         if (scale > 1e-6f || scale < -1e-6f) {
             if (isTypeDemotion) {
-                LocalTensor<T1> yLocal = shareTmpUb.ReinterpretCast<T1>()[gammaLocalOffset + 2 * col];
+                LocalTensor<O> yLocal = shareTmpUb.ReinterpretCast<O>()[gammaLocalOffset + 2 * col];
                 Cast(yLocal, xFp32Local, RoundMode::CAST_RINT, cnt);
                 PipeBarrier<PIPE_V>();
                 Cast(xFp32Local, yLocal, RoundMode::CAST_NONE, cnt);
@@ -168,8 +154,7 @@ __aicore__ inline float RmsNorm(const GlobalTensor<T1>& inputGm, const GlobalTen
 template <typename T1, typename T2, typename C, typename O>
 __aicore__ inline float RmsNormCq(const GlobalTensor<T1>& inputGm, const GlobalTensor<T2>& gammaGm, float reciprocal,
                                   float epsilon, float scale, int64_t row, int64_t col,
-                                  LocalTensor<uint8_t>& shareTmpUb, LocalTensor<O>& outputLocal,
-                                  bool isTypeDemotion = false)
+                                  LocalTensor<uint8_t>& shareTmpUb, LocalTensor<O>& outputLocal)
 {
     int64_t cnt = row * col;
     uint32_t gammaLocalOffset = (2 * col + 8) * 2;
@@ -215,13 +200,7 @@ __aicore__ inline float RmsNormCq(const GlobalTensor<T1>& inputGm, const GlobalT
     Muls(xFp32Local, xFp32Local, rstdValue, cnt);
     PipeBarrier<PIPE_V>();
 
-    if (isTypeDemotion) {
-        LocalTensor<T1> yLocal = shareTmpUb.ReinterpretCast<T1>()[gammaLocalOffset + 2 * col];
-        Cast(yLocal, xFp32Local, RoundMode::CAST_RINT, cnt);
-        PipeBarrier<PIPE_V>();
-        Cast(xFp32Local, yLocal, RoundMode::CAST_NONE, cnt);
-        PipeBarrier<PIPE_V>();
-    }
+    // RMSNorm applies gamma in FP32. Only round the completed normalization.
 
     // Cast gammaLocal to xSquareLocal (bf16 -> fp32) [col]
     WaitFlag<HardEvent::MTE2_V>(EVENT_ID2);

@@ -114,16 +114,15 @@ __aicore__ inline void RotaryPosEmb_noQuant(const GlobalTensor<T>& inputGm, cons
     DataCopyExtParams copyParams{static_cast<uint16_t>(row), static_cast<uint32_t>(col * sizeof(T)),
                                  static_cast<uint32_t>((stride - col) * sizeof(T)), 0, 0};
     DataCopyPadExtParams<T> padParams{false, 0, 0, 0};
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
     DataCopyPad(kLocal, inputGm, copyParams, padParams);
     SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
     WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-    int64_t baseOffset;
-    baseOffset = cnt / 2;
+    const int64_t baseOffset = std::is_same<T, C>::value ? 0 : cnt / 2;
     // cast input to fp32
     LocalTensor<C> kFp32Local = shareTmpUb.ReinterpretCast<C>()[baseOffset];
-    if constexpr (std::is_same<T, C>::value) {
-        DataCopy(kFp32Local, kLocal, cnt);
-    } else {
+    if constexpr (!std::is_same<T, C>::value) {
         Cast(kFp32Local, kLocal, RoundMode::CAST_NONE, cnt);
     }
     PipeBarrier<PIPE_V>();
@@ -153,8 +152,9 @@ __aicore__ inline void RotaryPosEmb_noQuant(const GlobalTensor<T>& inputGm, cons
                  {1, 1, 1, blockNumPerRow, blockNumPerRowHalf, 0});
     PipeBarrier<PIPE_V>();
     if (isTypeDemotion) {
-        LocalTensor<O> kF16OutputLocal =
-            shareTmpUb.ReinterpretCast<O>()[(baseOffset + cnt * 4) * sizeof(C) / sizeof(O)];
+        // The products have consumed the permuted vector. Reuse that row for both
+        // 16-bit products, leaving the MTE2 input area free for the next token.
+        LocalTensor<O> kF16OutputLocal = kFp32ReArrLocal.template ReinterpretCast<O>();
         Cast(kF16OutputLocal, kFp32OutputLocal, RoundMode::CAST_RINT, cnt);
         PipeBarrier<PIPE_V>();
         Cast(kF16OutputLocal[cnt], kFp32OutputLocalSinTmp, RoundMode::CAST_RINT, cnt);
@@ -192,17 +192,17 @@ __aicore__ inline void RotaryPosEmb_noQuant_rope_fusion(const GlobalTensor<T>& i
     DataCopyExtParams copyParams{static_cast<uint16_t>(row), static_cast<uint32_t>(col * sizeof(T)),
                                  static_cast<uint32_t>((stride - col) * sizeof(T)), 0, 0};
     DataCopyPadExtParams<T> padParams{false, 0, 0, 0};
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
     DataCopyPad(kLocal, inputGm, copyParams, padParams);
     SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
     WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
 
-    int64_t baseOffset = cnt / 2;
+    const int64_t baseOffset = std::is_same<T, C>::value ? 0 : cnt / 2;
 
     // 2. Cast
     LocalTensor<C> kFp32Local = shareTmpUb.ReinterpretCast<C>()[baseOffset];
-    if constexpr (std::is_same<T, C>::value) {
-        DataCopy(kFp32Local, kLocal, cnt);
-    } else {
+    if constexpr (!std::is_same<T, C>::value) {
         Cast(kFp32Local, kLocal, RoundMode::CAST_NONE, cnt);
     }
     PipeBarrier<PIPE_V>();

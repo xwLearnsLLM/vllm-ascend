@@ -158,6 +158,13 @@ public:
     constexpr static auto mmQcQrTilingUpdate = GetMMQcQrTiling(mmQcQrTiling);
     using mmQcQrType = MatmulImpl<aQcQrType, bQcQrType, cQcQrType, biasQcQrType, mmQcQrTilingUpdate>;
 
+    // Use a separate C type for the joint KV projection. Cq still feeds the low-precision GEMM.
+    using cCkvKrType = MatmulType<TPosition::GM, CubeFormat::ND, mmCkvKrOutputType>;
+    constexpr static auto mmCkvKrTiling =
+        GetMatmulApiTiling<aCqCkvKrType, bCqCkvKrType, cCkvKrType, biasCqCkvKrType>(CFGCqCkvKr);
+    constexpr static auto mmCkvKrTilingUpdate = GetMMCqCkvKrTiling(mmCkvKrTiling);
+    using mmCkvKrType = MatmulImpl<aCqCkvKrType, bCqCkvKrType, cCkvKrType, biasCqCkvKrType, mmCkvKrTilingUpdate>;
+    mmCkvKrType mmCkvKr_;
     mmCqCkvKrType mmCqCkvKr_;
     mmQcQrType mmQcQr_;
 
@@ -194,7 +201,7 @@ private:
     GlobalTensor<rmsNormCqOutputType> qrOutGm_;  // qr: RmsNorm(Cq)（post-norm，供 Indexer）
     GlobalTensor<mmCqOutputType> qMOutGm_;       // q_m: q_a_proj 输出（RMSNorm 前），反向梯度中间量
     GlobalTensor<float> qRstdOutGm_;             // q_rstd: q_a_layernorm 的 rstd（fp32），反向梯度中间量
-    GlobalTensor<mmCkvKrOutputType> ckvMOutGm_;  // ckv_m: kv_a_proj 输出 split 的 ct_kv（RMSNorm 前），反向梯度中间量
+    GlobalTensor<mmInputType> ckvMOutGm_;  // ckv_m: kv_a_proj 输出 split 的 ct_kv（RMSNorm 前），反向梯度中间量
     GlobalTensor<float> ckvRstdOutGm_;  // ckv_rstd: kv_a_layernorm 的 rstd（fp32），反向梯度中间量
 
     GlobalTensor<rmsNormCqOutputType> rmsNormCqResGm_;
@@ -257,7 +264,7 @@ __aicore__ inline void DsaSparsePrologVecS1CubS2<MLAPT>::Init(
     qrOutGm_.SetGlobalBuffer((__gm__ rmsNormCqOutputType*)qrOut);
     qMOutGm_.SetGlobalBuffer((__gm__ mmCqOutputType*)qMOut);
     qRstdOutGm_.SetGlobalBuffer((__gm__ float*)qRstdOut);
-    ckvMOutGm_.SetGlobalBuffer((__gm__ mmCkvKrOutputType*)ckvMOut);
+    ckvMOutGm_.SetGlobalBuffer((__gm__ mmInputType*)ckvMOut);
     ckvRstdOutGm_.SetGlobalBuffer((__gm__ float*)ckvRstdOut);
 
     // workspace
@@ -304,6 +311,8 @@ __aicore__ inline void DsaSparsePrologVecS1CubS2<MLAPT>::Init(
         pipe_->InitBuffer(bBufL1_, L1_B_SIZE * 2);
         mmCqCkvKr_.SetSubBlockIdx(0);
         mmCqCkvKr_.Init(&tilingData_->bmm1TilingData, pipe_);
+        mmCkvKr_.SetSubBlockIdx(0);
+        mmCkvKr_.Init(&tilingData_->bmm2TilingData, pipe_);
         mmQcQr_.SetSubBlockIdx(0);
         mmQcQr_.Init(&tilingData_->bmm3TilingData, pipe_);
 
@@ -579,8 +588,8 @@ __aicore__ inline void DsaSparsePrologVecS1CubS2<MLAPT>::MatmulCkvKr(int64_t tok
     // MatmulCkvKr ──> RmsNorm(Ckv)
     //            └──> Rope(Kr)
     // [stepBatch, 8192] * [8192, 512+64] = [stepBatch, 576]
-    MatmulImplNormal<mmInputType, mmCkvKrOutputType, mmCqCkvKrType>(
-        mmCqCkvKr_, tokenXGm_[tokenXOffset], weightDkvKrGm_[weightDkvKrOffset], mmCkvKrResGm_[ckvKrResOffset],
+    MatmulImplNormal<mmInputType, mmCkvKrOutputType, mmCkvKrType>(
+        mmCkvKr_, tokenXGm_[tokenXOffset], weightDkvKrGm_[weightDkvKrOffset], mmCkvKrResGm_[ckvKrResOffset],
         mmCkvKrParam_, &bufParam_);
 }
 
@@ -650,7 +659,7 @@ __aicore__ inline void DsaSparsePrologVecS1CubS2<MLAPT>::RmsNormCq(int64_t token
         float rstdValue =
             ::DsaSparseProlog::RmsNormCq<mmCqOutputType, rmsNormGammaType, rmsNormComputType, rmsNormCqOutputType>(
                 mmCqResGm_[rmsNormCqOffset], rmsnormGammaCqGm_, baseParams_->reciprocalCq, baseParams_->epsilonCq,
-                scale, vectorRow_, headSizeCq, shareTmpUb, outputLocal, baseParams_->isTypeDemotion);
+                scale, vectorRow_, headSizeCq, shareTmpUb, outputLocal);
         rstdStagingUb_.SetValue(curVecTokenIdx, rstdValue);
 
         // q_m: mmCqResGm_ 与 rmsNormCqResGm_ 共享 workspace，需在回写 norm 结果前把 pre-norm matmul 输出搬到 q_m
@@ -790,7 +799,8 @@ __aicore__ inline void DsaSparsePrologVecS1CubS2<MLAPT>::RmsNormRopeCkvKr(int64_
         return;
     }
     int64_t headSizeCkv = baseParams_->headSizeCkv;
-    LocalTensor<mmCkvKrOutputType> ckvMTmpBuf = shareBuffer_.Get<mmCkvKrOutputType>();
+    // Place ckv_m after gamma, before the optional scale-rounding buffer.
+    LocalTensor<mmInputType> ckvMTmpBuf = shareBuffer_.Get<mmInputType>()[5 * headSizeCkv + 16];
     for (int64_t curVecTokenIdx = 0; curVecTokenIdx < curVecToken; curVecTokenIdx++) {
         LocalTensor<rmsNormCkvOutputType> outputLocal = ckvKrOutQueue_.AllocTensor<rmsNormCkvOutputType>();
         // RmsNorm(Ckv) * mlaScaleKvLora
@@ -800,15 +810,12 @@ __aicore__ inline void DsaSparsePrologVecS1CubS2<MLAPT>::RmsNormRopeCkvKr(int64_
         // rstd 由返回值带出（fp32 标量）
         float rstdValue = RmsNorm<mmCkvKrOutputType, rmsNormGammaType, rmsNormComputType, rmsNormCkvOutputType>(
             mmCkvKrResGm_[rmsNormCkvOffset], rmsnormGammaCkvGm_, baseParams_->reciprocalCkv, baseParams_->epsilonCkv,
-            scale, vectorRow_, headSizeCkv, rmsNormShareTmpUb, outputLocal, baseParams_->isTypeDemotion);
+            scale, vectorRow_, headSizeCkv, rmsNormShareTmpUb, outputLocal, ckvMTmpBuf, baseParams_->isTypeDemotion);
         rstdStagingUb_.SetValue(curVecTokenIdx, rstdValue);
 
         // ckv_m: pre-norm 的 ct_kv（kv_a_proj 输出 split 的前 Hckv 列），搬到 ckv_m 输出
-        SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
-        WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
-        DataCopy(ckvMTmpBuf, mmCkvKrResGm_[rmsNormCkvOffset], headSizeCkv);
-        SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
-        WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+        SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
         DataCopy(ckvMOutGm_[tokenIndex * headSizeCkv], ckvMTmpBuf, headSizeCkv);
 
         ckvKrOutQueue_.EnQue(outputLocal);
