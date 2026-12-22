@@ -1,7 +1,7 @@
 """Ascend950 engram gate forward, compiled from TileLang at call time."""
 
 from flashinfer.operators.author_api import DimRange, PythonKernel, Support, TileLangImplementation
-from flashinfer.operators.models.deepseek.engram_gate_fwd.operator import HEAD_CHUNKS, HIDDEN_MULTIPLE, OPERATOR
+from flashinfer.operators.models.deepseek_v4_1.engram_gate_fwd.operator import HEAD_CHUNKS, HIDDEN_MULTIPLE, OPERATOR
 from flashinfer.runtime import CapabilityCase, FeatureConstraint
 
 from .runner import TileLangEngramGateRunner

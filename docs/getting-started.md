@@ -33,7 +33,7 @@ Torch 与 torch-npu 分别来自 `https://download.pytorch.org/whl/cpu` 和 `htt
 
 1. `pyproject.toml` 中对应 extra 的版本
 2. 本页的版本表
-3. 运行期缺包报错：`flashinfer/tilelang/models/deepseek/engram_gate_fwd/runner.py` 含版本号，`flashinfer/catlass_dsl/attention/single_prefill_catlass/runner.py` 含包名
+3. 运行期缺包报错：`flashinfer/tilelang/models/deepseek_v4_1/engram_gate_fwd/runner.py` 含版本号，`flashinfer/catlass_dsl/attention/single_prefill_catlass/runner.py` 含包名
 4. 包名发生变化时，还包括 `README.md`、[支持矩阵](backends/overview.md) 与[新增算子](development/adding-an-operator.md)中引用该包的位置
 
 几点约束：
@@ -42,7 +42,7 @@ Torch 与 torch-npu 分别来自 `https://download.pytorch.org/whl/cpu` 和 `htt
 - `3rdparty/catlass` 的 C++ 版本由 `flashinfer/jit/recipe.py` 的 `CATLASS_REVISION` 单独固定，与 Python 包 `ascend-catlass` 相互独立（当前同为 v2.3.0）。submodule 指针与 `CATLASS_REVISION` 必须同时修改，否则报 `dependency catlass revision mismatch`；修改后须重跑 `python -B -m flashinfer.aot --freeze --all`，否则 `load_contract` 校验摘要不一致。
 - `tilelang` 的编译缓存按版本分目录（`~/.tilelang/cache/<版本>/`），升级后不会命中旧版本产物，无需手工清理。
 
-`tilelang` 与 `catlass_dsl` 均在调用时编译，依赖版本直接决定生成代码能否编译通过，**升级后须在目标 SoC 真机上重跑该后端的数值验收**；流水线不执行 pytest。验收入口为 `tests/operators/models/deepseek/test_engram_gate_fwd.py`（tilelang）、`tests/operators/test_single_prefill_catlass_dsl.py` 与 `tests/operators/models/deepseek_v4_1/test_compressor.py`（catlass_dsl）。
+`tilelang` 与 `catlass_dsl` 均在调用时编译，依赖版本直接决定生成代码能否编译通过，**升级后须在目标 SoC 真机上重跑该后端的数值验收**；流水线不执行 pytest。验收入口为 `tests/operators/models/deepseek_v4_1/test_engram_gate_fwd.py`（tilelang）、`tests/operators/test_single_prefill_catlass_dsl.py` 与 `tests/operators/models/deepseek_v4_1/test_compressor.py`（catlass_dsl）。
 
 先加载本机 CANN 环境，再使用装有依赖的解释器：
 

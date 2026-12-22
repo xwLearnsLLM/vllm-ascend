@@ -19,7 +19,7 @@ Engram 门控前向。逐 token、逐 head 对 hidden state 与其 key 分别做
 ## 函数原型
 
 ```text
-flashinfer.deepseek.engram_gate_fwd(
+flashinfer.deepseek_v4_1.engram_gate_fwd(
     hidden_states,
     kv,
     weight_xk_fused,
@@ -81,7 +81,7 @@ flashinfer.deepseek.engram_gate_fwd(
 ## 调用示例
 
 ```python
-output, dot, gate_score, rstd_x, rstd_kv = flashinfer.deepseek.engram_gate_fwd(
+output, dot, gate_score, rstd_x, rstd_kv = flashinfer.deepseek_v4_1.engram_gate_fwd(
     hidden_states, kv, weight_xk_fused, 1e-6, 1e-4,
     weight_value=weight_value, save_for_backward=True, backend="tilelang",
 )
@@ -93,13 +93,13 @@ output, dot, gate_score, rstd_x, rstd_kv = flashinfer.deepseek.engram_gate_fwd(
 | --- | --- | --- |
 | `tilelang/deepseek/engram_gate_fwd/Ascend950` | jit | 不可用 |
 
-设备 kernel 在 [`flashinfer/tilelang/models/deepseek/engram_gate_fwd/kernels.py`](../../../../flashinfer/tilelang/models/deepseek/engram_gate_fwd/kernels.py)，移植自 deepseek-ai/TileKernels（MIT，Copyright (c) 2026 DeepSeek）。上游从 `tile_kernels.config` 读的两个值在本仓是 runner 从设备属性取的参数，因此不依赖该包。
+设备 kernel 在 [`flashinfer/tilelang/models/deepseek_v4_1/engram_gate_fwd/kernels.py`](../../../../flashinfer/tilelang/models/deepseek_v4_1/engram_gate_fwd/kernels.py)，移植自 deepseek-ai/TileKernels（MIT，Copyright (c) 2026 DeepSeek）。runner 从设备属性读取向量核数，不依赖 `tile_kernels` 包。
 
 依赖可选的 `tilelang`（`pyproject.toml` 的 `tilelang` extra）；`FLASHINFER_NPU_JIT_DISABLE=1` 时该实现不可用。runner 按全部特化参数缓存已编译 kernel，`eps` 与 `clamp_value` 也在键内：它们被编进生成代码。
 
 ## 数值验证
 
-样例与容差在 [`cases.py`](../../../../flashinfer/operators/models/deepseek/engram_gate_fwd/cases.py)，脚本是 [`test_engram_gate_fwd.py`](../../../../tests/operators/models/deepseek/test_engram_gate_fwd.py)。
+样例与容差在 [`cases.py`](../../../../flashinfer/operators/models/deepseek_v4_1/engram_gate_fwd/cases.py)，脚本是 [`test_engram_gate_fwd.py`](../../../../tests/operators/models/deepseek/test_engram_gate_fwd.py)。
 
 | 输出 | atol | rtol |
 | --- | --- | --- |

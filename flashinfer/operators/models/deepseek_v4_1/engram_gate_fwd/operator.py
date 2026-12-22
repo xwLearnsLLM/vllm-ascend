@@ -19,7 +19,7 @@ import math
 from flashinfer.operators import Invocation, OperatorDefinition, OutputSpec
 from flashinfer.runtime import InferenceSpec
 
-OP = "deepseek.engram_gate_fwd"
+OP = "deepseek_v4_1.engram_gate_fwd"
 INPUT_NAMES = ("hidden_states", "kv", "weight_xk_fused", "weight_value", "image_token_mask")
 ATTRIBUTE_NAMES = ("eps", "clamp_value", "save_for_backward")
 
@@ -107,8 +107,8 @@ def infer(arguments, layouts):
 
 OPERATOR = OperatorDefinition(
     name="engram_gate_fwd",
-    domain="deepseek",
-    model="deepseek",
+    domain="deepseek_v4_1",
+    model="deepseek_v4_1",
     op=OP,
     schema=(
         "(Tensor hidden_states, Tensor kv, Tensor weight_xk_fused, float eps, float clamp_value, *, "

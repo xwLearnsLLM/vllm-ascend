@@ -76,13 +76,13 @@ CANN runner 调用已有原生 API；reference 按相同后端声明协议提供
 
 | 交付件 | 文件 | 说明 |
 | --- | --- | --- |
-| kernel 代码 | [`flashinfer/tilelang/models/deepseek/engram_gate_fwd/kernels.py`](../../flashinfer/tilelang/models/deepseek/engram_gate_fwd/kernels.py) | `@tilelang.jit` 装饰的工厂返回 `@T.prim_func`，`from tilelang.ascend import language as T` 与 `language.simd as S`。没有 `csrc/` 源码、没有 OpDef、没有 CMake |
-| 接口注册 | 同目录 [`implementation.py`](../../flashinfer/tilelang/models/deepseek/engram_gate_fwd/implementation.py) 的 `IMPLEMENTATION` | `TileLangImplementation`，填 `kernel_id`、`target_soc`、`Support`、`source=PythonKernel(language="tilelang")`、`runner_factory` |
-| 接口注册 | 同目录 [`runner.py`](../../flashinfer/tilelang/models/deepseek/engram_gate_fwd/runner.py) | 必需：拒绝 JIT 被禁的场景、给出缺依赖时的明确报错、从设备属性取 vector core 数，并按全部特化参数缓存已编译 kernel |
-| 接口注册 | 逻辑 op 的 [`operator.py`](../../flashinfer/operators/models/deepseek/engram_gate_fwd/operator.py) | 新语义才新增：`schema`、`output_names`、`tensor_shapes`、`infer` |
-| 测试脚本 | 逻辑 op 目录的 [`cases.py`](../../flashinfer/operators/models/deepseek/engram_gate_fwd/cases.py) | 必需，与 Ascend C 同一份协议 |
+| kernel 代码 | [`flashinfer/tilelang/models/deepseek_v4_1/engram_gate_fwd/kernels.py`](../../flashinfer/tilelang/models/deepseek_v4_1/engram_gate_fwd/kernels.py) | `@tilelang.jit` 装饰的工厂返回 `@T.prim_func`，`from tilelang.ascend import language as T` 与 `language.simd as S`。没有 `csrc/` 源码、没有 OpDef、没有 CMake |
+| 接口注册 | 同目录 [`implementation.py`](../../flashinfer/tilelang/models/deepseek_v4_1/engram_gate_fwd/implementation.py) 的 `IMPLEMENTATION` | `TileLangImplementation`，填 `kernel_id`、`target_soc`、`Support`、`source=PythonKernel(language="tilelang")`、`runner_factory` |
+| 接口注册 | 同目录 [`runner.py`](../../flashinfer/tilelang/models/deepseek_v4_1/engram_gate_fwd/runner.py) | 必需：拒绝 JIT 被禁的场景、给出缺依赖时的明确报错、从设备属性取 vector core 数，并按全部特化参数缓存已编译 kernel |
+| 接口注册 | 逻辑 op 的 [`operator.py`](../../flashinfer/operators/models/deepseek_v4_1/engram_gate_fwd/operator.py) | 新语义才新增：`schema`、`output_names`、`tensor_shapes`、`infer` |
+| 测试脚本 | 逻辑 op 目录的 [`cases.py`](../../flashinfer/operators/models/deepseek_v4_1/engram_gate_fwd/cases.py) | 必需，与 Ascend C 同一份协议 |
 | 测试脚本 | [`tests/operators/models/deepseek/test_engram_gate_fwd.py`](../../tests/operators/models/deepseek/test_engram_gate_fwd.py) | 必需。不取 `aot_runtime`：该 fixture 会设 `FLASHINFER_NPU_JIT_DISABLE=1`，使调用时编译的后端不可用。用 `public_cases(OP, backend="tilelang")` 展开，并在调用上钉住 backend |
-| 算子文档 | [`docs/operators/models/deepseek/engram_gate_fwd.md`](../operators/models/deepseek/engram_gate_fwd.md) | 必需：一算子一页 |
+| 算子文档 | [`docs/operators/models/deepseek_v4_1/engram_gate_fwd.md`](../operators/models/deepseek_v4_1/engram_gate_fwd.md) | 必需：一算子一页 |
 | 算子文档 | [`docs/operators/README.md`](../operators/README.md) 与 [`docs/backends/overview.md`](../backends/overview.md) | 索引与逐 `op × backend × dtype × SoC` 各加一行 |
 
 发现方式同上，目录名 `tilelang` 即 `Backend.TILELANG` 的值。该后端依赖可选的 `tilelang`（`pyproject.toml` 的 `tilelang` extra，`tilelang.ascend` 方言随上游 wheel 提供），且 `FLASHINFER_NPU_JIT_DISABLE=1` 时不可用。

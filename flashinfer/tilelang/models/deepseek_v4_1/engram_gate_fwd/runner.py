@@ -4,12 +4,6 @@ from threading import Lock
 
 from flashinfer import config
 
-# Upstream reads this from ``tile_kernels.config.get_max_ub_per_vector_core``:
-# the unified buffer available to one vector core when SIMT is not in use. It
-# is a property of the Ascend vector core, not of one chip revision, and it
-# only feeds the kernel's own stage-count arithmetic.
-UB_BYTES_WITHOUT_SIMT = 248 * 1024
-
 
 class TileLangEngramGateRunner:
     """One compiled kernel per specialisation, kept for the process lifetime.
@@ -55,7 +49,7 @@ class TileLangEngramGateRunner:
                 "the TileLang backend requires tilelang==0.1.16; install the 'tilelang' extra"
             ) from error
 
-        from .kernels import get_engram_gate_fwd_kernel
+        from .kernels import get_engram_gate_fwd_kernel_asc
 
         tokens, hc_mult, hidden_size = (int(d) for d in hidden_states.shape)
         if tokens == 0:
@@ -64,7 +58,10 @@ class TileLangEngramGateRunner:
         # ``out=hidden_states`` is how a caller asks for upstream's in-place
         # mode. It is only legal without the backward statistics, which read
         # the hidden states the in-place write destroys.
-        inplace = not save_for_backward and output.data_ptr() == hidden_states.data_ptr()
+        aliases_input = output.data_ptr() == hidden_states.data_ptr()
+        if aliases_input and save_for_backward:
+            raise ValueError("in-place output is incompatible with save_for_backward=True")
+        inplace = aliases_input
 
         properties = torch.npu.get_device_properties(hidden_states.device)
         # Upstream derives this as cube cores x 2; torch_npu reports the vector
@@ -72,6 +69,20 @@ class TileLangEngramGateRunner:
         num_vec_cores = properties.vector_core_num
         x_dtype = T.dtype(hidden_states.dtype)
         wv_dtype = T.dtype(weight_value.dtype) if weight_value is not None else T.bfloat16
+        inference_l2_cache_ctrl = (
+            "NORMAL_LV"
+            if (
+                hidden_size == 5120
+                and hidden_states.dtype == torch.bfloat16
+                and not save_for_backward
+                and weight_value is None
+                and not inplace
+                and num_vec_cores == 56
+                and tokens in (6, 96, 132, 192, 288, 384)
+                and (image_token_mask is None or tokens == 384)
+            )
+            else "NOTALLOC_KEEP"
+        )
 
         key = (
             hidden_size,
@@ -85,13 +96,14 @@ class TileLangEngramGateRunner:
             wv_dtype,
             inplace,
             num_vec_cores,
+            inference_l2_cache_ctrl,
         )
         kernel = self._compiled.get(key)
         if kernel is None:
             with self._lock:
                 kernel = self._compiled.get(key)
                 if kernel is None:
-                    kernel = self._compiled[key] = get_engram_gate_fwd_kernel(
+                    kernel = self._compiled[key] = get_engram_gate_fwd_kernel_asc(
                         hidden_size,
                         float(eps),
                         hidden_size**-0.5,
@@ -104,7 +116,7 @@ class TileLangEngramGateRunner:
                         wv_dtype,
                         inplace,
                         num_vec_cores,
-                        UB_BYTES_WITHOUT_SIMT,
+                        inference_l2_cache_ctrl,
                     )
 
         # Disabled statistics are passed as None, not as the empty tensors the
