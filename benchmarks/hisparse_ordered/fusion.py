@@ -411,3 +411,68 @@ def flags(kernel):
         """freeSlots = ~(uint32_t(work[PROTECTED + ix] | work[PREVIOUS + ix]) | CandidateMask(work, ix));""",
     )
     path.write_text(s)
+
+
+def wide(kernel):
+    path = kernel / "qlih_plan.h"
+    s = path.read_text()
+    s = once(
+        s,
+        "__simt_callee__ inline int IndexMisses(",
+        """// Above four source words per lane, reduce the UB traffic of the
+// four-route union. Keep the grouped, non-atomic scan for shorter rows.
+__simt_callee__ inline bool SharedUnion(int q, int words)
+{
+    return q == MAX_ROUTES && words > 4 * LANES;
+}
+
+__simt_callee__ inline int IndexMisses(""",
+    )
+    a = s.index("    for (int j = first; j < limit; j += stride) {")
+    b = s.index("    asc_syncthreads();", a)
+    s = (
+        s[:a]
+        + """    const bool shared = work[CONFIG + 11] && SharedUnion(q, words);
+    if (shared) {
+        for (int j = first; j < limit; j += stride) Mark(bits, raw[j]);
+    } else {
+"""
+        + "".join("    " + line for line in s[a:b].splitlines(keepends=True))
+        + """    }
+"""
+        + s[b:]
+    )
+    a = s.index("    for (int i = begin; i < end; ++i) {")
+    b = s.index("    int pos = PlanPrefix(work, size", a)
+    s = (
+        s[:a]
+        + """    if (shared) {
+        for (int i = begin; i < end; ++i) size += __popc(masks[i]);
+    } else {
+"""
+        + "".join("    " + line for line in s[a:b].splitlines(keepends=True))
+        + """    }
+"""
+        + s[b:]
+    )
+    s = once(
+        s,
+        "    // Clear the four route bitsets while other AIVs still merge TopK.",
+        "    // Clear the live union bitsets while other AIVs still merge TopK.",
+    )
+    s = once(
+        s,
+        """    for (int j = i; j < words; j += LANES) {
+        work[TEMP + CAP + j] = work[TEMP + CAP + UNION_WORDS + j] = 0;
+        work[CAP / 2 + j] = work[CAP / 2 + UNION_WORDS + j] = 0;
+    }""",
+        """    if (SharedUnion(work[CONFIG + 2], words)) {
+        for (int j = i; j < words; j += LANES) work[TEMP + CAP + j] = 0;
+    } else {
+        for (int j = i; j < words; j += LANES) {
+            work[TEMP + CAP + j] = work[TEMP + CAP + UNION_WORDS + j] = 0;
+            work[CAP / 2 + j] = work[CAP / 2 + UNION_WORDS + j] = 0;
+        }
+    }""",
+    )
+    path.write_text(s)
