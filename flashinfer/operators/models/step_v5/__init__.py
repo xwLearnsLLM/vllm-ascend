@@ -1,1 +1,1 @@
-"""Step5 model operators."""
+"""Step V5 logical operator definitions."""

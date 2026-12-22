@@ -85,6 +85,7 @@
 | --- | --- | --- |
 | [`index_region_score`](models/step_v5/index_region_score.md) | A5 | 分页历史 region 加权评分、TopK 选择与当前 region 追加 |
 | [`swa_prolog`](models/step_v5/swa_prolog.md) | A5 | Step5 BF16 稠密投影、Q/K RMSNorm 与 RoPE，原地写入 FP8 分页 KV 缓存 |
+| [`gbsa_prolog`](models/step_v5/gbsa_prolog.md) | A5 | Step5 稀疏层投影、归一化与 RoPE，原地写入 FP8 分页 KV 和 verify 摘要 |
 
 ### LongCat
 
