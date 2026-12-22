@@ -55,7 +55,7 @@ jobs:
         if: ${{ inputs.wheel_path == '' }}
         uses: checkout
         with:
-          ref: refs/merge-requests/${{ inputs.pr_id }}/head
+          ref: refs/merge-requests/${{ inputs.pr_id }}/merge
           fetch-depth: 1
           allow-unsafe-pr-checkout: true
       - name: init catlass submodule
@@ -82,7 +82,19 @@ jobs:
           FLASHINFER_NPU_BUILD_JOBS: ${{ inputs.build_jobs }}
         run: |
           set -e
-          source .gitcode/scripts/setup_cann_env.sh
+          script=.gitcode/scripts/setup_cann_env.sh
+          if [ -f "$script" ]; then
+            source "$script"
+          else
+            echo "$script not found, fetching from origin/master"
+            git fetch --depth=1 origin master
+            tmp_script=$(mktemp)
+            trap 'rm -f "$tmp_script"' EXIT
+            git show "FETCH_HEAD:$script" > "$tmp_script"
+            source "$tmp_script"
+            rm -f "$tmp_script"
+            trap - EXIT
+          fi
           if [ -n "$WHEEL_PATH" ]; then
             FLASHINFER_BUILD_DATE=$(TZ=Asia/Shanghai date +%Y%m%d)
             export FLASHINFER_BUILD_DATE
