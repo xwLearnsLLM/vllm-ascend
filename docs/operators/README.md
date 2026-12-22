@@ -92,6 +92,12 @@
 | [`mla_prolog_950`](models/deepseek_v4_1/mla_prolog_950.md) | A5 | DS4.1 定制的 MXFP8 MLA 前处理，单 MIX kernel 完成 QA/KV 投影、RMSNorm、QR 动态量化、QB 投影、尾部 RoPE 与分页 KV cache 写回 |
 | [`compressor`](models/deepseek_v4_1/compressor.md) | A5 | KV 压缩器：逐通道 softmax 池化加整行 RMSNorm，含线性/环回 state cache 原地更新 |
 
+### GLM V5
+
+| 算子 | SoC | 说明 |
+| --- | --- | --- |
+| [`lightning_indexer`](models/glm_v5/lightning_indexer.md) | A5 | 稀疏注意力全可见 / 右对齐因果 TopK 索引打分 |
+
 ## GEMM
 
 | 算子 | SoC | 说明 |
