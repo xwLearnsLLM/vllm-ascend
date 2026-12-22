@@ -56,27 +56,54 @@ def warp(kernel):
     )
 
 
+def fuse(kernel):
+    path = kernel / "qlih_plan.h"
+    text = path.read_text()
+    # Dedicated preparation only. The low 16K scratch slots are free
+    # until PreparePlan clears the four per-route union bitmaps.
+    i = text.index("    int pages = 0, offloaded = 0;")
+    text = (
+        text[:i]
+        + """    auto firstBySlot = reinterpret_cast<__ubuf__ uint32_t *>(work);
+    if (cfg[11]) {
+        for (int j = tid; j < words * WARP; j += LANES) firstBySlot[j] = 1024;
+    }
+"""
+        + text[i:]
+    )
+    at = text.index("    asc_syncthreads();", i) + len("    asc_syncthreads();")
+    text = (
+        text[:at]
+        + """
+    // Reuse the block-count reduction barrier for duplicate removal.
+    // The caller synchronizes before testing the first occurrence.
+    if (cfg[11] && meta[4] > 0 && meta[4] <= 1024) {
+        for (int j = tid; j < meta[4]; j += LANES) {
+            int slot = work[CANDIDATES + j];
+            if (slot >= 0 && slot < words * WARP) asc_atomic_min(firstBySlot + slot, uint32_t(j));
+        }
+    }"""
+        + text[at:]
+    )
+    i = text.index("        for (int j = i; j < c; j += LANES) first[j] = 1024;")
+    j = text.index("        for (int j = i; j < n; j += LANES)", i)
+    j = text.index("        for (int j = i; j < n; j += LANES)", j + 1)
+    path.write_text(text[:i] + text[j:])
+
+
 def slots(kernel, mode):
     path = kernel / "qlih_rows.h"
     text = path.read_text()
     anchor = "    auto seen = reinterpret_cast<__ubuf__ uint8_t *>(keys);"
     assert text.count(anchor) == 1
-    if mode == "unroll":
-        text = text.replace(
-            "    for (int i = tid; i < TOPK; i += LANES) {",
-            "    #pragma unroll\n    for (int i = tid; i < TOPK; i += LANES) {",
-            1,
-        )
-    else:
+    if mode != "unroll":
         load = "L2Load(pool + (id < 0 ? 0 : id))" if mode == "issue" else "pool[id < 0 ? 0 : id]"
         text = text.replace(
             anchor,
             anchor
             + """
-    // Every lane owns four independent logical IDs. Issue the reads
-    // before clearing hit flags. Ignore speculative values for resident
-    // pages and padding, and never read the map on initial fill.
-    static_assert(TOPK == LANES * 4);
+    // Read four independent logical IDs before clearing hit flags.
+    // Discard the speculative slot on a resident or padding token.
     int lookup[4];
     if constexpr (!Packed) {
         if (!first) {
@@ -90,10 +117,13 @@ def slots(kernel, mode):
         }
     }""",
         )
-        text = text.replace(
-            "    for (int i = tid; i < TOPK; i += LANES) {",
-            "    #pragma unroll\n    for (int i = tid; i < TOPK; i += LANES) {",
-            1,
-        )
-        text = text.replace("slot = first ? EMPTY : L2Load(pool + id);", "slot = first ? EMPTY : lookup[i / LANES];")
+        text = text.replace("slot = first ? EMPTY : L2Load(pool + id);", "slot = first ? EMPTY : lookup[j];")
+    text = text.replace(
+        "    for (int i = tid; i < TOPK; i += LANES) {",
+        """    static_assert(TOPK == LANES * 4);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int i = tid + j * LANES;""",
+        1,
+    )
     path.write_text(text)

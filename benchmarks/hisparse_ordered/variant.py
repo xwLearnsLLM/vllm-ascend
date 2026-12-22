@@ -524,6 +524,7 @@ def main():
     parser.add_argument("--late", action="store_true")
     parser.add_argument("--warp", action="store_true")
     parser.add_argument("--slots", choices=("unroll", "issue", "normal"))
+    parser.add_argument("--fuse", action="store_true")
     args = parser.parse_args()
     if args.kernel.resolve() == SOURCE.resolve():
         parser.error("Pass a staged op_kernel directory")
@@ -543,6 +544,8 @@ def main():
         post.late(args.kernel)
     if args.warp:
         post.warp(args.kernel)
+    if args.fuse:
+        post.fuse(args.kernel)
     if args.slots:
         post.slots(args.kernel, args.slots)
     if args.diagnostic:
