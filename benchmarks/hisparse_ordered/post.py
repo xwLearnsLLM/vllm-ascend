@@ -190,3 +190,77 @@ def two_piece(kernel):
     block = block.replace("arena_[SLOT_MAP]", "arena_[offset]")
     assert "ProcessSinglePass<true, true>" in text and "uint32_t shardTokens = 0" in block
     path.write_text(text[:i] + block + text[j:])
+
+
+def stream(kernel):
+    path = kernel / "hisparse_fused_quant_lightning_indexer_hit.cpp"
+    text = path.read_text().replace(
+        "        sink.packed = CanPackSlots(r, parts);",
+        """        sink.packed = CanPackSlots(r, parts);
+        sink.stream = !sink.packed && !r.first && r.q == MAX_ROUTES && t.indexHeads == 32 &&
+            t.bitmapWords <= PACKED_SLOTS / WARP && r.a > 33024 && r.a <= SOURCE_MASK + 1U &&
+            sink.pages * t.kvBlockSize <= t.sourceCapacity;""",
+    )
+    path.write_text(text)
+    path = kernel / "qlih_classify.h"
+    text = path.read_text().replace("    bool packed;", "    bool packed, stream;")
+    text = text.replace(
+        "struct HitSink {",
+        """__simd_vf__ inline void TagTile(__ubuf__ uint32_t *ids, __ubuf__ uint32_t *pool,
+                                    uint32_t base, uint32_t count)
+{
+    using namespace AscendC::MicroAPI;
+    auto all = CreateMask<uint32_t, MaskPattern::ALL>();
+    RegTensor<uint32_t> origin, miss, invalid, zero;
+    Duplicate(origin, base);
+    Duplicate(miss, SLOT_MISS);
+    Duplicate(invalid, SLOT_INVALID);
+    Duplicate(zero, 0U);
+    for (uint16_t i = 0; i < TOPK / VECTOR_U32_LANES; ++i) {
+        RegTensor<uint32_t> id, index, slot, tag;
+        MaskReg valid, found, missing;
+        LoadAlign<uint32_t>(id, ids + i * VECTOR_U32_LANES);
+        Sub(index, id, origin, all);
+        Compares<uint32_t, AscendC::CMPMODE::LT>(valid, index, count, all);
+        Select(index, index, zero, valid);
+        Gather(slot, pool, index, valid);
+        Compares<uint32_t, AscendC::CMPMODE::LT>(found, slot, PACKED_SLOTS, valid);
+        Compares<uint32_t, AscendC::CMPMODE::EQ>(missing, slot, static_cast<uint32_t>(EMPTY), valid);
+        Select(tag, miss, invalid, missing);
+        Select(tag, slot, tag, found);
+        ShiftLefts(tag, tag, static_cast<int16_t>(SLOT_SHIFT), all);
+        Add(id, id, tag, all);
+        StoreAlign<uint32_t>(ids + i * VECTOR_U32_LANES, id, valid);
+    }
+}
+
+struct HitSink {""",
+    )
+    text = text.replace(
+        "        auto out = src + row * TOPK;",
+        """        auto out = src + row * TOPK;
+        auto tagged = arena[UB_BYTES - TOPK * sizeof(int32_t)].ReinterpretCast<int32_t>();
+        if (stream) {
+            // The final TopK ends below 208 KiB. Keep the 72 KiB QK
+            // prefix unchanged across the contiguous map transfers.
+            AscendC::DataCopy(tagged, ids, TOPK);
+            AscendC::GlobalTensor<int32_t> map;
+            map.SetGlobalBuffer(const_cast<__gm__ int *>(pool));
+            auto tile = arena[72U * 1024U].ReinterpretCast<int32_t>();
+            const uint32_t total = pages * kvBlock;
+            for (uint32_t firstId = 0; firstId < total; firstId += 32768U) {
+                const uint32_t n = total - firstId < 32768U ? total - firstId : 32768U;
+                SyncLocalPipe<AscendC::HardEvent::V_MTE2>(AscendC::HardEvent::V_MTE2);
+                AscendC::DataCopy(tile, map[firstId], n);
+                SyncLocalPipe<AscendC::HardEvent::MTE2_V>(AscendC::HardEvent::MTE2_V);
+                TagTile((__ubuf__ uint32_t *)tagged.GetPhyAddr(), (__ubuf__ uint32_t *)tile.GetPhyAddr(), firstId, n);
+            }
+            AscendC::PipeBarrier<PIPE_V>();
+        }""",
+    )
+    text = text.replace(
+        "        if (packed) LaunchClassify",
+        """        if (stream) LaunchClassify<true>(work, tagged, row);
+        else if (packed) LaunchClassify""",
+    )
+    path.write_text(text)
