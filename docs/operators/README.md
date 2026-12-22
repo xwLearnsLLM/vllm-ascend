@@ -111,6 +111,7 @@
 | 算子 | SoC | 说明 |
 | --- | --- | --- |
 | [`lightning_indexer`](models/glm_v5/lightning_indexer.md) | A5 | 稀疏注意力全可见 / 右对齐因果 TopK 索引打分 |
+| [`sparse_flash_mla_csa`](models/glm_v5/sparse_flash_mla_csa.md) | A5 | 双 KV 稀疏 MLA 与独立 RoPE，支持 BSND 和 TND |
 
 ## GEMM
 
