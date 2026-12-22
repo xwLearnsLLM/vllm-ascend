@@ -32,6 +32,17 @@ def schema_arguments(schema):
     return tuple(declarations), result
 
 
+def torch_attribute(name, model=""):
+    """Name a generated declaration takes under ``torch.ops.flashinfer``.
+
+    Two models may own an operator of the same name, and ``name`` alone cannot
+    tell the two apart. The model already separates them in the public Python
+    namespace, so it separates them here the same way. An operator that no
+    model owns keeps its bare name; a handwritten declaration names itself.
+    """
+    return model + "_" + name if model else name
+
+
 def signature(declarations):
     return inspect.Signature(
         inspect.Parameter(
@@ -116,6 +127,11 @@ class OperatorDefinition:
             signature(declarations)
 
     @property
+    def torch_name(self):
+        """``flashinfer::`` name of this operator's generated declarations."""
+        return "flashinfer::" + torch_attribute(self.name, self.model)
+
+    @property
     def package_parent(self):
         """Dotted parent package of this operator inside any tree that carries it."""
         return "models." + self.model if self.model else self.domain
@@ -191,5 +207,5 @@ class OperatorDefinition:
     def metadata(self, *args, check_layouts=False, **kwargs):
         from .runtime import metadata
 
-        tensors, invocation = metadata(self.name, self.bind(*args, **kwargs), check_layouts=check_layouts)
+        tensors, invocation = metadata(self.op, self.bind(*args, **kwargs), check_layouts=check_layouts)
         return tensors, invocation.attributes, invocation.inference

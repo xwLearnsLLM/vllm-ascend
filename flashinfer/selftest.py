@@ -132,7 +132,7 @@ def _check_kernel(descriptor) -> SelftestResult:
             if operator is not None:
 
                 def run_case(torch, selected):
-                    return selftest_case(torch, operator.name, kernel_id=selected)
+                    return selftest_case(torch, operator.op, kernel_id=selected)
 
                 case = run_case
         if case is None:

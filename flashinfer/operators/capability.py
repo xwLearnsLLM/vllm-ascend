@@ -12,9 +12,9 @@ def direct_operator_binding(operator, capability, backend, kernel_id):
         # schemas and write aliases that will be registered with Torch.
         declarations = tuple(operator.torch_declarations())
         names = tuple(d.name for d in declarations)
-        candidates = {"flashinfer::" + operator.name}
-        if operator.model:
-            candidates.add("flashinfer::" + operator.model + "_" + operator.name)
+        # A handwritten facade may keep the bare name or carry its model,
+        # the way a generated declaration always does.
+        candidates = {"flashinfer::" + operator.name, operator.torch_name}
         direct_names = candidates.intersection(names)
         name = next(iter(direct_names)) if len(direct_names) == 1 else None
         if len(set(names)) != len(names) or name is None or set(names) - {name, name + "_out"}:

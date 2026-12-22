@@ -23,9 +23,11 @@ def test_torch_op_registration_and_requirement_names():
     from flashinfer.aclnn._ops import ensure_registered
 
     ensure_registered()
-    assert hasattr(torch.ops.flashinfer, "indexer_prolog")
-    assert hasattr(torch.ops.flashinfer, "indexer_prolog_out")
-    schema = str(torch.ops.flashinfer.indexer_prolog.default._schema)
+    # A model-owned operator registers under its model, never bare.
+    assert not hasattr(torch.ops.flashinfer, "indexer_prolog")
+    assert hasattr(torch.ops.flashinfer, "kimi_v3_1_indexer_prolog")
+    assert hasattr(torch.ops.flashinfer, "kimi_v3_1_indexer_prolog_out")
+    schema = str(torch.ops.flashinfer.kimi_v3_1_indexer_prolog.default._schema)
     for name in (
         "hidden_states",
         "wk_weights",

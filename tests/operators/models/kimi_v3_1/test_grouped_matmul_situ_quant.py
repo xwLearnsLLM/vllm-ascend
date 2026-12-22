@@ -121,7 +121,7 @@ def test_torch_meta():
     with pytest.raises(TypeError, match="group_list_type"):
         flashinfer.kimi_v3_1.grouped_matmul_situ_quant(*args, out=(output, scale))
     with pytest.raises(ValueError, match="weight_scale"):
-        torch.ops.flashinfer.grouped_matmul_situ_quant(*args[:2], args[3], *args[3:], 1)
+        torch.ops.flashinfer.kimi_v3_1_grouped_matmul_situ_quant(*args[:2], args[3], *args[3:], 1)
     for name in ("beta", "linear_beta"):
         with pytest.raises(TypeError, match=name):
             flashinfer.kimi_v3_1.grouped_matmul_situ_quant(*args, 1, **{name: 1.0})

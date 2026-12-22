@@ -14,7 +14,7 @@ from flashinfer.runtime import (
 )
 from flashinfer.runtime.runner import resolve_operator_runner, selection_options
 from .catalog import definition
-from .definition import Invocation
+from .definition import Invocation, torch_attribute
 
 
 def allocate_output(specification):
@@ -179,6 +179,10 @@ def public_function(name):
         module, attribute = operator.public_entry.split(":", 1)
         return getattr(importlib.import_module(module), attribute)
     name = record["name"]
+    # A model-owned operator registers under its model, so the facade reaches
+    # neither its registration nor its declaration by the public Python name.
+    op = record["op"]
+    registered = torch_attribute(name, record["model"])
     # Building the facade reads only generated metadata. Authoring can repair
     # stale source digests; every execution still validates its installed hooks.
     public_signature = python_signature(
@@ -199,15 +203,15 @@ def public_function(name):
         ensure_registered()
         if out is None:
             if not any(isinstance(v, torch.Tensor) for v in arguments.values()):
-                _, invocation = metadata(name, arguments, check_layouts=True)
+                _, invocation = metadata(op, arguments, check_layouts=True)
                 outputs = tuple(allocate_output(spec) for spec in invocation.outputs)
-                getattr(torch.ops.flashinfer, name + "_out")(**arguments, **dict(zip(output_names, outputs)))
+                getattr(torch.ops.flashinfer, registered + "_out")(**arguments, **dict(zip(output_names, outputs)))
                 return outputs[0] if len(outputs) == 1 else outputs
-            return getattr(torch.ops.flashinfer, name)(**arguments)
+            return getattr(torch.ops.flashinfer, registered)(**arguments)
         outputs = (out,) if len(output_names) == 1 and isinstance(out, torch.Tensor) else out
         if not isinstance(outputs, (tuple, list)) or len(outputs) != len(output_names):
             raise ValueError("out must supply every declared output Tensor")
-        getattr(torch.ops.flashinfer, name + "_out")(**arguments, **dict(zip(output_names, outputs)))
+        getattr(torch.ops.flashinfer, registered + "_out")(**arguments, **dict(zip(output_names, outputs)))
         return outputs[0] if len(outputs) == 1 else tuple(outputs)
 
     call.__name__ = name
@@ -238,7 +242,7 @@ def torch_declarations():
         for out in (False, True):
             schema, binding = operator.torch_schema(out=out)
 
-            def wrapper(implementation, name=operator.name, binding=binding, outputs=operator.output_names, out=out):
+            def wrapper(implementation, name=operator.op, binding=binding, outputs=operator.output_names, out=out):
                 def invoke(*args, **kwargs):
                     bound = binding.bind(*args, **kwargs)
                     bound.apply_defaults()
@@ -252,7 +256,7 @@ def torch_declarations():
 
             declarations.append(
                 AscendCOp(
-                    "flashinfer::" + operator.name + ("_out" if out else ""),
+                    operator.torch_name + ("_out" if out else ""),
                     schema,
                     wrapper(execute),
                     wrapper(fake),

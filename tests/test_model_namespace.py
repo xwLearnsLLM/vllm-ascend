@@ -115,6 +115,48 @@ def test_step5_torch_registration_uses_the_model_namespace():
     assert torch.ops.flashinfer.step5_index_region_score.default is not None
 
 
+def test_a_generated_declaration_carries_the_model_that_owns_it():
+    """flashinfer::<op> would collide once two models ship the same operator."""
+    from flashinfer.operators.catalog import definition
+    from flashinfer.operators.runtime import torch_declarations
+
+    names = {d.name for d in torch_declarations()}
+    owned = [r for r in entries() if r["export"] and r["model"]]
+    assert owned, "no model owns a generated declaration"
+    for record in owned:
+        operator = definition(record["op"])
+        assert operator.torch_name == "flashinfer::%s_%s" % (record["model"], record["name"])
+        assert {operator.torch_name, operator.torch_name + "_out"} <= names
+        assert "flashinfer::" + record["name"] not in names
+
+
+def test_two_models_declare_lightning_indexer_side_by_side():
+    """The two takes differ in semantics and schema; only the model separates them."""
+    from flashinfer.operators.runtime import torch_declarations
+
+    declarations = {d.name: d for d in torch_declarations()}
+    glm = declarations["flashinfer::glm_v5_lightning_indexer"]
+    longcat = declarations["flashinfer::longcat_lightning_indexer"]
+    assert glm.schema != longcat.schema
+    assert "flashinfer::lightning_indexer" not in declarations
+
+    torch = pytest.importorskip("torch")
+    from flashinfer.aclnn._ops import ensure_registered
+
+    ensure_registered()
+    assert not hasattr(torch.ops.flashinfer, "lightning_indexer")
+    assert torch.ops.flashinfer.glm_v5_lightning_indexer.default is not None
+    assert torch.ops.flashinfer.longcat_lightning_indexer.default is not None
+
+    # The model qualifies the Torch name only because torch.ops.flashinfer is
+    # one flat table. The call a user writes keeps the model as a namespace.
+    import flashinfer
+
+    assert not hasattr(flashinfer, "glm_v5_lightning_indexer")
+    assert not hasattr(flashinfer.glm_v5, "glm_v5_lightning_indexer")
+    assert flashinfer.glm_v5.lightning_indexer is not flashinfer.longcat.lightning_indexer
+
+
 DECLARATION = """
 from flashinfer.operators import OperatorDefinition
 
