@@ -111,6 +111,9 @@ $$
 
 负值或越界槽位跳过该 token 的写回；未被寻址的 cache 行保持原值。
 
+`kv_cache` 支持页间 padding：当 `stride(0) > B * KV_ROW` 时，逻辑槽位 `u` 的字节偏移为
+`(u // B) * stride(0) + (u % B) * KV_ROW`，页内各行仍按 `KV_ROW` 连续排列。
+
 ### 伪代码
 
 ```text
@@ -165,7 +168,7 @@ def mla_prolog_950(x, descale_x, wqa, wqb, wkv, descale_wqa, descale_wqb, descal
 | `rope_sin` | `[T, 1, 1, Dr]` | float32 | ND | 尾部 RoPE 的 sin 表 |
 | `rope_cos` | `[T, 1, 1, Dr]` | float32 | ND | 尾部 RoPE 的 cos 表 |
 | `cache_index` | `[T]` | int64 | ND | 扁平缓存槽位号；负值和越界值跳过该 token 的缓存写回 |
-| `kv_cache` | `[P, B, 1, KV_ROW]` | float8_e4m3fn | ND | 分页 KV cache；每槽先存 `Hckv` 字节 E4M3FN payload，再存 `Hckv/32` 字节 E8M0 scale 原始字节 |
+| `kv_cache` | `[P, B, 1, KV_ROW]` | float8_e4m3fn | ND | 分页 KV cache；每槽先存 `Hckv` 字节 E4M3FN payload，再存 `Hckv/32` 字节 E8M0 scale 原始字节；页内行连续，页间距可为 padding |
 
 ### 输出
 
@@ -183,7 +186,8 @@ def mla_prolog_950(x, descale_x, wqa, wqb, wkv, descale_wqa, descale_wqb, descal
 
 ## 公共约束与边界
 
-- 输入、输出必须位于同一 NPU；所有张量必须连续且存储偏移为 0。
+- 输入、输出必须位于同一 NPU；除 `kv_cache` 外，所有张量必须连续且存储偏移为 0。
+- `kv_cache` 的页内行必须连续（`stride(1) == KV_ROW`、`stride(3) == 1`），页步长 `stride(0) >= B * KV_ROW` 可大于最小行跨度以容纳页间 padding，并允许非零 `storage_offset` 以支持共享 KV 池的多层切片。
 - `T`、`P`、`B` 为正整数；`cache_index` 中负值和越界值跳过该 token 的写回。
 - `kv_cache` 不得与任何只读输入共享存储；使用同一缓存槽位的跨流调用由调用方排序。
 - 4 维张量在 TorchNPU 上默认标注为 NCHW（format 0），本算子同时接受该标注与显式 ND；其余维度为 ND。

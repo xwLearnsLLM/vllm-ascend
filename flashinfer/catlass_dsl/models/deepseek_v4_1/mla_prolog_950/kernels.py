@@ -15,7 +15,11 @@ import torch
 import torch_npu
 from catlass.tla.runtime import from_dlpack
 
-from flashinfer.operators.models.deepseek_v4_1.mla_prolog_950.operator import KV_CACHE_ROW_BYTES, valid_kv_cache_shape
+from flashinfer.operators.models.deepseek_v4_1.mla_prolog_950.operator import (
+    KV_CACHE_ROW_BYTES,
+    valid_kv_cache_layout,
+    valid_kv_cache_shape,
+)
 
 from .runner import _submit_raw
 
@@ -401,6 +405,8 @@ def _finish_first_vector_range(
     writing,
     native_qr: tla.Constexpr[bool] = False,
     norm_eps=None,
+    cache_page_size: tla.Constexpr[int] = 0,
+    cache_page_stride: tla.Constexpr[int] = 0,
 ):
     # O(T*(1280+512)). Each task owns a full QR or KV row.
     src_ptr = tla.allocate(1280, tla.BFloat16, tla.AddressSpace.ub, 32)
@@ -485,7 +491,13 @@ def _finish_first_vector_range(
                 loading.unlock(pipe=tla.pipes.VECTOR)
 
                 writing.lock(pipe=tla.pipes.MTE3)
-                out = _ub_row(cache.ptr + slot * tla.Int64(KV_CACHE_ROW_BYTES), KV_CACHE_ROW_BYTES)
+                if tla.const_expr(cache_page_stride > 0):
+                    offset = (slot // tla.Int64(cache_page_size)) * tla.Int64(cache_page_stride) + (
+                        slot % tla.Int64(cache_page_size)
+                    ) * tla.Int64(KV_CACHE_ROW_BYTES)
+                else:
+                    offset = slot * tla.Int64(KV_CACHE_ROW_BYTES)
+                out = _ub_row(cache.ptr + offset, KV_CACHE_ROW_BYTES)
                 tla.copy(out, cache_row)
                 writing.unlock(pipe=tla.pipes.MTE3)
 
@@ -1127,6 +1139,8 @@ def _mla_prolog_950_small(
     cache: tla.Tensor,
     norm_eps: tla.Float32,
     bf16_rope: tla.Constexpr[bool],
+    cache_page_size: tla.Constexpr[int] = 0,
+    cache_page_stride: tla.Constexpr[int] = 0,
 ):
     # Each phase owns the same on-chip workspace after the preceding phase publishes its output.
     bm, bn, bk, sk = 128, 256, 256, 128
@@ -1408,6 +1422,8 @@ def _mla_prolog_950_small(
             loading,
             writing,
             norm_eps=norm_eps,
+            cache_page_size=cache_page_size,
+            cache_page_stride=cache_page_stride,
         )
         _clear_qr_padding(qr8, sqr_output, tokens, worker, writing)
         # Publish the quantized QR before QB. The fixed 96-row schedule gives
@@ -1433,6 +1449,8 @@ def _mla_prolog_950_small(
                 loading,
                 writing,
                 norm_eps=norm_eps,
+                cache_page_size=cache_page_size,
+                cache_page_stride=cache_page_stride,
             )
         elif tla.const_expr(bf16_rope):
             if sub == 0:
@@ -1503,6 +1521,8 @@ def _mla_prolog_950_paired(
     sqr_output: tla.Tensor,
     cache: tla.Tensor,
     norm_eps: tla.Float32,
+    cache_page_size: tla.Constexpr[int] = 0,
+    cache_page_stride: tla.Constexpr[int] = 0,
 ):
     # Each B panel serves one pair of M tiles, with a single tile in the final partial pair.
     bm, bn, bk, sk = 128, 256, 256, 128
@@ -1716,6 +1736,8 @@ def _mla_prolog_950_paired(
             writing,
             True,
             norm_eps=norm_eps,
+            cache_page_size=cache_page_size,
+            cache_page_stride=cache_page_stride,
         )
         _clear_qr_padding(qr8, sqr_output, tokens, worker, writing)
         tla.sync_all()
@@ -1739,6 +1761,8 @@ def _mla_prolog_950_paired(
                 loading,
                 writing,
                 norm_eps=norm_eps,
+                cache_page_size=cache_page_size,
+                cache_page_stride=cache_page_stride,
             )
         else:
             tla.cross_core_set_flag(exchange, tla.pipes.VECTOR)
@@ -1794,7 +1818,7 @@ _SMALL_QB_CUBE_BLOCKS = 28
 _COMPILE_LOCK = Lock()
 _ARTIFACTS = {}
 _PACK_LOCK = Lock()
-_PACKED_WEIGHTS = {}
+_PACKED_WEIGHTS = {}  # device index -> {weight tuple identity: packed entry}
 _PACK_STREAMS = {}
 _PAYLOAD_TEMPLATES = {}
 
@@ -2031,6 +2055,8 @@ def _finish_dt_kv(
     arena=None,
     workers: tla.Constexpr[int] = 32,
     norm_eps=None,
+    cache_page_size: tla.Constexpr[int] = 0,
+    cache_page_stride: tla.Constexpr[int] = 0,
 ):
     arena_bytes = tla.recast_ptr(arena, dtype=tla.UInt8)
     src_ptr = tla.recast_ptr(arena_bytes, dtype=tla.BFloat16)
@@ -2080,7 +2106,13 @@ def _finish_dt_kv(
             writing.unlock(pipe=tla.pipes.VECTOR)
             loading.unlock(pipe=tla.pipes.VECTOR)
             writing.lock(pipe=tla.pipes.MTE3)
-            out = _ub_row(cache.ptr + slot * tla.Int64(KV_CACHE_ROW_BYTES), KV_CACHE_ROW_BYTES)
+            if tla.const_expr(cache_page_stride > 0):
+                offset = (slot // tla.Int64(cache_page_size)) * tla.Int64(cache_page_stride) + (
+                    slot % tla.Int64(cache_page_size)
+                ) * tla.Int64(KV_CACHE_ROW_BYTES)
+            else:
+                offset = slot * tla.Int64(KV_CACHE_ROW_BYTES)
+            out = _ub_row(cache.ptr + offset, KV_CACHE_ROW_BYTES)
             tla.copy(out, cache_row)
             writing.unlock(pipe=tla.pipes.MTE3)
 
@@ -2891,6 +2923,8 @@ def _mla_prolog_950_dt_single(
     norm_eps: tla.Float32,
     cube_blocks: tla.Constexpr[int],
     m_pad: tla.Constexpr[int],
+    cache_page_size: tla.Constexpr[int] = 0,
+    cache_page_stride: tla.Constexpr[int] = 0,
 ):
     """Read one <=128-row ND MXFP8 tile on the DT block grid with 64-col first panels."""
     fp8, e8m0 = (tla.Float8E4M3FN, tla.Float8E8M0)
@@ -3095,6 +3129,8 @@ def _mla_prolog_950_dt_single(
                 rope_bf16,
                 cube_blocks,
                 norm_eps=norm_eps,
+                cache_page_size=cache_page_size,
+                cache_page_stride=cache_page_stride,
             )
         elif sub == 0:
             gamma_gate.lock(pipe=tla.pipes.MTE2)
@@ -3142,6 +3178,8 @@ def _mla_prolog_950_dt128(
     cache: tla.Tensor,
     norm_eps: tla.Float32,
     cube_blocks: tla.Constexpr[int],
+    cache_page_size: tla.Constexpr[int] = 0,
+    cache_page_stride: tla.Constexpr[int] = 0,
 ):
     """Read one full 128-row ND MXFP8 tile on the DT block grid."""
     fp8, e8m0 = (tla.Float8E4M3FN, tla.Float8E8M0)
@@ -3341,6 +3379,8 @@ def _mla_prolog_950_dt128(
                 rope_bf16,
                 cube_blocks,
                 norm_eps=norm_eps,
+                cache_page_size=cache_page_size,
+                cache_page_stride=cache_page_stride,
             )
         elif sub == 0:
             # The RoPE sine buffer held QR gamma until Vector released it.
@@ -3414,6 +3454,8 @@ def _mla_prolog_950_dt_grouped(
     padded: tla.Constexpr[bool],
     single_tail: tla.Constexpr[bool],
     cube_blocks: tla.Constexpr[int],
+    cache_page_size: tla.Constexpr[int] = 0,
+    cache_page_stride: tla.Constexpr[int] = 0,
 ):
     """Process 256-row groups directly from ND MXFP8 activations."""
     fp8, e8m0 = (tla.Float8E4M3FN, tla.Float8E8M0)
@@ -3713,6 +3755,8 @@ def _mla_prolog_950_dt_grouped(
                     rope_bf16,
                     cube_blocks,
                     norm_eps=norm_eps,
+                    cache_page_size=cache_page_size,
+                    cache_page_stride=cache_page_stride,
                 )
             elif block % 4 == 3:
                 # The RoPE sine buffer held QR gamma until Vector released it.
@@ -4383,6 +4427,8 @@ def _phased_vec_kv(
     is_tail: tla.Constexpr[bool],
     single: tla.Constexpr[bool],
     norm_eps=None,
+    cache_page_size: tla.Constexpr[int] = 0,
+    cache_page_stride: tla.Constexpr[int] = 0,
 ):
     work_rows = 128 if single else 256
     tile_projections = _dt256_rows(projections, group, 1792, work_rows)
@@ -4403,6 +4449,8 @@ def _phased_vec_kv(
         rope_bf16,
         cube_blocks,
         norm_eps=norm_eps,
+        cache_page_size=cache_page_size,
+        cache_page_stride=cache_page_stride,
     )
     vector_group_reuse.lock(pipe=tla.pipes.MTE3)
     vector_group_reuse.unlock(pipe=tla.pipes.MTE3)
@@ -4995,6 +5043,8 @@ def _mla_prolog_950_dt_phased(
     cube_blocks: tla.Constexpr[int],
     mode: tla.Constexpr[int],
     tail_kind: tla.Constexpr[int],
+    cache_page_size: tla.Constexpr[int] = 0,
+    cache_page_stride: tla.Constexpr[int] = 0,
 ):
     """Overlap QR preparation and QB across super-chunks for any T >= 256."""
     padded = tail_kind != 0
@@ -5542,6 +5592,8 @@ def _mla_prolog_950_dt_phased(
                                     True,
                                     single_tail,
                                     norm_eps=norm_eps,
+                                    cache_page_size=cache_page_size,
+                                    cache_page_stride=cache_page_stride,
                                 )
                         else:
                             _phased_vec_qr(
@@ -5588,6 +5640,8 @@ def _mla_prolog_950_dt_phased(
                                     False,
                                     False,
                                     norm_eps=norm_eps,
+                                    cache_page_size=cache_page_size,
+                                    cache_page_stride=cache_page_stride,
                                 )
                     else:
                         tla.cross_core_wait_flag(projected_local, tla.pipes.MTE2)
@@ -5723,6 +5777,8 @@ def _mla_prolog_950_dt_phased(
                                     False,
                                     False,
                                     norm_eps=norm_eps,
+                                    cache_page_size=cache_page_size,
+                                    cache_page_stride=cache_page_stride,
                                 )
                             if has_sc_tail:
                                 _phased_vec_kv(
@@ -5744,6 +5800,8 @@ def _mla_prolog_950_dt_phased(
                                     True,
                                     single_tail,
                                     norm_eps=norm_eps,
+                                    cache_page_size=cache_page_size,
+                                    cache_page_stride=cache_page_stride,
                                 )
                     else:
                         tla.cross_core_wait_flag(projected_local, tla.pipes.MTE2)
@@ -5856,6 +5914,8 @@ def _mla_prolog_950_dt_phased(
                                 False,
                                 False,
                                 norm_eps=norm_eps,
+                                cache_page_size=cache_page_size,
+                                cache_page_stride=cache_page_stride,
                             )
                     if has_sc_tail:
                         tla.cross_core_wait_flag(projected_local, tla.pipes.MTE2)
@@ -5903,6 +5963,8 @@ def _mla_prolog_950_dt_phased(
                                 True,
                                 single_tail,
                                 norm_eps=norm_eps,
+                                cache_page_size=cache_page_size,
+                                cache_page_stride=cache_page_stride,
                             )
                 else:
                     for lg_m0_rp in tla.range(sc_full):
@@ -6009,7 +6071,15 @@ def _model_inputs(
         if not valid_shape or tensor.device != device:
             expected = f"[P,B,1,{KV_CACHE_ROW_BYTES}] with P and B positive" if shape is None else shape
             raise ValueError(f"{name} must have shape {expected} on {device}")
-        if not tensor.is_contiguous() or tensor.storage_offset() or torch_npu.get_npu_format(tensor) not in (0, 2):
+        if shape is None:
+            if not valid_kv_cache_layout(tensor):
+                raise ValueError(
+                    "cache must use dense rows with a page stride of at least "
+                    f"{KV_CACHE_ROW_BYTES * int(tensor.shape[1])} and row stride {KV_CACHE_ROW_BYTES}"
+                )
+            if torch_npu.get_npu_format(tensor) not in (0, 2):
+                raise ValueError("cache must use ND storage")
+        elif not tensor.is_contiguous() or tensor.storage_offset() or torch_npu.get_npu_format(tensor) not in (0, 2):
             raise ValueError(f"{name} must use contiguous ND storage at offset 0")
     backing = cache.untyped_storage().data_ptr()
     if any(tensor.untyped_storage().data_ptr() == backing for _, tensor, _, _ in specs[:-1]):
@@ -6240,14 +6310,19 @@ class _PackedWeights:
     scales: object | None = None
 
 
-def _forget_weights(device_index, owner):
+def _forget_weights(device_index, key, owner):
     lock = _PACK_LOCK
     if lock is None or _PACKED_WEIGHTS is None:
         return
     with lock:
-        entry = _PACKED_WEIGHTS.get(device_index)
+        entries = _PACKED_WEIGHTS.get(device_index)
+        if entries is None:
+            return
+        entry = entries.get(key)
         if entry is not None and any(owner is ref_ for ref_ in entry.owners):
-            del _PACKED_WEIGHTS[device_index]
+            del entries[key]
+            if not entries:
+                _PACKED_WEIGHTS.pop(device_index, None)
 
 
 def _pack_stream_for_device(device):
@@ -6310,14 +6385,22 @@ def _cached_weights(weights, stream, *, small_qb, first_panel, qb_panel, capturi
     # Cache packed weight tensors on the global allocator so graph captures never
     # retain pointers into another graph's private memory pool. When capturing,
     # pack eagerly on a dedicated utility stream and synchronize that stream.
+    # Keep one slot per live weight tuple: evicting a live layer's packed buffers
+    # could invalidate raw pointers already recorded by an ACLGraph capture.
+    # Weakref finalizers drop a slot as soon as its weights are released.
     with _PACK_LOCK:
-        entry = _PACKED_WEIGHTS.get(device_index)
+        entries = _PACKED_WEIGHTS.get(device_index)
+        if entries is None:
+            entries = {}
+            _PACKED_WEIGHTS[device_index] = entries
+        key = tuple(id(weight) for weight in weights)
+        entry = entries.get(key)
         if (
             entry is None
             or entry.versions != versions
             or any(owner() is not weight for owner, weight in zip(entry.owners, weights, strict=True))
         ):
-            forget = partial(_forget_weights, device_index)
+            forget = partial(_forget_weights, device_index, key)
             pack_stream = _pack_stream_for_device(device) if capturing else stream
             entry = _PackedWeights(tuple(ref(weight, forget) for weight in weights), versions, pack_stream.stream_id)
             packed = _materialize_packed_weights(
@@ -6329,7 +6412,7 @@ def _cached_weights(weights, stream, *, small_qb, first_panel, qb_panel, capturi
                 qb_panel=qb_panel,
                 sync_host=capturing,
             )
-            _PACKED_WEIGHTS[device_index] = entry
+            entries[key] = entry
             return packed
         qb_layout = (small_qb, qb_panel)
         if first_panel not in entry.first or qb_layout not in entry.qb or entry.scales is None:
@@ -6496,7 +6579,19 @@ def run(
     qr = torch.empty((work_tokens, 1280), dtype=torch.bfloat16, device=device)
     qr8 = torch.empty((aligned, 1280), dtype=torch.uint8, device=device)
     q = torch.empty((q_rows, 32768), dtype=torch.bfloat16, device=device)
-    cache_flat = cache.view(torch.uint8).view(-1, KV_CACHE_ROW_BYTES)
+    if cache.is_contiguous():
+        cache_page_size = 0
+        cache_page_stride = 0
+        cache_flat = cache.view(torch.uint8).view(-1, KV_CACHE_ROW_BYTES)
+    else:
+        cache_page_size = int(cache.shape[1])
+        cache_page_stride = int(cache.stride(0))
+        cache_flat = torch.as_strided(
+            cache.view(torch.uint8),
+            (int(cache.shape[0]) * cache_page_size, KV_CACHE_ROW_BYTES),
+            (KV_CACHE_ROW_BYTES, 1),
+            storage_offset=cache.storage_offset(),
+        )
     tensors = {
         "x8": x.view(torch.uint8),
         "wa": wa,
@@ -6534,6 +6629,10 @@ def run(
             specialization = ((tokens + 255) // 256, tail != 0, 0 < tail <= 128, cube)
         else:
             raise ValueError(f"unexpected mla_prolog_950 kernel: {kernel}")
+        if cache_page_stride:
+            # Keep the contiguous path's compile key unchanged; paged KV pools
+            # with inter-page padding specialize the KV write address mapping.
+            specialization = (*specialization, cache_page_size, cache_page_stride)
         key = (device.index, id(kernel), specialization)
         artifact = _ARTIFACTS.get(key)
         if artifact is None:

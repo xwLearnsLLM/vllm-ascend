@@ -57,6 +57,25 @@ def valid_kv_cache_shape(shape):
     return len(shape) == 4 and shape[0] > 0 and shape[1] > 0 and shape[2:] == (1, KV_CACHE_ROW_BYTES)
 
 
+def valid_kv_cache_layout(tensor):
+    """Return whether a paged cache has dense rows and optional inter-page padding.
+
+    Rows inside a page must be contiguous; the distance between pages may be
+    larger than ``B * KV_CACHE_ROW_BYTES`` (vLLM's shared mixed KV pool pads the
+    page stride). A non-zero storage offset is allowed for per-layer slices of a
+    shared KV region.
+    """
+    if not valid_kv_cache_shape(tensor.shape):
+        return False
+    pages, blocks = int(tensor.shape[0]), int(tensor.shape[1])
+    stride = tensor.stride()
+    return (
+        stride[3] == 1
+        and (blocks == 1 or stride[1] == KV_CACHE_ROW_BYTES)
+        and (pages == 1 or stride[0] >= blocks * KV_CACHE_ROW_BYTES)
+    )
+
+
 def _validate_norm_eps(norm_eps):
     if type(norm_eps) not in (int, float) or not math.isfinite(norm_eps) or norm_eps <= 0:
         raise ValueError("norm_eps must be a finite positive number")
@@ -98,7 +117,13 @@ def _validate_inputs(arguments, *, require_npu=False):
         if not valid_shape or tensor.device != x.device:
             expected = f"[P,B,1,{KV_CACHE_ROW_BYTES}] with P and B positive" if shape is None else shape
             raise ValueError(f"{name} must have shape {expected} on {x.device}")
-        if not tensor.is_contiguous() or tensor.storage_offset():
+        if shape is None:
+            if not valid_kv_cache_layout(tensor):
+                raise ValueError(
+                    "kv_cache must use dense rows with a page stride of at least "
+                    f"{KV_CACHE_ROW_BYTES * int(tensor.shape[1])} and row stride {KV_CACHE_ROW_BYTES}"
+                )
+        elif not tensor.is_contiguous() or tensor.storage_offset():
             raise ValueError(f"{name} must use contiguous ND storage at offset 0")
     if x.device.type in ("npu", "privateuseone"):
         backing = tensors[-1].untyped_storage().data_ptr()

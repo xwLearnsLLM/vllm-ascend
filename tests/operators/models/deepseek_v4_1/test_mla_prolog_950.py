@@ -186,6 +186,30 @@ def test_kv_cache_update_skip(npu_runtime):
     assert bool((slots < 0).any()) and bool((slots >= actual_rows.shape[0]).any())
 
 
+def test_kv_cache_layout_accepts_padded_pages_and_offset():
+    import torch
+
+    from flashinfer.operators.models.deepseek_v4_1.mla_prolog_950.operator import valid_kv_cache_layout
+
+    backing = torch.empty((2 * 131072 + 528 + 2048,), dtype=torch.uint8)
+    padded = torch.as_strided(
+        backing,
+        (2, 128, 1, 528),
+        (131072, 528, 528, 1),
+        storage_offset=528,
+    ).view(torch.float8_e4m3fn)
+    assert valid_kv_cache_layout(padded)
+    assert valid_kv_cache_layout(backing[528 : 528 + 128 * 528].view(1, 128, 1, 528).view(torch.float8_e4m3fn))
+    assert not valid_kv_cache_layout(
+        torch.as_strided(
+            backing,
+            (2, 128, 1, 528),
+            (131072, 529, 528, 1),
+            storage_offset=528,
+        ).view(torch.float8_e4m3fn)
+    )
+
+
 def _make_constant_inputs(device, tokens):
     import torch
 
@@ -208,6 +232,156 @@ def _make_constant_inputs(device, tokens):
     slots = torch.arange(0, 2 * tokens, 2, dtype=torch.int64, device=device)
     cache = torch.full((1, 2 * tokens, 1, d + d // 32), 0xA4, dtype=torch.uint8, device=device)
     return (x, descale_x, *weights, *scales, gamma_qr, gamma_kv, sin, cos, slots, cache.view(torch.float8_e4m3fn))
+
+
+@pytest.mark.real_compile
+@pytest.mark.requires_soc("Ascend950")
+def test_kv_cache_contiguous_storage_offset(npu_runtime):
+    torch, _ = npu_runtime
+    device = torch.device("npu", torch.npu.current_device())
+    inputs = list(_make_constant_inputs(device, 32))
+    expected = flashinfer.deepseek_v4_1.mla_prolog_950(*inputs)
+    expected_rows = inputs[-1].view(torch.uint8).view(-1, 528).clone()
+
+    rows = 2 * 32
+    offset = 528
+    backing = torch.full((offset + rows * 528,), 0xA4, dtype=torch.uint8, device=device)
+    inputs[-1] = backing[offset:].view(1, rows, 1, 528).view(torch.float8_e4m3fn)
+    actual = flashinfer.deepseek_v4_1.mla_prolog_950(*inputs)
+    torch.npu.synchronize()
+
+    for value, reference in zip(actual, expected, strict=True):
+        assert _equal(torch, value, reference)
+    assert bool((backing[:offset] == 0xA4).all())
+    assert torch.equal(backing[offset:].view(-1, 528), expected_rows)
+
+
+@pytest.mark.real_compile
+@pytest.mark.requires_soc("Ascend950")
+@pytest.mark.parametrize("tokens,cube_limit", ((32, None), (129, None), (257, None), (32, 28)))
+def test_strided_padded_kv_cache(monkeypatch, npu_runtime, tokens, cube_limit):
+    torch, _ = npu_runtime
+    from flashinfer.catlass_dsl.models.deepseek_v4_1.mla_prolog_950 import kernels as operator
+
+    device = torch.device("npu", torch.npu.current_device())
+    if cube_limit is not None:
+        cube, vector = operator._core_counts(device)
+        caps = min(cube, cube_limit), min(vector, 2 * cube_limit)
+        monkeypatch.setattr(operator, "_core_counts", lambda _device: caps)
+    pages, block_size, page_stride, offset = 3, 128, 131072, 528
+    capacity = pages * block_size
+    boundary = [0, 1, 127, 128, 129, 255, 256, 257, capacity - 1, capacity - 2]
+    rest = [value for value in range(capacity) if value not in boundary]
+    slots = torch.tensor((boundary + rest)[:tokens], dtype=torch.int64, device=device)
+    slots[-2] = -1
+    slots[-1] = capacity + 3
+
+    inputs = list(_make_constant_inputs(device, tokens))
+    inputs[-2] = slots
+    contiguous = torch.full((pages, block_size, 1, 528), 0xA4, dtype=torch.uint8, device=device).view(
+        torch.float8_e4m3fn
+    )
+    inputs[-1] = contiguous
+    expected = flashinfer.deepseek_v4_1.mla_prolog_950(*inputs)
+    expected_rows = contiguous.view(torch.uint8).view(-1, 528)
+
+    total = offset + (pages - 1) * page_stride + block_size * 528
+    backing = torch.full((total,), 0xA4, dtype=torch.uint8, device=device)
+    padded = torch.as_strided(
+        backing,
+        (pages, block_size, 1, 528),
+        (page_stride, 528, 528, 1),
+        storage_offset=offset,
+    ).view(torch.float8_e4m3fn)
+    inputs[-1] = padded
+    actual = flashinfer.deepseek_v4_1.mla_prolog_950(*inputs)
+    torch.npu.synchronize()
+
+    for value, reference in zip(actual, expected, strict=True):
+        assert _equal(torch, value, reference)
+    assert bool((backing[:offset] == 0xA4).all())
+    for page in range(pages):
+        start = offset + page * page_stride
+        rows = backing[start : start + block_size * 528].view(block_size, 528)
+        assert torch.equal(rows, expected_rows[page * block_size : (page + 1) * block_size])
+        if page + 1 < pages:
+            padding_start = start + block_size * 528
+            padding_end = offset + (page + 1) * page_stride
+            assert bool((backing[padding_start:padding_end] == 0xA4).all())
+
+
+@pytest.mark.real_compile
+@pytest.mark.requires_soc("Ascend950")
+def test_strided_padded_kv_cache_graph_replay(npu_runtime):
+    torch, _ = npu_runtime
+    device = torch.device("npu", torch.npu.current_device())
+    tokens = 32
+    pages, block_size, page_stride, offset = 3, 128, 131072, 528
+    capacity = pages * block_size
+    slots = torch.tensor(
+        [0, 1, 127, 128, 129, 255, 256, 257, 383, 382, *range(10, 32)],
+        dtype=torch.int64,
+        device=device,
+    )
+    inputs = list(_make_constant_inputs(device, tokens))
+    inputs[-2] = slots
+    total = offset + (pages - 1) * page_stride + block_size * 528
+    backing = torch.full((total,), 0xA4, dtype=torch.uint8, device=device)
+    inputs[-1] = torch.as_strided(
+        backing,
+        (pages, block_size, 1, 528),
+        (page_stride, 528, 528, 1),
+        storage_offset=offset,
+    ).view(torch.float8_e4m3fn)
+
+    stream = torch.npu.Stream(device=device)
+    with torch.npu.stream(stream):
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph, stream=stream, auto_dispatch_capture=False):
+            captured = flashinfer.deepseek_v4_1.mla_prolog_950(*inputs)
+        slots[:] = torch.tensor(
+            [383, 382, 256, 255, 129, 128, 127, 1, 0, capacity + 3, *range(20, 42)],
+            dtype=torch.int64,
+            device=device,
+        )
+        backing.fill_(0xA4)
+        expected = flashinfer.deepseek_v4_1.mla_prolog_950(*inputs)
+        snapshot = backing.clone()
+        backing.fill_(0xA4)
+        graph.replay()
+        stream.synchronize()
+
+    assert torch.equal(backing, snapshot)
+    for value, reference in zip(captured, expected, strict=True):
+        assert _equal(torch, value, reference)
+    graph.reset()
+
+
+@pytest.mark.real_compile
+@pytest.mark.requires_soc("Ascend950")
+def test_packed_weight_cache_keeps_multiple_weight_sets(npu_runtime):
+    torch, _ = npu_runtime
+    from flashinfer.catlass_dsl.models.deepseek_v4_1.mla_prolog_950 import kernels as operator
+
+    device = torch.device("npu", torch.npu.current_device())
+    inputs_a = list(_make_constant_inputs(device, 32))
+    inputs_b = list(inputs_a)
+    for index in (2, 3, 4, 5, 6, 7):
+        inputs_b[index] = inputs_a[index].clone()
+    weight_indices = (2, 3, 4, 5, 7)
+    key_a = tuple(id(inputs_a[index]) for index in weight_indices)
+    key_b = tuple(id(inputs_b[index]) for index in weight_indices)
+
+    flashinfer.deepseek_v4_1.mla_prolog_950(*inputs_a)
+    entries = operator._PACKED_WEIGHTS[device.index]
+    entry_a = entries[key_a]
+    flashinfer.deepseek_v4_1.mla_prolog_950(*inputs_b)
+    entry_b = entries[key_b]
+    assert entry_a is not entry_b
+    flashinfer.deepseek_v4_1.mla_prolog_950(*inputs_a)
+    assert operator._PACKED_WEIGHTS[device.index] is entries
+    assert entries[key_a] is entry_a
+    assert entries[key_b] is entry_b
 
 
 @pytest.mark.real_compile
@@ -286,13 +460,16 @@ def test_on_nondefault_stream(monkeypatch, npu_runtime, tokens, cores, dt_kernel
         assert launched[-1] == (expected_kernel, cube)
         q_rows = (tokens + 15) // 16 * 16
         assert first[0].untyped_storage().nbytes() == q_rows * 64 * 512 * first[0].element_size()
-        weights = operator._PACKED_WEIGHTS[device.index]
+        weight_cache = operator._PACKED_WEIGHTS[device.index]
+        cached_entries = tuple(weight_cache.values())
+        assert cached_entries
         first_q_plus_one = first[0][0, 0, 0] + 1
         cache = inputs[-1].view(torch.uint8).view(-1, 528)[: 2 * tokens]
         first_cache = cache.clone()
         cache.fill_(0xA4)
         q_out, qr_out, descale_qr_out = flashinfer.deepseek_v4_1.mla_prolog_950(*inputs)
-        assert operator._PACKED_WEIGHTS[device.index] is weights
+        assert operator._PACKED_WEIGHTS[device.index] is weight_cache
+        assert tuple(weight_cache.values()) == cached_entries
         assert first[0].data_ptr() != q_out.data_ptr()
     stream.synchronize()
 
