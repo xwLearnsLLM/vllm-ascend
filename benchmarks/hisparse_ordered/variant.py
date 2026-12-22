@@ -527,6 +527,7 @@ def main():
     parser.add_argument("--mark", action="store_true")
     parser.add_argument("--reuse", action="store_true")
     parser.add_argument("--pitch", type=int, choices=(256, 512, 2048))
+    parser.add_argument("--flags", action="store_true")
     args = parser.parse_args()
     if args.kernel.resolve() == SOURCE.resolve():
         parser.error("Pass a staged op_kernel directory")
@@ -554,6 +555,8 @@ def main():
         fusion.premark(args.kernel)
     if args.pitch:
         fusion.pitched(args.kernel, args.pitch)
+    if args.flags:
+        fusion.flags(args.kernel)
     if args.diagnostic:
         if args.select != "base":
             parser.error("The diagnostic needs the original classifier")

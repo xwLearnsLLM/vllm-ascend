@@ -361,3 +361,53 @@ def pitched(kernel, prefix):
             + s[b:]
         )
     path.write_text(s)
+
+
+def flags(kernel):
+    path = kernel / "qlih_plan.h"
+    s = path.read_text()
+    a = s.index("    if (tid < work[CONFIG + 8]) {")
+    b = s.index("        bits[tid] |= static_cast<int>(mask);", a)
+    packed = s[s.index("        uint32_t mask = 0;", a) : b]
+    s = (
+        s[:a]
+        + """    if (tid < work[CONFIG + 8]) {
+        uint32_t mask = CandidateMask(work, tid);
+"""
+        + s[b:]
+    )
+    a = s.index("__simt_callee__ inline void ProtectPrepared")
+    s = (
+        s[:a]
+        + """__simt_callee__ inline uint32_t CandidateMask(__ubuf__ int *work, int tid)
+{
+"""
+        + "\n".join(line[4:] for line in packed.splitlines())
+        + """
+    return mask;
+}
+
+"""
+        + s[a:]
+    )
+    for key in ("lo", "hi"):
+        s = once(
+            s,
+            f"""        if (j < need) {{
+            dst[j] = {key};
+            chosen[{key}] = 1;
+        }}""",
+            f"""        if (j < need) dst[j] = {key};
+        else chosen[{key}] = 0;""",
+        )
+    s = once(
+        s,
+        "            else Mark(work + PREVIOUS, slot);",
+        """            else reinterpret_cast<__ubuf__ uint8_t *>(work + CHOSEN)[slot] = 1;""",
+    )
+    s = once(
+        s,
+        "freeSlots = ~uint32_t(work[PROTECTED + ix] | work[PREVIOUS + ix]);",
+        """freeSlots = ~(uint32_t(work[PROTECTED + ix] | work[PREVIOUS + ix]) | CandidateMask(work, ix));""",
+    )
+    path.write_text(s)
