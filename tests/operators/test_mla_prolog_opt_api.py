@@ -85,6 +85,24 @@ def test_output_metadata(tokens, merged, packed):
     ]
 
 
+@pytest.mark.parametrize("tokens,merged", [(0, 0), (32, 0), (36, 1)])
+def test_query_head_major_metadata(tokens, merged):
+    import torch
+
+    inputs = _inputs(tokens)
+    outputs = mla_prolog_opt(**inputs, query_layout=merged, query_head_major=1)
+    assert outputs[2] is inputs["kv_cache"] and outputs[3] is inputs["kr_cache"]
+    assert [(tuple(t.shape), t.dtype) for t in outputs] == [
+        ((96, tokens, 576), torch.bfloat16),
+        ((0,), torch.bfloat16),
+        ((9, 128, 1, 656), torch.float8_e4m3fn),
+        ((0,), torch.bfloat16),
+        ((0,), torch.float32),
+        ((tokens, 1536), torch.float8_e4m3fn),
+        ((tokens, 48), torch.float8_e8m0fnu),
+    ]
+
+
 @pytest.mark.parametrize(
     "name,shape",
     [
@@ -116,6 +134,7 @@ def test_invalid_index_type():
     [
         ("query_layout", 2),
         ("weight_layout", -1),
+        ("query_head_major", 2),
         ("eps_cq", 0.0),
         ("eps_ckv", -1.0),
         ("qc_qr_scale", float("nan")),

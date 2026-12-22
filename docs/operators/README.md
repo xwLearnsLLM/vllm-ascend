@@ -40,7 +40,7 @@
 | [`mixed_quant_flash_attn`](attention/mixed_quant_flash_attn.md) | A5 | BF16 Q / FP4 KV 混合量化分页 GQA |
 | [`mixed_quant_flash_attn_metadata`](attention/mixed_quant_flash_attn_metadata.md) | A5 | 为混合量化主算子生成 FA/FD 调度表 |
 | [`single_prefill_catlass`](attention/single_prefill_catlass.md) | A5、A2、A3 | 单请求稠密 prefill，CATLASS 实现 |
-| [`mla_prolog_opt`](attention/mla_prolog_opt.md) | A5 | CATLASS Python MXFP8 MLA 前处理，支持动态 token 数、Query 分开或合并输出、分页 KV 缓存原地更新 |
+| [`mla_prolog_opt`](attention/mla_prolog_opt.md) | A5 | CATLASS Python MXFP8 MLA 前处理，支持动态 token 数、Query 分开或合并输出、可选 `[N,T,576]` 头优先布局、分页 KV 缓存原地更新 |
 | [`block_indexer_rearrange`](attention/block_indexer_rearrange.md) | A2、A3 | TND 块级 TopK 索引展开 |
 | [`permute_qkv`](attention/permute_qkv.md) | A2、A3 | 按组重排并拼接 Q/K/V 头 |
 | [`unpermute_qkv`](attention/unpermute_qkv.md) | A2、A3 | 从打包头还原 Q/K/V |

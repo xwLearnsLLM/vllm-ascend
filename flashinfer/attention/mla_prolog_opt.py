@@ -24,6 +24,7 @@ def mla_prolog_opt(
     kc_scale=1.0,
     query_layout=0,
     weight_layout=0,
+    query_head_major=0,
     *,
     compile_only=False,
     backend="auto",
@@ -34,9 +35,11 @@ def mla_prolog_opt(
     Returns (query, query_rope, kv_cache, kr_cache, dequant_scale_q_nope,
     query_norm, dequant_scale_q_norm). The two caches are the original objects.
     Set query_layout=1 to concatenate the 512 NoPE and 64 RoPE channels.
-    Set weight_layout=1 for FRACTAL_NZ weights. A nonempty compile_only call
-    prepares the dynamic kernel without updating the cache and returns None.
-    Repeated calls with the same tensors may reuse output storage.
+    Set query_head_major=1 to concatenate those channels and transpose to
+    [N,T,576], leaving query_rope empty. Set weight_layout=1 for FRACTAL_NZ
+    weights. A nonempty compile_only call prepares the dynamic kernel without
+    updating the cache and returns None. Repeated calls with the same tensors
+    may reuse output storage.
     """
     import torch
 
@@ -69,6 +72,7 @@ def mla_prolog_opt(
         kc_scale=kc_scale,
         query_layout=query_layout,
         weight_layout=weight_layout,
+        query_head_major=query_head_major,
         backend=getattr(backend, "value", backend),
         kernel_id=kernel_id,
     )

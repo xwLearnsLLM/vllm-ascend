@@ -47,7 +47,7 @@ token_x [T, H]（反量化因子 scale_x）
    每槽 656 字节 [压缩 KV 512 字节 | 旋转后的 Key 128 字节 | 因子 16 字节]
 ```
 
-Query 的两路结果按 `query_layout` 写出。取 `0` 时，NoPE 和 RoPE 分别写入 `query` 和 `query_rope`。取 `1` 时，两路直接写入 `query` 末轴的前 512 维和后 64 维，得到 `[T, N, 576]`，`query_rope` 为空。
+Query 的两路结果按 `query_layout` 写出。取 `0` 时，NoPE 和 RoPE 分别写入 `query` 和 `query_rope`。取 `1` 时，两路直接写入 `query` 末轴的前 512 维和后 64 维，得到 `[T, N, 576]`，`query_rope` 为空。`query_head_major=1` 时，无论 `query_layout` 取何值，都将 NoPE 与 RoPE 合并后转置为 `[N, T, 576]`，`query_rope` 为空。
 
 ### 计算公式
 
@@ -149,8 +149,9 @@ $$
 | `kc_scale` | 属性 | 压缩 KV 归一化后的尺度校正因子 *α*<sub>kv</sub>，仅作用于压缩 KV 分量，默认值为 `1.0`。 | FLOAT | - |
 | `query_layout` | 属性 | Query 输出布局，默认值为 `0`。`0` 表示分开输出，`1` 表示沿末轴合并输出。 | INT | - |
 | `weight_layout` | 属性 | 三路 MXFP8 权重的存储格式，默认值为 `0`。`0` 表示 ND，`1` 表示 FRACTAL_NZ。 | INT | - |
-| `query` | 输出 | 分开输出时为 *q*<sup>N</sup>，Shape 为 `(T,N,512)`。合并输出时为 [*q*<sup>N</sup>, *q*<sup>R</sup>]，Shape 为 `(T,N,576)`。 | BFLOAT16 | ND |
-| `query_rope` | 输出 | 分开输出时为 *q*<sup>R</sup>，Shape 为 `(T,N,64)`。合并输出时 Shape 为 `(0,)`。 | BFLOAT16 | ND |
+| `query_head_major` | 属性 | Query 轴顺序，默认值为 `0`。取 `1` 时合并 NoPE 与 RoPE 并转置为 `(N,T,576)`。 | INT | - |
+| `query` | 输出 | 分开输出时为 *q*<sup>N</sup>，Shape 为 `(T,N,512)`。合并输出时为 [*q*<sup>N</sup>, *q*<sup>R</sup>]，Shape 为 `(T,N,576)`。`query_head_major=1` 时 Shape 为 `(N,T,576)`。 | BFLOAT16 | ND |
+| `query_rope` | 输出 | 分开输出时为 *q*<sup>R</sup>，Shape 为 `(T,N,64)`。合并输出或 `query_head_major=1` 时 Shape 为 `(0,)`。 | BFLOAT16 | ND |
 | `dequant_scale_q_nope` | 输出 | Query 以 BFLOAT16 输出，无需反量化，返回 Shape 为 `(0,)` 的空张量。 | FLOAT | ND |
 | `query_norm` | 输出 | 量化后的 *ĉ*<sup>Q</sup>，同时用于 Query 上投影，Shape 为 `(T,R)`。 | FLOAT8_E4M3FN | ND |
 | `dequant_scale_q_norm` | 输出 | `query_norm` 的分组反量化因子 *s*<sup>Q</sup>，Shape 为 `(T,R/32)`。 | FLOAT8_E8M0 | ND |
@@ -186,12 +187,12 @@ FLOAT8_E4M3FN、FLOAT8_E8M0 和 BFLOAT16 分别对应 `torch.float8_e4m3fn`、`t
   - 仅支持将批次维和序列维合并为 T 的输入，`T >= 0`。`B` 表示请求数，调用时无需传入。`token_x`、`scale_x`、`rope_sin`、`rope_cos` 和 `cache_index` 的首维必须一致。
   - H 为 32 的倍数。Query 归一化每次处理 64 个通道，R 取不超过 2048 的正整数且为 64 的倍数。KV 压缩维度固定为 512，RoPE 维度固定为 64。
   - `weight_layout=1` 时，三路 MXFP8 权重的 K 为 16 的倍数，O 为 32 的倍数。切换权重格式时，反量化因子仍按 ND 传入。
-  - `query_layout=1` 时，`query[..., :512]` 存放 NoPE 分量，`query[..., 512:]` 存放 RoPE 分量。两种布局均返回 `query_norm` 和 `dequant_scale_q_norm`。
+  - `query_layout=1` 时，`query[..., :512]` 存放 NoPE 分量，`query[..., 512:]` 存放 RoPE 分量。`query_head_major=1` 时，`query[:, :, :512]` 与 `query[:, :, 512:]` 分别存放这两路分量。两种布局均返回 `query_norm` 和 `dequant_scale_q_norm`。
 
 - **数据类型与取值约束**
   - 所有张量须位于同一 NPU。`rope_sin` 和 `rope_cos` 必须成对传入，`kr_cache` 必须传入空张量。
   - 输入及反量化因子应为有限值。`eps_cq` 和 `eps_ckv` 应为有限正数。`qc_qr_scale` 和 `kc_scale` 应为有限值。四个属性在设备端均以 FP32 计算。
-  - `query_layout` 和 `weight_layout` 的取值均为 `0` 或 `1`。16 个输入张量均须传入。6 个属性可省略，省略时采用参数表中的默认值。
+  - `query_layout`、`weight_layout` 和 `query_head_major` 的取值均为 `0` 或 `1`。16 个输入张量均须传入。7 个属性可省略，省略时采用参数表中的默认值。
 
 - **KV Cache 约束**
   - T 大于 0 时至少提供一个缓存槽位。有效槽号 i 对应第 `i // S` 页的第 `i % S` 个槽位。测试用例使用 `S=128`。
@@ -219,7 +220,7 @@ FLOAT8_E4M3FN、FLOAT8_E8M0 和 BFLOAT16 分别对应 `torch.float8_e4m3fn`、`t
 
 公共入口默认使用 `backend="auto"`，建议显式指定 `backend="catlass_dsl"` 或 `kernel_id="catlass_dsl/attention/mla_prolog_opt/Ascend950"`。这两个关键字由框架处理，底层 `run` 只接收计算参数与 `compile_only`。完整签名见[函数原型](../../../../docs/operators/attention/mla_prolog_opt.md#函数原型)。
 
-按原有顺序显式传入全部属性的调用方式保持不变。只传入 16 个张量时，权重按 ND 读取，Query 的 NoPE 和 RoPE 分开输出。可用关键字单独覆盖属性。合并输出时指定 `query_layout=1`，使用 NZ 权重时指定 `weight_layout=1`。
+按原有顺序显式传入全部属性的调用方式保持不变。只传入 16 个张量时，权重按 ND 读取，Query 的 NoPE 和 RoPE 分开输出。可用关键字单独覆盖属性。合并输出时指定 `query_layout=1`，使用 NZ 权重时指定 `weight_layout=1`。需要 `[N,T,576]` 时指定 `query_head_major=1`。
 
 `compile_only` 是 Python API 的预编译开关，仅支持关键字传参，默认值为 `False`。设为 `True` 时只准备或复用编译产物，返回 `None`，不执行 MLA 计算，也不更新缓存。预编译要求 `T > 0`，传入空样例会抛出 `ValueError`。
 

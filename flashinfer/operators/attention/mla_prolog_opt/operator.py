@@ -14,15 +14,24 @@ DTYPE_SIGNATURES = tuple(
 )
 
 
-def _validate(tensors, eps_cq=1e-5, eps_ckv=1e-5, qc_qr_scale=1.0, kc_scale=1.0, query_layout=0, weight_layout=0):
+def _validate(
+    tensors,
+    eps_cq=1e-5,
+    eps_ckv=1e-5,
+    qc_qr_scale=1.0,
+    kc_scale=1.0,
+    query_layout=0,
+    weight_layout=0,
+    query_head_major=0,
+):
     """Validate shared metadata only. Never read device values during dispatch."""
     x, dq, uq, uk, dkv, cq, ckv, sin, cos, kv, kr, index, sx, sdq, suq, sdkv = tensors
     if any(t.device != x.device for t in tensors):
         raise ValueError("mla_prolog_opt expects all tensors on one device")
     if tuple(str(t.dtype).removeprefix("torch.") for t in tensors) not in DTYPE_SIGNATURES:
         raise ValueError("mla_prolog_opt requires MXFP8 inputs, BF16 side inputs and INT32 or INT64 indices")
-    if query_layout not in (0, 1) or weight_layout not in (0, 1):
-        raise ValueError("query_layout and weight_layout must be 0 or 1")
+    if query_layout not in (0, 1) or weight_layout not in (0, 1) or query_head_major not in (0, 1):
+        raise ValueError("query_layout, weight_layout and query_head_major must be 0 or 1")
     if not all(map(math.isfinite, (eps_cq, eps_ckv, qc_qr_scale, kc_scale))) or min(eps_cq, eps_ckv) <= 0:
         raise ValueError("MLA scales must be finite and RMSNorm epsilons must be finite and positive")
     if x.ndim != 2 or uk.ndim != 3 or cq.ndim != 1:
@@ -97,10 +106,12 @@ def _meta(*tensors, backend=None, kernel_id=None, **attrs):
     import torch
 
     t, n, r = _validate(tensors, **attrs)
-    merged = attrs.get("query_layout", 0) == 1
+    merged = attrs.get("query_layout", 0) == 1 or attrs.get("query_head_major", 0) == 1
+    head_major = attrs.get("query_head_major", 0) == 1
     device = tensors[0].device
+    query_shape = (n, t, 576) if head_major else (t, n, 576 if merged else 512)
     return (
-        torch.empty((t, n, 576 if merged else 512), dtype=torch.bfloat16, device=device),
+        torch.empty(query_shape, dtype=torch.bfloat16, device=device),
         torch.empty((0,) if merged else (t, n, 64), dtype=torch.bfloat16, device=device),
         torch.empty((0,), dtype=torch.float32, device=device),
         torch.empty((t, r), dtype=torch.float8_e4m3fn, device=device),
@@ -118,7 +129,8 @@ def torch_declarations():
             "Tensor gamma_cq, Tensor gamma_ckv, Tensor rope_sin, Tensor rope_cos, Tensor(a!) kv_cache, "
             "Tensor kr_cache, Tensor cache_index, Tensor scale_x, Tensor scale_w_dq, Tensor scale_w_uq_qr, "
             "Tensor scale_w_dkv_kr, *, float eps_cq=1e-5, float eps_ckv=1e-5, float qc_qr_scale=1., "
-            "float kc_scale=1., int query_layout=0, int weight_layout=0, str? backend=None, str? kernel_id=None) "
+            "float kc_scale=1., int query_layout=0, int weight_layout=0, int query_head_major=0, "
+            "str? backend=None, str? kernel_id=None) "
             "-> (Tensor, Tensor, Tensor, Tensor, Tensor)",
             _device,
             _meta,

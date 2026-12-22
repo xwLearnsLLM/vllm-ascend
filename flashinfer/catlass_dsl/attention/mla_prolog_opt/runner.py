@@ -213,10 +213,13 @@ def _bind_scale_inplace(scale):
     return _static(bits, tla.Float8E8M0, origin_shape=tuple(int(v) for v in scale.shape))
 
 
-def _empty_query(tokens, heads, layout, device):
+def _empty_query(tokens, heads, layout, device, head_major=0):
     import torch
 
-    if int(layout) == 1:
+    if int(head_major) == 1:
+        query = torch.empty(heads, tokens, 576, dtype=torch.bfloat16, device=device)
+        query_rope = torch.empty(0, dtype=torch.bfloat16, device=device)
+    elif int(layout) == 1:
         query = torch.empty(tokens, heads, 576, dtype=torch.bfloat16, device=device)
         query_rope = torch.empty(0, dtype=torch.bfloat16, device=device)
     else:
@@ -225,12 +228,30 @@ def _empty_query(tokens, heads, layout, device):
     return query, query_rope
 
 
+def _query_head_major(query, query_rope, query_layout, out=None):
+    """Concatenate NoPE/RoPE and transpose token/head axes to [N,T,576]."""
+    import torch
+
+    if int(query_layout) != 1:
+        query = torch.cat((query, query_rope), dim=-1)
+    query = query.transpose(0, 1).contiguous()
+    if out is None:
+        out = query
+    else:
+        out.copy_(query)
+    return out, torch.empty(0, dtype=torch.bfloat16, device=out.device)
+
+
 def _launch_bound(plan, device):
     import torch
 
     plan[1](*plan[2], block_num=plan[3])
     torch.npu.synchronize(device)
-    return plan[4]
+    outputs = plan[4]
+    kernel_query, kernel_rope, query_layout, query_head_major = plan[5]
+    if int(query_head_major) == 1:
+        _query_head_major(kernel_query, kernel_rope, query_layout, out=outputs[0])
+    return outputs
 
 
 @_serialize_workspace
@@ -268,6 +289,7 @@ def run(
     kc_scale=1.0,
     query_layout=0,
     weight_layout=0,
+    query_head_major=0,
     *,
     compile_only=False,
 ):
@@ -295,6 +317,7 @@ def run(
     options = (
         int(query_layout),
         int(weight_layout),
+        int(query_head_major),
         float(eps_cq),
         float(eps_ckv),
         float(qc_qr_scale),
@@ -337,7 +360,7 @@ def run(
     if tokens == 0:
         if compile_only:
             raise ValueError("compile_only requires a nonempty example")
-        query, query_rope = _empty_query(0, heads, query_layout, device)
+        query, query_rope = _empty_query(0, heads, query_layout, device, query_head_major)
         query_norm = torch.empty(0, low_rank, dtype=torch.float8_e4m3fn, device=device)
         norm_scale = torch.empty(0, low_rank // 32, dtype=torch.float8_e8m0fnu, device=device)
         return query, query_rope, kv_cache, kr_cache, empty, query_norm, norm_scale
@@ -457,8 +480,11 @@ def run(
     if updated is not kv_cache:
         kv_cache.view(torch.uint8).copy_(updated.view(torch.uint8))
         torch.npu.synchronize(device)
+    kernel_query, kernel_rope = query, query_rope
+    if int(query_head_major) == 1:
+        query, query_rope = _query_head_major(kernel_query, kernel_rope, query_layout)
     outputs = (query, query_rope, kv_cache, kr_cache, empty, query_norm, norm_scale)
-    _PLAN = (sig, artifact, bound, block_num, outputs)
+    _PLAN = (sig, artifact, bound, block_num, outputs, (kernel_query, kernel_rope, query_layout, query_head_major))
     return outputs
 
 

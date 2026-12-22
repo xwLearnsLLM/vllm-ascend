@@ -95,3 +95,17 @@ def test_numerical_acceptance(npu_runtime, configuration):
         _check_outputs(torch, empty, result, reference)
         with pytest.raises(ValueError, match="nonempty"):
             mla_prolog_opt(*empty, compile_only=True)
+
+        # Head-major output concatenates NoPE/RoPE and swaps token/head axes.
+        # Compare against the default split outputs and the CPU oracle.
+        cache = args[9].clone()
+        split = mla_prolog_opt(*args, **options, backend=BACKEND)
+        merged = torch.cat((split[0], split[1]), dim=-1).transpose(0, 1).contiguous()
+        cache_args = list(args)
+        cache_args[9] = cache
+        head_major = mla_prolog_opt(*cache_args, **options, query_head_major=1, backend=BACKEND)
+        expected_head_major = cases.golden(torch, *(arg.cpu() for arg in cache_args), **options, query_head_major=1)
+        assert tuple(head_major[0].shape) == (12, configuration["tokens"], 576)
+        assert head_major[1].numel() == 0
+        assert torch.equal(head_major[0].cpu(), merged.cpu())
+        _check_outputs(torch, cache_args, head_major, expected_head_major)

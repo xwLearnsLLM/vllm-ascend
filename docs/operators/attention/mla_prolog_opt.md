@@ -30,12 +30,12 @@ mla_prolog_opt(
     gamma_cq, gamma_ckv, rope_sin, rope_cos, kv_cache, kr_cache, cache_index,
     scale_x, scale_w_dq, scale_w_uq_qr, scale_w_dkv_kr,
     eps_cq=1e-5, eps_ckv=1e-5, qc_qr_scale=1.0, kc_scale=1.0,
-    query_layout=0, weight_layout=0,
+    query_layout=0, weight_layout=0, query_head_major=0,
     *, compile_only=False, backend="auto", kernel_id=None,
 )
 ```
 
-前 16 个张量必选，随后的 6 个属性可按位置或关键字传入。`*` 后的参数只接受关键字。此接口直接返回结果并原地更新缓存，无 `out` 参数。
+前 16 个张量必选，随后的 7 个属性可按位置或关键字传入。`*` 后的参数只接受关键字。此接口直接返回结果并原地更新缓存，无 `out` 参数。
 
 ## 参数说明
 
@@ -57,6 +57,7 @@ mla_prolog_opt(
 | `qc_qr_scale`、`kc_scale` | float | 两路归一化后的尺度校正因子，均默认为 `1.0` |
 | `query_layout` | int | `0` 分开输出（默认），`1` 合并输出 |
 | `weight_layout` | int | `0` 使用 ND（默认），`1` 使用 FRACTAL_NZ |
+| `query_head_major` | int | `0` 保持 token 优先（默认），`1` 将 NoPE 与 RoPE 合并后转为 `[N,T,576]` |
 
 ## 输出说明
 
@@ -64,8 +65,8 @@ mla_prolog_opt(
 
 | 输出 | dtype | 形状 |
 | --- | --- | --- |
-| `query` | bfloat16 | 分开输出为 `[T,N,512]`，合并输出为 `[T,N,576]`，NoPE 在前，RoPE 在后 |
-| `query_rope` | bfloat16 | 分开输出为 `[T,N,64]`，合并输出为 `[0]` |
+| `query` | bfloat16 | 分开输出为 `[T,N,512]`，合并输出为 `[T,N,576]`，`query_head_major=1` 时为 `[N,T,576]`。合并布局下 NoPE 在前，RoPE 在后 |
+| `query_rope` | bfloat16 | 分开输出为 `[T,N,64]`，合并输出或 `query_head_major=1` 时为 `[0]` |
 | `kv_cache` | float8_e4m3fn | `[P,S,1,656]` |
 | `kr_cache` | bfloat16 | `[0]` |
 | `dequant_scale_q_nope` | float32 | `[0]` |

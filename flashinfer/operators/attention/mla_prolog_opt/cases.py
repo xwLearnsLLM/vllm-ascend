@@ -41,6 +41,7 @@ def golden(
     qc_qr_scale=1.0,
     kc_scale=1.0,
     query_layout=0,
+    query_head_major=0,
 ):
     """Compute on CPU with logical (K,N) weights before any NZ conversion."""
 
@@ -77,9 +78,11 @@ def golden(
     qc, qr = up.bfloat16().unflatten(-1, (heads, width + 64)).split((width, 64), dim=-1)
     query = torch.einsum("thd,hdk->thk", qc.float(), weight_uk.float()).bfloat16()
     query_rope = rotate(qr)
-    if query_layout:
+    if query_layout or query_head_major:
         query = torch.cat((query, query_rope), dim=-1)
         query_rope = torch.empty(0, dtype=torch.bfloat16)
+    if query_head_major:
+        query = query.transpose(0, 1).contiguous()
 
     kv, kr = (x @ dequantize(weight_dkv_kr.T, scale_w_dkv_kr).T).split((512, 64), dim=-1)
     tiles = (rms_norm(kv, gamma_ckv, eps_ckv) * kc_scale).unflatten(-1, (4, 128))
