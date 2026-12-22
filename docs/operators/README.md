@@ -27,7 +27,7 @@
 | `backend` | `None` | 指定后端，接受字符串或 `Backend` 枚举；不传按 [后端路由](../concepts/backend-routing.md) 选择 |
 | `kernel_id` | `None` | 指定具体 kernel，取值见该页 `实现` 表 |
 
-`mla_prolog_a3`、`mla_prolog_opt`、`single_prefill_catlass`、`matmul`、`matmul_bias_silu` 以及模型命名空间下的 `deepseek_v4_1.compressor` 不走这条装配路径，保留各自手写的入口，签名以所在页的 `函数原型` 为准。
+`mla_prolog_a3`、`mla_prolog_opt`、`single_prefill_catlass`、`matmul`、`matmul_bias_silu` 以及模型命名空间下的 `deepseek_v4_1.compressor`、`hy_v4.key_pool_norm` 使用手写入口，签名以所在页的 `函数原型` 为准。其中 `hy_v4.key_pool_norm` 支持 `backend` 和 `kernel_id`，由算子分配输出，不接受 `out`。
 
 装配逻辑在 [`flashinfer/operators/runtime.py`](../../flashinfer/operators/runtime.py) 的 `public_function`。
 
@@ -61,6 +61,12 @@
 | 算子 | SoC | 说明 |
 | --- | --- | --- |
 | [`mega_gate`](models/deepseek_v4_1/mega_gate.md) | A2、A3、A5 | 融合 BF16 门控投影、TopK 路由与专家副本映射 |
+
+### HY V4
+
+| 算子 | SoC | 说明 |
+| --- | --- | --- |
+| [`key_pool_norm`](models/hy_v4/key_pool_norm.md) | A5 | Key 分组压缩、分页缓存与无缓存 RMSNorm 融合 |
 
 ### Kimi V3.1
 

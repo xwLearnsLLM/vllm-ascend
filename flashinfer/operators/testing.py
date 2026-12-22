@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import ExitStack
+import inspect
 import json
 import os
 from pathlib import Path
@@ -113,6 +114,7 @@ def numerical_cases(torch, torch_npu, name, *, first_only=False, kernel_id=None,
     call = public_function(name)
     observations = {}
     void_mutation = is_void_mutation(operator, cases)
+    supports_out = "out" in inspect.signature(call).parameters
     for index, configuration in enumerate(parameters[:1] if first_only else parameters):
         args, options, expected = cases.sample(torch, torch_npu, **configuration)
         if void_mutation:
@@ -133,20 +135,25 @@ def numerical_cases(torch, torch_npu, name, *, first_only=False, kernel_id=None,
         outputs = _outputs(call(*args, **options), output_count)
         if hasattr(cases, "verify_effect"):
             cases.verify_effect(torch, call, args, options, outputs)
-        supplied = tuple(
-            allocate_output(OutputSpec(tuple(t.shape), str(t.dtype).removeprefix("torch."), t.device)) for t in outputs
-        )
-        output_pointers = tuple(t.data_ptr() for t in supplied)
-        returned = _outputs(call(*args, out=supplied[0] if len(supplied) == 1 else supplied, **options), len(supplied))
-        assert all(a is b for a, b in zip(returned, supplied)), "out identity changed"
-        assert output_pointers == tuple(t.data_ptr() for t in supplied), "out storage changed"
+        results = [outputs]
+        if supports_out:
+            supplied = tuple(
+                allocate_output(OutputSpec(tuple(t.shape), str(t.dtype).removeprefix("torch."), t.device))
+                for t in outputs
+            )
+            output_pointers = tuple(t.data_ptr() for t in supplied)
+            out = supplied[0] if len(supplied) == 1 else supplied
+            returned = _outputs(call(*args, out=out, **options), len(supplied))
+            assert all(a is b for a, b in zip(returned, supplied)), "out identity changed"
+            assert output_pointers == tuple(t.data_ptr() for t in supplied), "out storage changed"
+            results.append(returned)
         assert pointers == tuple(t.data_ptr() for t in originals), "input storage changed"
         errors = []
         for index_out, (actual, reference) in enumerate(zip(outputs, expected)):
             actual, reference = comparison_values(cases, index_out, actual, reference)
             errors.append(float((actual - reference).abs().max()) if actual.numel() else 0.0)
         print(json.dumps(dict(case=configuration, max_abs=errors), sort_keys=True), flush=True)
-        for output_tuple in (outputs, returned):
+        for output_tuple in results:
             for index_out, (actual, reference, (atol, rtol)) in enumerate(zip(output_tuple, expected, tolerances)):
                 actual, reference = comparison_values(cases, index_out, actual, reference)
                 torch.testing.assert_close(actual, reference, atol=atol, rtol=rtol)
