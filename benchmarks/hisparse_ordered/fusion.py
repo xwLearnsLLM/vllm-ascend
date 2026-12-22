@@ -305,3 +305,59 @@ def premark(kernel):
     )
     s = once(s, "work[FE_BITMAP + ix] | work[PROTECTED + ix]", "work[PROTECTED + ix]")
     path.write_text(s)
+
+
+def pitched(kernel, prefix):
+    path = kernel / "hisparse_fused_quant_lightning_indexer_hit.cpp"
+    s = path.read_text()
+    if prefix < 2048:
+        s = once(
+            s,
+            "        }\n        // The mask pitch",
+            f"""        }} else {{
+            constexpr uint16_t prefix = {prefix};
+            constexpr uint16_t gap = (TOPK - prefix) / 8;
+            AscendC::DataCopyParams shape{{static_cast<uint16_t>(r.q), prefix / 8, gap, gap}};
+            auto ids = GM<int32_t>((GM_ADDR)x.topSrc);
+            AscendC::DataCopy(work[TEMP], ids[uint64_t(r.begin) * TOPK], shape);
+        }}
+        // The mask pitch""",
+        )
+    else:
+        a = s.index("        if (r.q == 1 || r.a > 32 * UNION_WORDS) {")
+        b = s.index("        // The mask pitch", a)
+        s = (
+            s[:a]
+            + """        uint64_t start = uint64_t(r.begin) * TOPK;
+        AscendC::DataCopy(work[TEMP], GM<int32_t>((GM_ADDR)x.topSrc)[start], r.q * TOPK);
+"""
+            + s[b:]
+        )
+    path.write_text(s)
+    path = kernel / "qlih_plan.h"
+    s = path.read_text()
+    a = s.index("    // Fetch each sorted miss")
+    b = s.index("    asc_syncthreads();", a)
+    if prefix == 2048:
+        s = (
+            s[:a]
+            + """    for (int j = first; j < limit; j += stride) Mark(bits, raw[j]);
+"""
+            + s[b:]
+        )
+        s = once(s, ",\n    __gm__ const int *src)\n{", ")\n{")
+        s = once(s, "IndexMisses(work, q, wordsNeeded, got, topSrc)", "IndexMisses(work, q, wordsNeeded, got)")
+    else:
+        s = (
+            s[:a]
+            + f"""    const int stop = route * TOPK + {prefix};
+    for (int j = first; j < limit && j < stop; j += stride) Mark(bits, raw[j]);
+    for (int j = first + {prefix}; j < limit; j += stride) {{
+        int id = L2Load(src + j);
+        raw[j] = id;
+        Mark(bits, id);
+    }}
+"""
+            + s[b:]
+        )
+    path.write_text(s)
