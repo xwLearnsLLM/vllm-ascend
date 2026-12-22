@@ -39,7 +39,7 @@ repos:
         args: [
             "-L",
             # nd/ND is the Ascend tensor format, not a misspelling of "and".
-            "CANN,cann,NNAL,nnal,ASCEND,ascend,EnQue,CopyIn,ArchType,AND,ND,nd,tbe,copyin,alog",
+            "CANN,cann,NNAL,nnal,ASCEND,ascend,EnQue,CopyIn,ArchType,AND,ND,nd,tbe,copyin,alog,dout",
             "--skip",
             "*.toml,*.py,*.cpp,*.hpp,*.c,*.h",
           ]

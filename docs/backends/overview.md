@@ -33,17 +33,17 @@ print(cap.to_dict())
 
 ## 算子族摘要
 
-| 算子族 | CANN | Ascend C | Triton | reference |
-| --- | --- | --- | --- | --- |
-| Attention | Partial | Partial | Not supported | Partial |
-| GEMM | Partial | Partial | Partial | Partial |
-| MoE | Partial | Partial | Not supported | Partial |
-| Norm | Supported | Not supported | Supported | Partial |
-| Activation | Supported | Not supported | Not supported | Partial |
-| RoPE | Supported | Not supported | Not supported | Partial |
-| Sampling | Supported | Not supported | Not supported | Partial |
-| KV cache | Partial | Not supported | Not supported | Partial |
-| State merge | Supported | Not supported | Not supported | Partial |
+| 算子族 | CANN | Ascend C | Triton | reference | CATLASS DSL |
+| --- | --- | --- | --- | --- | --- |
+| Attention | Partial | Partial | Not supported | Partial | Partial |
+| GEMM | Partial | Partial | Partial | Partial | Not supported |
+| MoE | Partial | Partial | Not supported | Partial | Not supported |
+| Norm | Supported | Not supported | Supported | Partial | Not supported |
+| Activation | Supported | Not supported | Not supported | Partial | Not supported |
+| RoPE | Supported | Not supported | Not supported | Partial | Not supported |
+| Sampling | Supported | Not supported | Not supported | Partial | Not supported |
+| KV cache | Partial | Not supported | Not supported | Partial | Not supported |
+| State merge | Supported | Not supported | Not supported | Partial | Not supported |
 
 族级标签归纳下表收录的实现与测试定义。新增登记随上方命令即时可查，专项支持说明按验证范围收录。
 
@@ -91,6 +91,8 @@ print(cap.to_dict())
 | <a id="op-deepseek-v41-mixed-quant-sparse-flash-mla"></a>`deepseek_v41.mixed_quant_sparse_flash_mla` | `catlass_dsl` | bfloat16, float16, uint8, int32, float32, none | Ascend950 | **Partial** — Tokens=1..16384; Heads=1..128; D=512；`TND`/`BSND` 与 `PA_BBND`（支持 `ori_kv`/`cmp_kv` 首轴非连续）；528 B FP8 + 288 B FP4 分页记录，覆盖 SWA/CSA/Draft；`capture_safe`（支持 `torch.npu.graph`）；需可选依赖 `ascend-catlass` 且 JIT 未禁用 | [test_mixed_quant_sparse_flash_mla](../../tests/operators/models/deepseek_v41/test_mixed_quant_sparse_flash_mla.py) |
 | <a id="op-glm-v5-lightning-indexer"></a>[`glm_v5.lightning_indexer`](../operators/models/glm_v5/lightning_indexer.md) | `catlass_dsl` | bfloat16, float16, int32 | Ascend950 | **Partial** — 支持 Ascend950DT 与 Ascend950PR（动态核数 + PR/DT 差异化分核）；BSND（任意 B≥1）/TND；任意正整数 S1/S2/T1/T2；N1∈[1,128], N2=1, D∈[16,256]（16 倍数）, topk_length∈[1,8192]；支持 `sparse_mode=0/1` 与 `return_value=False/True`；支持连续与非连续 ND 张量；JIT-only，依赖 `ascend-catlass` | [test_lightning_indexer](../../tests/operators/models/glm_v5/test_lightning_indexer.py) |
 | <a id="op-glm-v5-sparse-flash-mla-csa"></a>[`glm_v5.sparse_flash_mla_csa`](../operators/models/glm_v5/sparse_flash_mla_csa.md) | `catlass_dsl` | bfloat16, int32, float32 | Ascend950 | **Partial** — BSND / TND, RoPE, sinks, LSE, JIT-only | [test_sparse_flash_mla_csa](../../tests/operators/models/glm_v5/test_sparse_flash_mla_csa.py) |
+| <a id="op-glm-v5-sparse-flash-attention-grad"></a>[`glm_v5.sparse_flash_attention_grad`](../operators/models/glm_v5/sparse_flash_attention_grad.md) | `catlass_dsl` | bfloat16, float16, int32, float32, none | Ascend950 | **Partial** — BSND，物理 ND，B=1..4096，N1=64，N2=1，D=512，可选 RoPE（64 维），S1、S2=1..1048576，TopK=1024..8192 / 1024，稀疏块大小为 1；需启用 JIT，不支持图捕获或确定性执行 | [test_sparse_flash_attention_grad](../../tests/operators/models/glm_v5/test_sparse_flash_attention_grad.py) |
+| <a id="op-glm-v5-sparse-flash-mla-grad"></a>[`glm_v5.sparse_flash_mla_grad`](../operators/models/glm_v5/sparse_flash_mla_grad.md) | `catlass_dsl` | bfloat16, float16, int32, float32, none | Ascend950 | **Partial** — BSND，物理 ND，B=1..4096，N1=64，N2=1，D=512，可选 RoPE（64 维），S1、S2、S3=1..1048576，TopK=128..8192 / 128，滑窗 128，压缩比 1 或 4；需启用 JIT，不支持图捕获或确定性执行 | [test_sparse_flash_mla_grad](../../tests/operators/models/glm_v5/test_sparse_flash_mla_grad.py) |
 | <a id="op-hy-v4-key-pool-norm"></a>`hy_v4.key_pool_norm` | `ascendc` | float32, float16, bfloat16 | Ascend950 | **Partial** — 无缓存限 FP32 BSH，Ascend 950DT 实测通过 | [test_key_pool_norm](../../tests/operators/models/hy_v4/test_key_pool_norm.py) |
 | <a id="op-hy-v4-pool-key-indexer-metadata"></a>[`hy_v4.pool_key_indexer_metadata`](../operators/models/hy_v4/pool_key_indexer.md#pool_key_indexer_metadata) | `ascendc` | int64, int32 | Ascend950 | BSND/TND/PA，`topk` 为 token 预算，`pool_tail_k` 确定 B≤256；每请求（TND 每段）Q≤32768 token 且不超过逻辑 KV，K≤262144 个完整池 | [test_pool_key_indexer_metadata](../../tests/operators/models/hy_v4/pool_key_indexer/test_pool_key_indexer_metadata.py) |
 | <a id="op-hy-v4-pool-key-indexer"></a>[`hy_v4.pool_key_indexer`](../operators/models/hy_v4/pool_key_indexer.md#主算子) | `ascendc` | float8_e4m3fn, float32, int32, none | Ascend950 | 必传 `metadata`，N1=4/8/16/32/64，D=128，`pool_size` 1..128，`topk` 512/1024/2048 token；每请求最多 262144 个完整池，PA 页表宽度 `block_num` 1..16384；[模型分页解码快核 B=1..256](../operators/models/hy_v4/pool_key_indexer.md#调度策略) | [网络](../../tests/operators/models/hy_v4/pool_key_indexer/test_pool_key_indexer_network.py)、[通用](../../tests/operators/models/hy_v4/pool_key_indexer/test_pool_key_indexer_general.py)、[QLIV2 对比](../../tests/operators/models/hy_v4/pool_key_indexer/perf_pool_key_indexer_network.py) |
