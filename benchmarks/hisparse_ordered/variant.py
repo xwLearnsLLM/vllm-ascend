@@ -132,17 +132,142 @@ def direct_gather(text):
     )
 
 
+def fused_weights(kernel, overlap):
+    # As in Ordered QLI, copy the complete strided tile, widen BF16 and
+    # pre-scale in a single VF. QLIH consumes pre-scaled W even with one row.
+    path = kernel / "qli_v2_score_vector.h"
+    text = path.read_text()
+    start = "        for (uint32_t row = 0; row < ownedRows_; ++row) {"
+    begin = text.index(start, text.index("inline void LoadWeights()"))
+    end = text.index("    __aicore__ inline void LoadKeyScale(", begin)
+    if overlap:
+        text = text.replace(
+            "            // Preload only a scale block",
+            """            if (s2 == beginS2) PrepareWeights();
+            // Preload only a scale block""",
+        )
+        begin = text.index(start, text.index("inline void LoadWeights()"))
+        end = text.index("    __aicore__ inline void LoadKeyScale(", begin)
+    fence = (
+        ""
+        if overlap
+        else """        SyncLocalPipe<AscendC::HardEvent::MTE2_V>(AscendC::HardEvent::MTE2_V);
+        PrepareWeights();
+"""
+    )
+    text = (
+        text[:begin]
+        + """        const uint64_t row = queryBegin_ + group_ * queryTile_ + firstRow_;
+        const uint16_t n = static_cast<uint16_t>(ownedRows_);
+        const uint32_t wb = heads_ * sizeof(bfloat16_t);
+        const uint32_t sb = heads_ * sizeof(float);
+        const uint32_t wgap = (weightStride_ - heads_) * sizeof(bfloat16_t);
+        AscendC::DataCopyExtParams w{n, wb, wgap, (512U - wb) / 32U, 0U};
+        AscendC::DataCopyPadExtParams<bfloat16_t> wpad{false, 0U, 0U, 0U};
+        AscendC::DataCopyPad(weightSource_, weightsGm_[row * weightStride_], w, wpad);
+        AscendC::DataCopyExtParams s{n, sb, 0U, (512U - sb) / 32U, 0U};
+        AscendC::DataCopyPadExtParams<float> spad{false, 0U, 0U, 0U};
+        AscendC::DataCopyPad(queryScale_, queryScaleGm_[row * heads_], s, spad);
+"""
+        + fence
+        + """    }
+
+    __aicore__ inline void PrepareWeights()
+    {
+        PrepareScaled((__ubuf__ float *)weight_.GetPhyAddr(),
+                      (__ubuf__ bfloat16_t *)weightSource_.GetPhyAddr(),
+                      (__ubuf__ float *)queryScale_.GetPhyAddr(), static_cast<uint16_t>(ownedRows_));
+        VectorPipeBarrier();
+    }
+
+"""
+        + text[end:]
+    )
+    path.write_text(text)
+    path = kernel / "qli_v2_score_vf.h"
+    func = """__simd_vf__ inline void PrepareScaled(
+    __ubuf__ float *out, __ubuf__ bfloat16_t *raw, __ubuf__ float *scales, uint16_t rows)
+{
+    using namespace AscendC::MicroAPI;
+    constexpr static CastTrait widen = {RegLayout::ZERO, SatMode::UNKNOWN,
+        MaskMergeMode::ZEROING, AscendC::RoundMode::UNKNOWN};
+    auto all16 = CreateMask<bfloat16_t, MaskPattern::ALL>();
+    auto all32 = CreateMask<float, MaskPattern::ALL>();
+    // The A5 contract allows 32 or 64 heads per row.
+    for (uint16_t i = 0; i < rows; ++i) {
+        RegTensor<bfloat16_t> halves;
+        RegTensor<float> weights, scale;
+        LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(halves, raw + i * VECTOR_BYTES);
+        LoadAlign<float>(scale, scales + i * VECTOR_U16_LANES);
+        Cast<float, bfloat16_t, widen>(weights, halves, all16);
+        Mul(weights, weights, scale, all32);
+        StoreAlign<float>(out + i * VECTOR_U16_LANES, weights, all32);
+    }
+}
+
+"""
+    path.write_text(path.read_text().replace("// Each AIV owns", func + "// Each AIV owns"))
+
+
+def fixpipe_relu(kernel):
+    # The QLI BF16 Fixpipe branch issues separate UB writes because ReLU
+    # and dual destination are incompatible. Keep FP32 outputs for QLIH.
+    path = kernel / "qli_v2_score_cube.h"
+    text = path.read_text().replace("params.mSize = paddedRows_;", "params.mSize = paddedRows_ / 2U;")
+    text = text.replace(
+        "params.dualDstCtl = 1U;",
+        """params.dualDstCtl = 0U;
+        params.subBlockId = 0U;
+        params.reluEn = true;""",
+    )
+    anchor = "            l0c_[l0Slot * mBase_ * BLOCK_SIZE], params);"
+    text = text.replace(
+        anchor,
+        anchor
+        + """
+        params.subBlockId = 1U;
+        AscendC::Fixpipe<float, float, ROW_MAJOR_UB>(
+            result[resultSlot * VECTOR_U32_LANES],
+            l0c_[l0Slot * mBase_ * BLOCK_SIZE + (paddedRows_ / 2U) * 16U], params);""",
+    )
+    path.write_text(text)
+    path = kernel / "qli_v2_score_vf.h"
+    lines = path.read_text().splitlines(keepends=True)
+    assert sum("Relu(" in line for line in lines) == 6
+    path.write_text("".join(line for line in lines if "Relu(" not in line))
+
+
+def early_scales(kernel):
+    # Ordered FP8 loads both key scale vectors before the head loop.
+    path = kernel / "qli_v2_score_vf.h"
+    text = path.read_text()
+    prefix = "    AscendC::MicroAPI::RegTensor<float> leftScale, rightScale;"
+    begin = text.index(prefix)
+    end = text.index("    QliV2Bf16SortConstants constants;", begin)
+    before = text.index("    for (uint16_t head = 0;")
+    path.write_text(text[:before] + text[begin:end] + text[before:begin] + text[end:])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kernel", type=Path)
     parser.add_argument("--select", choices=("base", "vec", "ordered", "presort"), default="base")
     parser.add_argument("--dma", action="store_true")
     parser.add_argument("--unpack", action="store_true")
+    parser.add_argument("--weights", choices=("base", "fused", "overlap"), default="base")
+    parser.add_argument("--fix-relu", action="store_true")
+    parser.add_argument("--early-scales", action="store_true")
     args = parser.parse_args()
     if args.kernel.resolve() == SOURCE.resolve():
         parser.error("Pass a staged op_kernel directory")
     path = args.kernel / "qli_v2_topk_vf.h"
     text = path.read_text()
+    if args.weights != "base":
+        fused_weights(args.kernel, args.weights == "overlap")
+    if args.fix_relu:
+        fixpipe_relu(args.kernel)
+    if args.early_scales:
+        early_scales(args.kernel)
     if args.select == "vec":
         text = vector_only(text)
     if args.select in ("ordered", "presort"):
