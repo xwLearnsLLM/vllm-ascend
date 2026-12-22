@@ -7,16 +7,19 @@
 """Registration and metadata tests for Compressor without device launch.
 
 Covers the shared definition (one public entry, one Torch declaration with the
-``state_cache`` mutation) and the Ascend950 graph declaration. The oracle and
+``state_cache`` mutation) and per-SoC graph declarations. The oracle and
 shape-contract tests live in ``test_compressor.py``.
 """
 
 import inspect
+from dataclasses import replace
 from types import SimpleNamespace
+
+import pytest
 
 from flashinfer.npu import GraphCapability, graph_requirements
 from flashinfer.operators.models.deepseek_v4_1.compressor.operator import OPERATOR
-from flashinfer.runtime import HardwareSignature, InferenceSpec, InputSignature, dispatch
+from flashinfer.runtime import DispatchError, HardwareSignature, InferenceSpec, InputSignature, dispatch
 
 TENSOR_ARGUMENTS = (
     "x",
@@ -37,12 +40,30 @@ def test_every_implementation_shares_the_operator():
     from flashinfer.operators.implementation import implementations
 
     records = {d.kernel_id: d for d in implementations(domain="deepseek_v4_1") if d.op == OPERATOR.op}
-    assert set(records) == {"catlass_dsl/deepseek_v4_1/compressor/Ascend950"}
+    assert set(records) == {
+        "ascendc/deepseek_v4_1/compressor/native/Ascend910B",
+        "ascendc/deepseek_v4_1/compressor/native/Ascend910C",
+        "catlass_dsl/deepseek_v4_1/compressor/Ascend950",
+    }
     for declaration in records.values():
         descriptor = declaration.bind()
         assert descriptor.op == OPERATOR.op
         assert descriptor.capability_binding is not None
         assert callable(descriptor.runner)
+        assert graph_requirements(declaration.kernel_id) == (GraphCapability.CAPTURE_SAFE, ())
+        assert descriptor.graph_replay.validated_kernel_id == declaration.kernel_id
+
+
+def test_ascendc_recipe():
+    from flashinfer._resources import source_root
+    from flashinfer.ascendc.models.deepseek_v4_1.compressor.implementation import IMPLEMENTATIONS
+
+    recipe = IMPLEMENTATIONS[0].prepare_outputs(source_root())["recipe"]
+    assert recipe.package_op_type == "Compressor"
+    assert recipe.device_entry == "compressor"
+    assert recipe.host_entry == "aclnnCompressor"
+    assert recipe.tiling_host_entry == "TilingCompressor"
+    assert recipe.alias_pairs
 
 
 def test_public_contract_has_three_public_outputs_and_mutation():
@@ -79,11 +100,9 @@ def test_public_contract_has_three_public_outputs_and_mutation():
 
 
 def test_graph_registration_catlass_dsl():
-    assert graph_requirements("catlass_dsl/deepseek_v4_1/compressor/Ascend950") == (GraphCapability.CAPTURE_SAFE, ())
     from flashinfer.catlass_dsl.models.deepseek_v4_1.compressor.implementation import IMPLEMENTATION
 
     spec = IMPLEMENTATION.bind().graph_replay
-    assert spec.validated_kernel_id == IMPLEMENTATION.kernel_id
     assert spec.strategy == "none"
     assert spec.validation_tests == (
         "tests/operators/models/deepseek_v4_1/test_compressor.py::test_graph_capture_replay_catlass_dsl",
@@ -136,3 +155,10 @@ def test_ape_none_dispatch_keeps_absent_slot_out_of_nd_checks():
     )
     decision = dispatch(signature, HardwareSignature("Ascend950", 24))
     assert decision.kernel_id == "catlass_dsl/deepseek_v4_1/compressor/Ascend950"
+    for soc in ("Ascend910B", "Ascend910C"):
+        hardware = HardwareSignature(soc, 24)
+        assert dispatch(signature, hardware).kernel_id == f"ascendc/deepseek_v4_1/compressor/native/{soc}"
+        for layout in ("", "NZ"):
+            invalid = replace(signature, physical_layouts=(layout,) + signature.physical_layouts[1:])
+            with pytest.raises(DispatchError):
+                dispatch(invalid, hardware)

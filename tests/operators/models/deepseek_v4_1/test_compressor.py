@@ -5,7 +5,7 @@
 # ---------------------------------------------------------------------------
 
 """deepseek_v4_1.compressor: numerical acceptance through flashinfer.deepseek_v4_1.compressor
-(Ascend950 CATLASS DSL), CPU contract, state-cache and NPUGraph capture/replay tests.
+(Ascend C and CATLASS DSL), CPU contract, state-cache and NPUGraph capture/replay tests.
 """
 
 import pytest
@@ -17,6 +17,11 @@ from tests.operators.conftest import check_public_case, public_cases
 
 OP = "deepseek_v4_1.compressor"
 BACKEND = "catlass_dsl"
+
+
+@pytest.mark.parametrize("configuration", public_cases(OP, backend="ascendc"))
+def test_numerical_acceptance_ascendc(npu_runtime, aot_runtime, configuration):
+    check_public_case(npu_runtime, OP, configuration, backend="ascendc")
 
 
 # The Ascend950 CATLASS DSL acceptance deliberately does not take ``aot_runtime``:
@@ -965,29 +970,42 @@ def _valid_rows(expected):
 
 
 @pytest.mark.real_compile
+@pytest.mark.requires_soc("Ascend910B", "Ascend910C")
+@pytest.mark.parametrize("entry", ("facade", "torch.ops"))
+@torch.no_grad()
+def test_graph_capture_replay_ascendc(npu_runtime, aot_runtime, entry):
+    from flashinfer.runtime import current_hardware
+
+    kernel_id = f"ascendc/deepseek_v4_1/compressor/native/{current_hardware().soc_model}"
+    _check_graph_capture(npu_runtime, "decode_6x5120", entry, backend="ascendc", kernel_id=kernel_id)
+
+
+@pytest.mark.real_compile
 @pytest.mark.requires_soc("Ascend950")
 @pytest.mark.parametrize("entry", ("facade", "torch.ops"))
 @pytest.mark.parametrize("name", GRAPH_CASE_NAMES)
 @torch.no_grad()
 def test_graph_capture_replay_catlass_dsl(npu_runtime, name, entry):
+    _check_graph_capture(npu_runtime, name, entry, backend=BACKEND)
+
+
+def _check_graph_capture(npu_runtime, name, entry, **selectors):
     import flashinfer
 
     torch, torch_npu = npu_runtime
     args, options, expected = cases.sample(torch, torch_npu, **_configuration(name))
     if entry == "facade":
-        attributes = dict(options, backend=BACKEND)
+        attributes = dict(options, **selectors)
 
         def run():
             return flashinfer.deepseek_v4_1.compressor(*args, **attributes)
 
     else:
-        # The Torch schema carries the same attributes, including backend and
-        # kernel_id; pass backend so the call pins the Ascend950 kernel.
         from flashinfer.aclnn._ops import ensure_registered
 
         ensure_registered()
         attributes = {key: options[key] for key in ("cmp_ratio", "coff", "cache_mode", "grad_enabled")}
-        attributes["backend"] = BACKEND
+        attributes.update(selectors)
         operands = args + tuple(
             options[key] for key in ("ape", "state_block_table", "cu_seqlens", "seqused", "start_pos")
         )

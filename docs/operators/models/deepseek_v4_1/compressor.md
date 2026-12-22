@@ -9,13 +9,13 @@ DeepSeek V4.1 KV 压缩器算子：把 hidden state 经 `wkv`/`wgate` 投影后�
 
 | 产品 | 是否支持 |
 | --- | :---: |
-| Atlas A2 系列产品 | × |
-| Atlas A3 系列产品 | × |
+| Atlas A2 系列产品 | √ |
+| Atlas A3 系列产品 | √ |
 | Ascend950 系列 | √ |
 
 模型输入为 BF16，`H=5120`、`D=512`、`cmp_ratio=2`、`coff=1`、`cache_mode=2`、`grad_enabled=False`。单独调用 Compressor 也支持 BSH 布局。
 
-公共定义（`operator.py` 的校验与输出形状规则、同一份 CPU 参考实现与同一个公共入口）只有一份，设备实现为 Ascend950 的 CATLASS DSL kernel；本页的"实现""工作区与 host 开销""性能""数值验证"各节均描述该实现。
+A2、A3 和 A5 共用一套参数校验、输出形状推导、CPU 参考实现和 Torch 注册。框架按当前 SoC 选择后端。
 
 ## 功能说明
 
@@ -36,7 +36,7 @@ DeepSeek KV 压缩器。把 hidden state 沿 token 维压缩 `cmp_ratio` 倍：
 - **输出布局**：`[B,S,H]` 输入的 `cmp_kv` 为 `[B, ceil(S/cmp_ratio), D]`；`[T,H]` 输入默认为 `[min(T, T//cmp_ratio+B), D]`，各请求的完整组依次排列。TH 环回推理（`cmp_ratio=2, coff=1, cache_mode=2, grad_enabled=False`）改用 token 对齐的 `[T, D]`：每组写到该组最后一个 token 所在行，其余行清零。
 - **`softmax_score` / `kv`**：FP32 中间量，形状 `[组数, coff*cmp_ratio, D]`（`[B,S,H]` 输入为 `[B, ceil(S/cmp_ratio), coff*cmp_ratio, D]`），仅在 `grad_enabled=True` 时有意义；它们总是按声明形状分配。
 - **原地副作用**：`state_cache` 在 Torch schema 中声明为 `Tensor(a!)`（可变参数）；原地更新对调用方可见，不返回新张量。
-- **空输入**：仅 `x` 的 `B`/`S`（`[B,S,H]`）或 `T`（`[T,H]`）允许为 0；此时输出为对应空形状、不发射 kernel、`state_cache` 保持不变。`wkv`、`wgate`、`state_cache`、`ape` 等其余张量不能为空。
+- **空输入（A5）**：仅 `x` 的 `B`/`S`（`[B,S,H]`）或 `T`（`[T,H]`）允许为 0；此时输出为对应空形状、不发射 kernel、`state_cache` 保持不变。`wkv`、`wgate`、`state_cache`、`ape` 等其余张量不能为空。
 
 `cmp_kv` 中没有对应完整组的行（token 对齐布局以外的情况）不被 kernel 写入，调用方不应读取；测试侧由 `comparison_mask` 排除。
 
@@ -111,7 +111,7 @@ flashinfer.deepseek_v4_1.compressor(
 | `coff` | 标量 | int | `1` 或 `2`；`cache_mode=2` 时必须为 `1` |
 | `cache_mode` | 标量 | int | `1` 线性，`2` 环回 |
 | `grad_enabled` | 标量 | bool | 为真时写 `softmax_score` 与 `kv`，并关闭 token 对齐输出 |
-| `backend` | 标量 | str 或 None | 仅限关键字；指定执行后端，如 `"catlass_dsl"`，缺省按当前 SoC 自动路由 |
+| `backend` | 标量 | str 或 None | 仅限关键字；指定执行后端，可选 `"ascendc"` 或 `"catlass_dsl"`，缺省按当前 SoC 自动路由 |
 | `kernel_id` | 标量 | str 或 None | 仅限关键字；指定完整 Kernel ID，优先于后端选择，缺省由框架调度 |
 
 块表索引须在 `[0,blocks)` 内。线性模式下块号 0 表示跳过写入，非零块号不得重复；环形模式下块号 0 有效，各请求须分配不同物理块，`blocks>=B`。模型示例可使用 `state_cache=[25433,32,1024]`，单请求的 `state_block_table` 形状为 `[1]`。
@@ -150,7 +150,7 @@ cmp_kv, softmax_score, kv = flashinfer.deepseek_v4_1.compressor(
     x, wkv, wgate, state_cache, norm_weight,
     ape=ape, state_block_table=block_table, cu_seqlens=cu_seqlens,
     seqused=seqused, start_pos=start_pos,
-    cmp_ratio=2, coff=1, cache_mode=2, backend="catlass_dsl",
+    cmp_ratio=2, coff=1, cache_mode=2,
 )
 ```
 
@@ -158,7 +158,15 @@ cmp_kv, softmax_score, kv = flashinfer.deepseek_v4_1.compressor(
 
 | kernel ID | 平台 | 后端 | 编译方式 |
 | --- | --- | --- | --- |
+| `ascendc/deepseek_v4_1/compressor/native/Ascend910B` | Atlas A2 | `ascendc` | AOT |
+| `ascendc/deepseek_v4_1/compressor/native/Ascend910C` | Atlas A3 | `ascendc` | AOT |
 | `catlass_dsl/deepseek_v4_1/compressor/Ascend950` | Ascend950（A5） | `catlass_dsl` | 调用时 JIT |
+
+### A2/A3 Ascend C
+
+A2/A3 共用 [arch22 内核](../../../../csrc/kernels/models/deepseek_v4_1/compressor/op_kernel/arch22)，通过 ACLNN 调用对应 SoC 的预编译包。输入的批量和序列长度须为正，环形缓存仅支持推理，启用 `grad_enabled=True` 时请用线性缓存。两个目标均声明 `GraphCapability.CAPTURE_SAFE`。图回放测试 `test_graph_capture_replay_ascendc` 覆盖 Python 和 Torch 入口，比较有效输出及原地更新的 `state_cache`。
+
+### A5 CATLASS DSL
 
 设备 kernel 在 [`flashinfer/catlass_dsl/models/deepseek_v4_1/compressor/kernels.py`](../../../../flashinfer/catlass_dsl/models/deepseek_v4_1/compressor/kernels.py)，是单个 C1V2 混合 kernel（`core_ratio=C1V2`：每个 block 一个 Cube 核、两个 Vector 核）`compressor_fused`，按 `M_TILE * m_parts` 个 token 一轮（wave）推进：
 
@@ -243,6 +251,6 @@ Ascend950 实测：`cmp_kv` 最大绝对误差 7.8e-3（BF16）、6.1e-5（FP16�
 
 `test_compressor_sweep.py` 另有 17 条定向边界用例（`test_directed_edges`：非 2 次幂与 1/1023/1024 的 `block_size`、`cmp_ratio` 4 与 128 下带奇数前缀的环回绕回、0 token 请求、带部分请求与前缀的 token 对齐输出、H=10240 fp16 + grad、strided cache 的 coff 2）和一条回归用例 `test_batched_path_persists_tail_group_tokens`（多请求 D=128 批量路径尾组 token 的写回，线性与环回各一）。
 
-公共用例共 13 条，Ascend950 的 CATLASS DSL 实现（`catlass_dsl/deepseek_v4_1/compressor/Ascend950`）全部运行；用例不取 `aot_runtime`（该 fixture 会设 `FLASHINFER_NPU_JIT_DISABLE=1`，使调用时编译的后端不可用）。
+公共用例共 13 条。A2/A3 使用其中的 12 条，排除环形缓存的梯度用例。Ascend950 的 CATLASS DSL 实现（`catlass_dsl/deepseek_v4_1/compressor/Ascend950`）全部运行；用例不取 `aot_runtime`（该 fixture 会设 `FLASHINFER_NPU_JIT_DISABLE=1`，使调用时编译的后端不可用）。
 
 验收口径见 [测试与支持声明](../../../development/testing.md)，本机怎么跑见 [tests/README.md](../../../../tests/README.md#怎么跑)。

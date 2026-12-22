@@ -129,6 +129,13 @@ TOLERANCES = ((0.015625, 0.008), (0.0, 0.0), (0.0, 0.0))
 GRAD_TOLERANCES = ((0.015625, 0.008), (1.0e-5, 1.0e-5), (1.0e-4, 1.0e-4))
 
 
+def parameters_for(kernel_id):
+    # The arch22 kernel supports gradients only with a linear cache.
+    if kernel_id.startswith("ascendc/"):
+        return tuple(case for case in CASE_PARAMETERS if not (case["cache_mode"] == 2 and case.get("grad")))
+    return CASE_PARAMETERS
+
+
 def tolerances(configuration):
     return GRAD_TOLERANCES if configuration.get("grad") else TOLERANCES
 
