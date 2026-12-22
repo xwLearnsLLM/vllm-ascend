@@ -70,3 +70,131 @@ def rows(kernel, prefix):
             if (i == words || filled <= i * 32) {""",
     )
     path.write_text(s)
+
+
+def allocate(kernel, method):
+    path = kernel / "qlih_plan.h"
+    s = path.read_text()
+    if "a" in method:
+        # Accumulate all routes in a single word array.
+        start = s.index("    auto other = reinterpret_cast<__ubuf__ uint32_t *>(ids);")
+        end = s.index("    // The hit masks are final", start)
+        s = (
+            s[:start]
+            + """    // The whole block contributes to a single source bitmap.
+    if (!work[CONFIG + 11]) {
+        for (int i = tid; i < words; i += LANES) masks[i] = 0;
+        asc_syncthreads();
+    }
+    for (int j = first; j < limit; j += stride) Mark(bits, raw[j]);
+    asc_syncthreads();
+"""
+            + s[end:]
+        )
+        s = once(
+            s,
+            """        uint32_t word = masks[i] | masks[i + UNION_WORDS];
+        if (q > 2) word |= other[i] | other[i + UNION_WORDS];
+        masks[i] = word;
+        size += __popc(word);""",
+            """        size += __popc(masks[i]);""",
+        )
+        s = once(
+            s,
+            """        work[TEMP + CAP + j] = work[TEMP + CAP + UNION_WORDS + j] = 0;
+        work[CAP / 2 + j] = work[CAP / 2 + UNION_WORDS + j] = 0;""",
+            "        work[TEMP + CAP + j] = 0;",
+        )
+        s = s.replace("Clear the four route bitsets", "Clear the shared union bitmap")
+        s = s.replace(
+            """    // Each route gets its own UB bitset. The ID and destination arrays
+    // are dead until Prefix synchronizes the per-word OR reduction.
+    static_assert(2 * UNION_WORDS <= CAP);
+""",
+            "",
+        )
+    if "s" in method:
+        s = once(
+            s, "if (got < unique) asc_syncthreads();", "if (got < unique && work[METADATA + 3]) asc_syncthreads();"
+        )
+        s = once(
+            s,
+            "int j = got + Prefix(__popc(word), work + SUMS, ok);",
+            """// The scatter barrier below protects SUMS until the next scan.
+            int j = got + PlanPrefix(work, __popc(word), ok, false);""",
+        )
+        s = once(
+            s,
+            "            if (claimed) asc_atomic_or(bits + ix, static_cast<int>(claimed));",
+            """            if (claimed) {
+                if (offset && ix == first) asc_atomic_or(bits + ix, static_cast<int>(claimed));
+                else bits[ix] |= static_cast<int>(claimed);
+            }""",
+        )
+    if "f" in method:
+        s = once(
+            s,
+            "static_assert(CHOSEN + 8 * LANES <= STAGED_DST);",
+            """constexpr int FE_BITMAP = CHOSEN + 8 * LANES;
+static_assert(FE_BITMAP + LANES <= STAGED_DST);""",
+        )
+        s = once(
+            s,
+            """            if (slot < 0 || slot >= c || first[slot] != uint32_t(j)) work[CANDIDATES + j] = -1;
+        }""",
+            """            if (slot < 0 || slot >= c || first[slot] != uint32_t(j)) work[CANDIDATES + j] = -1;
+        }
+        // Exclude the entire valid candidate set from the first supplement.
+        // It is used only when all usable FE entries must be taken.
+        auto fe = reinterpret_cast<__ubuf__ uint32_t *>(work + FE_BITMAP);
+        for (int base = 0; base < c; base += LANES) {
+            int j = base + i;
+            BallotTo(fe, j, j < c && first[j] < 1024U);
+        }""",
+        )
+        s = once(
+            s,
+            "    int pos = PlanPrefix(work, size, unique, fuse);",
+            """    // Scan the first supplement in the upper bits, in circular order.
+    // If it is too short, leave the original two-phase search intact.
+    int ix = 0;
+    uint32_t freeSlots = 0;
+    if (fuse) {
+        const int c = work[METADATA + 6], cursor = work[METADATA + 3];
+        const int n = (c + 31) >> 5, offset = cursor & 31;
+        const int span = n + (offset != 0);
+        if (span <= LANES && tid < span) {
+            ix = (cursor >> 5) + tid;
+            if (ix >= n) ix -= n;
+            freeSlots = ~uint32_t(work[FE_BITMAP + ix] | work[PROTECTED + ix] | work[PREVIOUS + ix]);
+            if (ix == n - 1 && (c & 31)) freeSlots &= (1U << (c & 31)) - 1U;
+            if (!tid) freeSlots &= ~0U << offset;
+            if (tid == n) freeSlots &= (1U << offset) - 1U;
+        }
+    }
+    constexpr int split = 14, mask = (1 << split) - 1;
+    static_assert(CAP <= mask && (LANES * WARP) < (1 << (31 - split)));
+    int total = 0;
+    int pos = PlanPrefix(work, size + (__popc(freeSlots) << split), total, fuse);
+    const int before = pos >> split;
+    pos &= mask;
+    unique = total & mask;""",
+        )
+        s = once(
+            s,
+            "        AssignPrepared(work, ids + CAP, unique, lo, hi);",
+            """        AssignPrepared(work, ids + CAP, unique, lo, hi);
+        if (got < unique && (total >> split) >= unique - got) {
+            auto chosen = reinterpret_cast<__ubuf__ uint8_t *>(work + CHOSEN);
+            int j = got + before;
+            while (freeSlots && j < unique) {
+                uint32_t bit = freeSlots & (0U - freeSlots);
+                int slot = ix * 32 + __popc(bit - 1U);
+                ids[CAP + j++] = slot;
+                chosen[slot] = 1;
+                freeSlots &= freeSlots - 1U;
+            }
+            got = unique;
+        }""",
+        )
+    path.write_text(s)

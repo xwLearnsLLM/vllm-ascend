@@ -522,6 +522,7 @@ def main():
     parser.add_argument("--local-packed", action="store_true")
     parser.add_argument("--diagnostic", action="store_true")
     parser.add_argument("--rows", type=int, choices=(0, 128, 256, 512, 2048))
+    parser.add_argument("--alloc", choices=("a", "s", "f", "as", "af"))
     args = parser.parse_args()
     if args.kernel.resolve() == SOURCE.resolve():
         parser.error("Pass a staged op_kernel directory")
@@ -539,6 +540,8 @@ def main():
         local_packed(args.kernel)
     if args.rows is not None:
         fusion.rows(args.kernel, args.rows)
+    if args.alloc:
+        fusion.allocate(args.kernel, args.alloc)
     if args.diagnostic:
         if args.select != "base":
             parser.error("The diagnostic needs the original classifier")
