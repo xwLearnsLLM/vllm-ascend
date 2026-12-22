@@ -527,6 +527,7 @@ def main():
     parser.add_argument("--fuse", action="store_true")
     parser.add_argument("--two-piece", action="store_true")
     parser.add_argument("--stream", action="store_true")
+    parser.add_argument("--direct", action="store_true")
     args = parser.parse_args()
     if args.kernel.resolve() == SOURCE.resolve():
         parser.error("Pass a staged op_kernel directory")
@@ -546,6 +547,8 @@ def main():
         post.two_piece(args.kernel)
     if args.stream:
         post.stream(args.kernel)
+    if args.direct:
+        post.direct(args.kernel)
     if args.late:
         post.late(args.kernel)
     if args.warp:

@@ -264,3 +264,28 @@ struct HitSink {""",
         else if (packed) LaunchClassify""",
     )
     path.write_text(text)
+
+
+def direct(kernel):
+    path = kernel / "qlih_rows.h"
+    text = path.read_text()
+    text = text.replace(
+        "    for (int i = tid; i < words * 8; i += LANES)",
+        """    const int clearWords = Packed ? words * 8 : words;
+    for (int i = tid; i < clearWords; i += LANES)""",
+    )
+    text = text.replace(
+        "            if (slot >= 0 && slot < words * 32) seen[slot] = 1;",
+        """            if (slot >= 0 && slot < words * 32) {
+                if constexpr (Packed) seen[slot] = 1;
+                else asc_atomic_or(work + KEY_START + (slot >> 5), static_cast<int>(1U << (slot & 31)));
+            }""",
+    )
+    text = text.replace(
+        "        for (int j = 0; j < 8; ++j) {",
+        """        if constexpr (!Packed) {
+            mask = work[KEY_START + i];
+        } else for (int j = 0; j < 8; ++j) {""",
+    )
+    assert "asc_atomic_or(work + KEY_START" in text
+    path.write_text(text)
