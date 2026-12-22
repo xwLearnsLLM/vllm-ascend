@@ -77,6 +77,26 @@ def test_a_model_operator_is_not_reachable_from_the_flat_namespace():
     assert sparse_flash_attention is flashinfer.deepseek.sparse_flash_attention
 
 
+@pytest.mark.parametrize('name', ['pool_key_indexer', 'pool_key_indexer_metadata'])
+def test_hy_v4_model_exports_and_kernel_identity(name):
+    import flashinfer
+    from flashinfer.hy_v4 import pool_key_indexer, pool_key_indexer_metadata
+
+    assert 'hy_v4' in flashinfer.__all__ and 'models' not in flashinfer.__all__
+    assert not hasattr(flashinfer.models, 'hy_v4')
+    assert getattr(flashinfer.hy_v4, name) in (pool_key_indexer, pool_key_indexer_metadata)
+    assert name in flashinfer.hy_v4.__all__
+    assert not hasattr(flashinfer, name) and not hasattr(flashinfer.attention, name)
+    (record,) = (r for r in entries() if r['name'] == name and r['model'] == 'hy_v4')
+    assert record['op'] == 'hy_v4.' + name
+    assert record['module'] == 'flashinfer.operators.models.hy_v4.' + name + '.operator'
+    (native,) = (
+        d for _, _, d in discover_implementations(ROOT) if d.op == record['op'] and d.backend is Backend.ASCENDC
+    )
+    assert native.kernel_id == f'ascendc/hy_v4/{name}/native/Ascend950'
+    assert native.native.source_dir == 'csrc/kernels/models/hy_v4/' + name
+
+
 def test_custom_public_entry_is_only_exported_in_its_model_namespace():
     import flashinfer
     from flashinfer.step5 import index_region_score

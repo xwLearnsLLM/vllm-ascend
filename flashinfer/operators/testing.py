@@ -99,6 +99,9 @@ def comparison_values(cases, output_index, actual, reference):
     """Compare the entire output unless the author declares a valid range."""
     assert actual.shape == reference.shape, "reference output shape differs"
     actual = actual.cpu()
+    canonicalize = getattr(cases, 'canonicalize_output', None)
+    if canonicalize is not None:
+        actual, reference = canonicalize(output_index, actual, reference)
     mask_for = getattr(cases, "comparison_mask", None)
     if mask_for is not None:
         mask = mask_for(output_index, reference)

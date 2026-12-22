@@ -67,6 +67,8 @@
 | 算子 | SoC | 说明 |
 | --- | --- | --- |
 | [`key_pool_norm`](models/hy_v4/key_pool_norm.md) | A5 | Key 分组压缩、分页缓存与无缓存 RMSNorm 融合 |
+| [`pool_key_indexer_metadata`](models/hy_v4/pool_key_indexer.md#pool_key_indexer_metadata) | A5 | 按有效长度生成调度计划；每请求最多 32768 个 Q token、262144 个完整 K 池 |
+| [`pool_key_indexer`](models/hy_v4/pool_key_indexer.md#主算子) | A5 | 选择历史池并保留当前池可见部分，输出请求内 token 索引；[模型分页解码](models/hy_v4/pool_key_indexer.md#调度策略)在 B=1..256 均走快核 |
 
 ### Kimi V3.1
 
