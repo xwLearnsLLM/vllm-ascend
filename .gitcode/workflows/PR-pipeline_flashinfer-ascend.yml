@@ -177,6 +177,26 @@ stages:
               pr-id: "${{ atomgit.event.pull_request.number }}"
               project-name: Ascend-CANN
 
+      API_SCAN:
+        permissions:
+          repository: read
+          id-token: write
+        name: API_SCAN
+        if: ${{ jobs.Detect_file_changes.outputs.need_build_ut == 'yes' }}
+        select: selected_by_default
+        runs-on: [self-hosted, default, x86, cpu=16]
+        steps:
+          - name: checkout repository
+            uses: checkout
+            with:
+              ref: refs/merge-requests/${{ env.pr_id }}/merge
+          - name: setup-python
+            uses: setup-python
+            with:
+              version: 3.14.3
+          - name: api-scan
+            uses: openlibing/api-scan-action@v1.0.2
+
   stage_3:
     name: Build
     select: selected_by_default
