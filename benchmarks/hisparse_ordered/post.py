@@ -127,3 +127,66 @@ def slots(kernel, mode):
         1,
     )
     path.write_text(text)
+
+
+def two_piece(kernel):
+    path = kernel / "hisparse_fused_quant_lightning_indexer_hit.cpp"
+    text = path.read_text().replace(
+        "if (!balanced) return pages <= limit * parts;",
+        """if (!balanced) {
+            // A two-way split with one query group gives each core one
+            // job. No next QK tile can overwrite the start of vector UB.
+            return pages <= limit * parts ||
+                (groups == 1 && parts == 2 && r.a <= 65536U);
+        }""",
+    )
+    path.write_text(text)
+    path = kernel / "qli_v2_topk.h"
+    text = path.read_text().replace(
+        "        auto map = arena_[SLOT_MAP]",
+        """        constexpr uint32_t tailPages = PACKED_TILE_TOKENS / BLOCK_SIZE;
+        if (end - begin > tailPages) begin = end - tailPages;
+        auto map = arena_[SLOT_MAP]""",
+    )
+    text = text.replace(
+        "        if (sink.packed) {",
+        """        if (sink.packed && shardTokens > PACKED_TILE_TOKENS) {
+            ProcessSinglePass<true, true>(scores, scoreRowOffset, tokenStart, length,
+                split, partialPayload, partialScores, partialOffset, outputOffset, shardTokens);
+        } else if (sink.packed) {""",
+    )
+    i = text.index("    template<bool Packed>")
+    j = text.index("    __aicore__ inline void ProcessDoubleBuffer", i)
+    block = text[i:j].replace("template<bool Packed>", "template<bool Packed, bool Wide = false>")
+    block = block.replace("uint64_t outputOffset)", "uint64_t outputOffset, uint32_t shardTokens = 0)")
+    block = block.replace(
+        "using Layout = SinglePassLayout<Packed>;",
+        """using Layout = SinglePassLayout<Packed && !Wide>;
+        constexpr uint64_t shift = Wide ? SINGLE_PASS_UB_START : 0U;
+        // Selected scores reuse the dead tail of the temporary index
+        // array. Only the first 2048 indices are read by the score gather.
+        static_assert(SinglePassLayout<false>::TMP - SINGLE_PASS_UB_START +
+            2U * TOPK <= 72U * 1024U);
+        static_assert(76U * 1024U + SINGLE_PASS_TOKENS * 4U <= UB_BYTES);""",
+    )
+    block = block.replace("arena_[Layout::VALUES]", "arena_[Wide ? 72U * 1024U : Layout::VALUES]")
+    block = block.replace("].template ReinterpretCast", " - shift].template ReinterpretCast")
+    block = block.replace("Layout::VALUES - shift", "Layout::VALUES")
+    block = block.replace(
+        "            ResolveFirstSlots2048(",
+        """            uint32_t offset = SLOT_MAP;
+            if constexpr (Wide) {
+                // Load the head over retired histogram and index scratch.
+                const uint32_t count = shardTokens - PACKED_TILE_TOKENS;
+                offset -= count * sizeof(int32_t);
+                AscendC::GlobalTensor<int32_t> pool;
+                pool.SetGlobalBuffer(const_cast<__gm__ int *>(sink.pool));
+                SyncLocalPipe<AscendC::HardEvent::V_MTE2>(AscendC::HardEvent::V_MTE2);
+                AscendC::DataCopy(arena_[offset].template ReinterpretCast<int32_t>(), pool[tokenStart], count);
+                SyncLocalPipe<AscendC::HardEvent::MTE2_V>(AscendC::HardEvent::MTE2_V);
+            }
+            ResolveFirstSlots2048(""",
+    )
+    block = block.replace("arena_[SLOT_MAP]", "arena_[offset]")
+    assert "ProcessSinglePass<true, true>" in text and "uint32_t shardTokens = 0" in block
+    path.write_text(text[:i] + block + text[j:])

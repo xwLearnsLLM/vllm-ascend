@@ -525,6 +525,7 @@ def main():
     parser.add_argument("--warp", action="store_true")
     parser.add_argument("--slots", choices=("unroll", "issue", "normal"))
     parser.add_argument("--fuse", action="store_true")
+    parser.add_argument("--two-piece", action="store_true")
     args = parser.parse_args()
     if args.kernel.resolve() == SOURCE.resolve():
         parser.error("Pass a staged op_kernel directory")
@@ -540,6 +541,8 @@ def main():
         shard_scales(args.kernel, args.scales)
     if args.local_packed:
         local_packed(args.kernel)
+    if args.two_piece:
+        post.two_piece(args.kernel)
     if args.late:
         post.late(args.kernel)
     if args.warp:
