@@ -59,6 +59,8 @@
 
 | 算子 | SoC | 说明 |
 | --- | --- | --- |
+| [`bf16_gemm`](models/deepseek_v4_1/bf16_gemm.md) | A5 | DSV4.1 C2 与 LM head BF16 矩阵乘，固定 K/N，动态 M |
+| [`fp8_gemm`](models/deepseek_v4_1/fp8_gemm.md) | A5 | DSV4.1 Q-A/SWA-KV MXFP8/MXFP4 矩阵乘，固定 K/N，动态 M |
 | [`mega_gate`](models/deepseek_v4_1/mega_gate.md) | A2、A3、A5 | 融合 BF16 门控投影、TopK 路由与专家副本映射 |
 | [`engram_gate_fwd`](models/deepseek_v4_1/engram_gate_fwd.md) | A5 | Engram 门控前向，RMSNorm 点积经钳位带符号开方与 sigmoid 成门 |
 
