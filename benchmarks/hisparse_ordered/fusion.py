@@ -247,3 +247,40 @@ def direct(kernel):
     )
     s = once(s, "IndexMisses(work, q, wordsNeeded, got)", "IndexMisses(work, q, wordsNeeded, got, topSrc)")
     path.write_text(s)
+
+
+def mark(kernel):
+    # Claim destination slots directly while scattering the union.
+    path = kernel / "qlih_plan.h"
+    s = path.read_text()
+    a = s.index("    // Each valid slot occurs once.")
+    b = s.index("    if (lo >= 0) {", a)
+    s = (
+        s[:a]
+        + """    // Different candidates can share a protection word. Mark each
+    // destination in place while scattering logical-to-hot assignments.
+    auto bits = work + PROTECTED;
+"""
+        + s[b:]
+    )
+    s = once(s, "chosen[lo] = 1;", "Mark(bits, lo);")
+    s = once(s, "chosen[hi] = 1;", "Mark(bits, hi);")
+    s = s.replace("            auto chosen = reinterpret_cast<__ubuf__ uint8_t *>(work + CHOSEN);\n", "")
+    s = s.replace("chosen[slot] = 1;", "Mark(work + PROTECTED, slot);")
+    a = s.index("__simt_callee__ inline void ProtectPrepared")
+    b = s.index("// Warp 0", a)
+    s = s[:a] + s[b:]
+    a = s.index("    if (fuse) {\n        ProtectPrepared(work);")
+    b = s.index("    if (work[CONFIG + 11] &&", a)
+    s = s[:a] + s[b:]
+    s = once(s, "    ProtectPrepared(work);\n    asc_syncthreads();\n", "")
+    s = once(s, "    for (int j = i; j < work[CONFIG + 8] * 8; j += LANES) work[CHOSEN + j] = 0;\n", "")
+    s = s.replace(
+        "// whole 32-slot word in PREVIOUS and the matching 32 bytes in CHOSEN.", "// whole 32-slot word in PREVIOUS."
+    )
+    s = s.replace("constexpr int FE_BITMAP = CHOSEN + 8 * LANES;", "constexpr int FE_BITMAP = PREVIOUS + LANES;")
+    s = s.replace("constexpr int CHOSEN = PREVIOUS + LANES;\n", "")
+    s = s.replace("static_assert(CHOSEN + 8 * LANES <= STAGED_DST);\n", "")
+    s = once(s, "static_assert(PREVIOUS + 2 * CAP / WARP <= CHOSEN);", "static_assert(PREVIOUS + LANES <= STAGED_DST);")
+    assert "CHOSEN" not in s
+    path.write_text(s)
