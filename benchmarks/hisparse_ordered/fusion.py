@@ -284,3 +284,24 @@ def mark(kernel):
     s = once(s, "static_assert(PREVIOUS + 2 * CAP / WARP <= CHOSEN);", "static_assert(PREVIOUS + LANES <= STAGED_DST);")
     assert "CHOSEN" not in s
     path.write_text(s)
+
+
+def premark(kernel):
+    path = kernel / "qlih_plan.h"
+    s = path.read_text()
+    a = s.index("constexpr int FE_BITMAP")
+    b = s.index("// Only short unions", a)
+    s = s[:a] + ("static_assert(CHOSEN + 8 * LANES <= STAGED_DST);\n" if "CHOSEN" in s else "") + s[b:]
+    a = s.index("        }\n        // Exclude the entire valid candidate set")
+    b = s.index("\n    }\n    asc_syncthreads();", a)
+    s = (
+        s[:a]
+        + """            // Supplement runs only after every usable candidate has been
+            // claimed. All other valid entries are hits. Either way these
+            // slots are protected, so reuse the private history bitmap.
+            else Mark(work + PREVIOUS, slot);
+        }"""
+        + s[b:]
+    )
+    s = once(s, "work[FE_BITMAP + ix] | work[PROTECTED + ix]", "work[PROTECTED + ix]")
+    path.write_text(s)

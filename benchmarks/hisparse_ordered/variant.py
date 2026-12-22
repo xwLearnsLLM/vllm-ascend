@@ -525,6 +525,7 @@ def main():
     parser.add_argument("--alloc", choices=("a", "s", "f", "as", "af"))
     parser.add_argument("--direct", action="store_true")
     parser.add_argument("--mark", action="store_true")
+    parser.add_argument("--reuse", action="store_true")
     args = parser.parse_args()
     if args.kernel.resolve() == SOURCE.resolve():
         parser.error("Pass a staged op_kernel directory")
@@ -548,6 +549,8 @@ def main():
         fusion.direct(args.kernel)
     if args.mark:
         fusion.mark(args.kernel)
+    if args.reuse:
+        fusion.premark(args.kernel)
     if args.diagnostic:
         if args.select != "base":
             parser.error("The diagnostic needs the original classifier")
