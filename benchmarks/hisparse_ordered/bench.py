@@ -452,6 +452,54 @@ def profile(cases, args):
     summarize(cases, args.output, args.iters, args.rotations)
 
 
+def check_plan_edges(case):
+    """Check plan validity and stable slot assignments outside profiling."""
+    x, hit = case.x, case.hit
+    args = hit.op.args
+    cand, count = args[18:20]
+    assert cand.shape == (x.b, 1024)
+    old = cand.clone()
+    digest = hashlib.sha256()
+    m = case.desc["miss"]
+
+    def valid():
+        hit()
+        hit.check(x, case.logical, case.misses)
+        for t in (hit.snapshot, hit.src, hit.dst, hit.row_counts, hit.bits, hit.copy[:, :m], hit.victims[:, :m]):
+            digest.update(cpu(t).tobytes())
+
+    def rejected():
+        hit()
+        assert np.all(cpu(hit.snapshot)[:, 0] == -1)
+        assert np.all(cpu(hit.counts) == 0)
+        assert np.all(cpu(hit.src) == -1)
+        assert np.all(cpu(hit.dst) == -1)
+
+    valid()
+    # Duplicate, invalid, stale and partial candidate lists.
+    malformed = np.arange(1024, dtype=np.int32)
+    malformed[1::4] = malformed[::4]
+    malformed[2::8] = -1
+    malformed[3::8] = x.hot
+    cand.copy_(device(np.tile(malformed, (x.b, 1))))
+    for n in (1024, 513, 31, 0):
+        count.fill_(n)
+        valid()
+    cand.copy_(old)
+    count.fill_(1024)
+    # A missing page inside the hot prefix, a stale epoch and a null
+    # partial tail must independently invalidate each request.
+    for tensor, col in ((x.hot_table, 1), (args[17], 0), (x.resident, -1)):
+        if tensor is x.resident and x.length % PAGE == 0:
+            continue
+        prev = tensor.clone()
+        tensor[:, col].zero_()
+        rejected()
+        tensor.copy_(prev)
+    valid()
+    print("PLACEMENT", x.b, x.q, x.length, m, digest.hexdigest())
+
+
 def main():
     if not __debug__:
         raise RuntimeError("Assertions must be enabled for the correctness checks")
@@ -469,6 +517,7 @@ def main():
     parser.add_argument("--shuffle-pages", action="store_true", help="Permute physical key pages")
     parser.add_argument("--hash-scores", action="store_true", help="Hash all causal score keys for exact A/B checks")
     parser.add_argument("--ties", action="store_true", help="Use zero weights and require the first 2048 token IDs")
+    parser.add_argument("--check-plan-edges", action="store_true")
     args = parser.parse_args()
     if (
         args.hot < K * args.q
@@ -493,6 +542,8 @@ def main():
                 x.w.zero_()
             for miss in args.miss:
                 case = Case(x, miss)
+                if args.check_plan_edges:
+                    check_plan_edges(case)
                 if args.ties:
                     np.testing.assert_array_equal(case.logical, np.tile(np.arange(K), (x.t, 1)))
                 if args.hash_scores:
