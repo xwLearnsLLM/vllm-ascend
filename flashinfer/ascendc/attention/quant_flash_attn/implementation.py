@@ -24,56 +24,89 @@ E8M0_CONVERSION = TensorDtypeConversion(E8M0, "float8_e8m0")
 STORAGE_TYPES = (FP4, E8M0, "int32", "int8", "bfloat16", "float32", "none")
 
 
-def _input(name, dtype, shape, *, optional=False, alternative=(), conversion=None, allow_strided=False):
+def _input(name, dtype, shape, *, optional=False, alternatives=(), conversion=None, allow_strided=False):
     return TensorParameter(
         name,
         "input",
         dtype,
         shape,
         optional=optional,
-        shape_alternatives=(alternative,) if alternative else (),
+        shape_alternatives=alternatives,
         native_conversions=(conversion,) if conversion else (),
         allow_strided=allow_strided,
     )
 
 
-def _scale(name, shape, alternative, *, allow_strided=False):
-    return _input(name, E8M0, shape, alternative=alternative, conversion=E8M0_CONVERSION, allow_strided=allow_strided)
+def _scale(name, shape, alternatives, *, allow_strided=False):
+    return _input(name, E8M0, shape, alternatives=alternatives, conversion=E8M0_CONVERSION, allow_strided=allow_strided)
 
 
-payload = ("Pages", "KvAxis1", "KvAxis2", "PackedD")
-nz_payload = ("Pages", "KvHeads", "FractalD", "Page", 32)
+payload = ("KvOuter", "KvAxis1", "KvAxis2", "PackedD")
+nz_payload = ("KvOuter", "KvHeads", "FractalD", "Page", 32)
+tnd_payload = ("KvTokens", "KvHeads", "PackedD")
 TENSORS = (
-    _input("q", FP4, ("Tokens", "Heads", "PackedD"), conversion=FP4_CONVERSION),
-    _input("k", FP4, payload, alternative=nz_payload, conversion=FP4_CONVERSION, allow_strided=True),
-    _input("v", FP4, payload, alternative=nz_payload, conversion=FP4_CONVERSION, allow_strided=True),
-    _scale("q_descale", ("Tokens", "Heads", "ScaleD", 2), ("KvHeads", "Tokens", "Group", "ScaleD", 2)),
+    _input(
+        "q",
+        FP4,
+        ("Tokens", "Heads", "PackedD"),
+        alternatives=(("Batch", "QAxis1", "QAxis2", "PackedD"),),
+        conversion=FP4_CONVERSION,
+    ),
+    _input("k", FP4, payload, alternatives=(nz_payload, tnd_payload), conversion=FP4_CONVERSION, allow_strided=True),
+    _input("v", FP4, payload, alternatives=(nz_payload, tnd_payload), conversion=FP4_CONVERSION, allow_strided=True),
+    _scale(
+        "q_descale",
+        ("Tokens", "Heads", "ScaleD", 2),
+        (
+            ("QScaleAxis0", "QScaleAxis1", "QScaleAxis2", "ScaleD", 2),
+            ("Batch", "KvHeads", "SeqQ", "Group", "ScaleD", 2),
+        ),
+    ),
     _scale(
         "k_descale",
-        ("Pages", "KvAxis1", "KvAxis2", "ScaleD", 2),
-        ("Pages", "KvHeads", "PageTiles", "ScaleD", 16, 2),
+        ("KvOuter", "KvAxis1", "KvAxis2", "ScaleD", 2),
+        (
+            ("KvOuter", "KvHeads", "PageTiles", "ScaleD", 16, 2),
+            ("KvTokens", "KvHeads", "ScaleD", 2),
+        ),
         allow_strided=True,
     ),
     TensorParameter(
         "v_descale",
         "input",
         E8M0,
-        ("Pages", "VScaleAxis1", "VScaleAxis2", "D", 2),
-        shape_alternatives=(("Pages", "KvHeads", "ChannelTiles", "PageScale", 16, 2), ("KvHeads", "D", 2)),
+        ("KvOuter", "VScaleAxis1", "VScaleAxis2", "D", 2),
+        shape_alternatives=(
+            ("KvOuter", "KvHeads", "ChannelTiles", "PageScale", 16, 2),
+            ("KvHeads", "D", 2),
+            ("VScaleTokens", "KvHeads", "D", 2),
+        ),
         native_conversions=(E8M0_CONVERSION,),
         allow_strided=True,
     ),
-    _input("block_table", "int32", ("Batch", "PageSlots")),
+    _input("block_table", "int32", ("Batch", "PageSlots"), optional=True),
     _input("p_scale", "float32", (1,), optional=True),
-    _input("cu_seqlens_q", "int32", ("BatchPlusOne",)),
+    _input("cu_seqlens_q", "int32", ("BatchPlusOne",), optional=True),
     _input("cu_seqlens_kv", "int32", ("BatchPlusOne",), optional=True),
     _input("seqused_q", "int32", ("Batch",), optional=True),
-    _input("seqused_kv", "int32", ("Batch",)),
+    _input("seqused_kv", "int32", ("Batch",), optional=True),
     _input("sinks", "float32", ("Heads",), optional=True),
     _input("attn_mask", "int8", (2048, 2048), optional=True),
     _input("metadata", "int32", (1, "Schedule")),
-    TensorParameter("attn_out", "output", "bfloat16", ("Tokens", "Heads", "D")),
-    TensorParameter("softmax_lse", "output", "float32", (1,), shape_alternatives=(("Heads", "Tokens"),)),
+    TensorParameter(
+        "attn_out",
+        "output",
+        "bfloat16",
+        ("Tokens", "Heads", "D"),
+        shape_alternatives=(("Batch", "QAxis1", "QAxis2", "D"),),
+    ),
+    TensorParameter(
+        "softmax_lse",
+        "output",
+        "float32",
+        (1,),
+        shape_alternatives=(("Heads", "Tokens"), ("Batch", "LseHeads", "LseSeq")),
+    ),
 )
 
 ATTRIBUTES = (

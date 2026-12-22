@@ -42,7 +42,20 @@ const aclTensor* FiQuantFlashAttnMetadata(const aclTensor* cuSeqlensQOptional, c
            layoutQ, layoutQDescale, layoutKv, layoutOut, aicCoreNum, aivCoreNum, metadataDimNum, metadataRowSize,
            metaData);
 
-    static internal::AicpuTaskSpace space("FiQuantFlashAttnMetadata");
+    // Separate AICPU task cache per optional-input presence mask so toggling between
+    // TND/PA, TND/dense, BSND/dense, etc. in one process never reuses a mismatched schema.
+    const uint32_t optionalMask = (static_cast<uint32_t>(cuSeqlensQOptional != nullptr) << 3U) |
+                                  (static_cast<uint32_t>(cuSeqlensKvOptional != nullptr) << 2U) |
+                                  (static_cast<uint32_t>(sequsedQOptional != nullptr) << 1U) |
+                                  static_cast<uint32_t>(sequsedKvOptional != nullptr);
+    static std::array<std::unique_ptr<internal::AicpuTaskSpace>, 16> spaces = []() {
+        std::array<std::unique_ptr<internal::AicpuTaskSpace>, 16> arr;
+        for (size_t i = 0; i < arr.size(); ++i) {
+            arr[i] = std::make_unique<internal::AicpuTaskSpace>("FiQuantFlashAttnMetadata");
+        }
+        return arr;
+    }();
+    auto& space = *spaces[optionalMask];
 
     auto ret = ADD_TO_LAUNCHER_LIST_AICPU(
         FiQuantFlashAttnMetadata,

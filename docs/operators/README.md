@@ -35,7 +35,7 @@
 
 | 算子 | SoC | 说明 |
 | --- | --- | --- |
-| [`quant_flash_attn`](attention/quant_flash_attn.md) | A5、A2、A3 | C4A4 / INT8 分页量化注意力主算子 |
+| [`quant_flash_attn`](attention/quant_flash_attn.md) | A5、A2、A3 | C4A4（分页/稠密）/ INT8（分页）量化注意力主算子 |
 | [`quant_flash_attn_metadata`](attention/quant_flash_attn_metadata.md) | A5、A2、A3 | 为主算子生成设备侧调度表 |
 | [`mixed_quant_flash_attn`](attention/mixed_quant_flash_attn.md) | A5 | BF16 Q / FP4 KV 混合量化分页 GQA |
 | [`mixed_quant_flash_attn_metadata`](attention/mixed_quant_flash_attn_metadata.md) | A5 | 为混合量化主算子生成 FA/FD 调度表 |

@@ -96,6 +96,8 @@ def infer(args, layouts):
         kv_shape = (pages, page, kv_heads, dim)
 
     table = args["block_table"]
+    if table is None or args["cu_seqlens_q"] is None or args["seqused_kv"] is None:
+        raise ValueError("INT8 QFA requires block_table, cu_seqlens_q and seqused_kv")
     if table.ndim != 2 or not 0 < table.shape[0] <= MAX_BATCH or not 0 < table.shape[1] <= MAX_LENGTH // page:
         raise ValueError("block_table requires positive [B, Pmax] with B <= 256")
     batch, page_slots = table.shape

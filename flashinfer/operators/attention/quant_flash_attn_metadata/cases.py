@@ -5,7 +5,22 @@ from itertools import accumulate
 from ._cpu_golden import forward_metadata
 
 
-def golden(torch, *, dim, heads, kv_heads, q_lengths, kv_lengths, used_q, qscale_layout, mask_mode, aic, aiv):
+def golden(
+    torch,
+    *,
+    dim,
+    heads,
+    kv_heads,
+    q_lengths,
+    kv_lengths,
+    used_q,
+    qscale_layout,
+    mask_mode,
+    aic,
+    aiv,
+    layout_q="TND",
+    max_seqlen_q=-1,
+):
     forward = forward_metadata(
         dim=dim,
         heads=heads,
@@ -17,6 +32,8 @@ def golden(torch, *, dim, heads, kv_heads, q_lengths, kv_lengths, used_q, qscale
         mask_mode=mask_mode,
         aic=aic,
         aiv=aiv,
+        layout_q=layout_q,
+        max_seqlen_q=max_seqlen_q,
     )
     elements = 16 * (1 + 108 * len(q_lengths) * heads)
     capacity = (elements + 4095) // 4096 * 4096
@@ -35,12 +52,16 @@ def _sample_c4a4(
     heads=1,
     kv_heads=1,
     used_q=None,
-    qscale_layout="TND",
+    layout_q="TND",
+    qscale_layout=None,
     kv_layout="PA_BBND",
     mask_mode=0,
+    max_seqlen_q=-1,
+    max_seqlen_kv=-1,
 ):
     device = torch.device("npu", torch.npu.current_device())
     props = torch.npu.get_device_properties(device.index)
+    resolved_qscale = layout_q if qscale_layout is None else qscale_layout
     expected = golden(
         torch,
         dim=dim,
@@ -49,20 +70,34 @@ def _sample_c4a4(
         q_lengths=q_lengths,
         kv_lengths=kv_lengths,
         used_q=used_q,
-        qscale_layout=qscale_layout,
+        qscale_layout=resolved_qscale,
         mask_mode=mask_mode,
         aic=props.cube_core_num,
         aiv=props.vector_core_num,
+        layout_q=layout_q,
+        max_seqlen_q=max_seqlen_q,
     )
     options = dict(
-        cu_seqlens_q=torch.tensor((0, *accumulate(q_lengths)), dtype=torch.int32, device=device),
-        seqused_kv=torch.tensor(kv_lengths, dtype=torch.int32, device=device),
-        layout_q_descale=qscale_layout,
+        layout_q=layout_q,
+        layout_q_descale=resolved_qscale,
         layout_kv=kv_layout,
+        layout_out=layout_q,
         mask_mode=mask_mode,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_kv=max_seqlen_kv,
     )
+    if layout_q == "TND":
+        options["cu_seqlens_q"] = torch.tensor((0, *accumulate(q_lengths)), dtype=torch.int32, device=device)
+    else:
+        options["batch_size"] = len(q_lengths)
     if used_q is not None:
         options["seqused_q"] = torch.tensor(used_q, dtype=torch.int32, device=device)
+    elif layout_q != "TND" and max_seqlen_q < 0:
+        options["seqused_q"] = torch.tensor(q_lengths, dtype=torch.int32, device=device)
+    if kv_layout == "TND":
+        options["cu_seqlens_kv"] = torch.tensor((0, *accumulate(kv_lengths)), dtype=torch.int32, device=device)
+    elif kv_layout.startswith("PA_") or max_seqlen_kv < 0:
+        options["seqused_kv"] = torch.tensor(kv_lengths, dtype=torch.int32, device=device)
     return (heads, kv_heads, dim), options, expected
 
 

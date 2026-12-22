@@ -577,6 +577,81 @@ __aicore__ inline float GetCausalFirstVisibleRow(const SoftmaxFp32Mxfp4Params& p
     return static_cast<float>(firstRow);
 }
 
+// 功能：在 DN 布局（Q64 步长）下，将 UB 中 [validRows, 128] 的显式 uint8 掩码（非零为屏蔽）原地施加到
+//       [validN, 64] FP32 score 上（被屏蔽位置写为 INVALID_GROUP_EXPONENT）。
+__simd_vf__ inline void ApplyExplicitMaskDnVf(__ubuf__ float* scoreUb, __ubuf__ uint8_t* maskUb, uint32_t validRows,
+                                              uint32_t validN)
+{
+    MaskReg all = CreateMask<float, MaskPattern::ALL>();
+    uint32_t remainingN = validN;
+    MaskReg kvLo = UpdateMask<float>(remainingN);
+    MaskReg kvHi = UpdateMask<float>(remainingN);
+    RegTensor<float> invalid;
+    Duplicate(invalid, INVALID_GROUP_EXPONENT);
+    RegTensor<uint32_t> keyOffsets;
+    Arange(reinterpret_cast<RegTensor<int32_t>&>(keyOffsets), static_cast<int32_t>(0));
+    ShiftLefts(keyOffsets, keyOffsets, static_cast<int16_t>(6), all);  // k * 64
+    for (uint32_t row = 0; row < validRows; ++row) {
+        RegTensor<uint32_t> maskBytes, rowOffsets;
+        MaskReg maskedLo, maskedHi;
+        Adds(rowOffsets, keyOffsets, row, all);
+        LoadAlign<uint8_t, LoadDist::DIST_UNPACK4_B8>(reinterpret_cast<RegTensor<uint8_t>&>(maskBytes),
+                                                      maskUb + row * BaseApi::ND_P_TILE_TOKENS);
+        ShiftLefts(maskBytes, maskBytes, static_cast<int16_t>(24), all);
+        Compares<uint32_t, CMPMODE::NE>(maskedLo, maskBytes, 0U, kvLo);
+        Scatter(scoreUb, invalid, rowOffsets, maskedLo);
+        if (validN > ND_SCORE_REGISTER_KEYS) {
+            LoadAlign<uint8_t, LoadDist::DIST_UNPACK4_B8>(
+                reinterpret_cast<RegTensor<uint8_t>&>(maskBytes),
+                maskUb + row * BaseApi::ND_P_TILE_TOKENS + ND_SCORE_REGISTER_KEYS);
+            ShiftLefts(maskBytes, maskBytes, static_cast<int16_t>(24), all);
+            Compares<uint32_t, CMPMODE::NE>(maskedHi, maskBytes, 0U, kvHi);
+            Scatter(scoreUb + ND_SCORE_REGISTER_KEYS * VEC1_ROWS, invalid, rowOffsets, maskedHi);
+        }
+    }
+    LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
+}
+
+// 功能：在 ND 布局（每行 S128）下，将 UB 中 [qCount, 128] 的显式 uint8 掩码（非零为屏蔽）原地施加到
+//       [validRows, 128] FP32 score 上（并在未预缩放时同步乘 scoreScale，被屏蔽及 >=validN 位置写为
+//       INVALID_GROUP_EXPONENT），随后复用既有 Full/Tail Softmax VF。
+template <bool ScorePreScaled>
+__simd_vf__ inline void ApplyExplicitMaskNdVf(__ubuf__ float* scores, __ubuf__ uint8_t* maskUb, uint32_t validRows,
+                                              uint32_t validN, float scoreScale, uint32_t qGroupOffset,
+                                              uint32_t qGroupSize)
+{
+    MaskReg all = CreateMask<float, MaskPattern::ALL>();
+    uint32_t remainingN = validN;
+    MaskReg kvLo = UpdateMask<float>(remainingN);
+    MaskReg kvHi = UpdateMask<float>(remainingN);
+    RegTensor<float> invalid, x, y;
+    Duplicate(invalid, INVALID_GROUP_EXPONENT);
+    for (uint32_t row = 0; row < validRows; ++row) {
+        const uint32_t dq = (qGroupOffset + row) / qGroupSize;
+        LoadAlign(x, scores + row * BaseApi::ND_P_TILE_TOKENS);
+        LoadAlign(y, scores + row * BaseApi::ND_P_TILE_TOKENS + ND_SCORE_REGISTER_KEYS);
+        if constexpr (!ScorePreScaled) {
+            Muls(x, x, scoreScale, all);
+            Muls(y, y, scoreScale, all);
+        }
+        RegTensor<uint32_t> maskBytesLo, maskBytesHi;
+        MaskReg visibleLo, visibleHi;
+        LoadAlign<uint8_t, LoadDist::DIST_UNPACK4_B8>(reinterpret_cast<RegTensor<uint8_t>&>(maskBytesLo),
+                                                      maskUb + dq * BaseApi::ND_P_TILE_TOKENS);
+        LoadAlign<uint8_t, LoadDist::DIST_UNPACK4_B8>(reinterpret_cast<RegTensor<uint8_t>&>(maskBytesHi),
+                                                      maskUb + dq * BaseApi::ND_P_TILE_TOKENS + ND_SCORE_REGISTER_KEYS);
+        ShiftLefts(maskBytesLo, maskBytesLo, static_cast<int16_t>(24), all);
+        ShiftLefts(maskBytesHi, maskBytesHi, static_cast<int16_t>(24), all);
+        Compares<uint32_t, CMPMODE::EQ>(visibleLo, maskBytesLo, 0U, kvLo);
+        Compares<uint32_t, CMPMODE::EQ>(visibleHi, maskBytesHi, 0U, kvHi);
+        Select(x, x, invalid, visibleLo);
+        Select(y, y, invalid, visibleHi);
+        StoreAlign(scores + row * BaseApi::ND_P_TILE_TOKENS, x, all);
+        StoreAlign(scores + row * BaseApi::ND_P_TILE_TOKENS + ND_SCORE_REGISTER_KEYS, y, all);
+    }
+    LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
+}
+
 enum class NdVisibility { Full, Tail, Causal };
 
 // 功能：生成 ND 布局下单个查询行在 64 个 KV 通道上的可见性掩码（Causal 模式结合因果条件与有效 KV 掩码，其余直接复用
@@ -834,9 +909,35 @@ __aicore__ inline void SoftmaxDnChunkFp32(const LocalTensor<uint8_t>& packedProb
         chunkProbability, chunkExponent, maximum, scores, params.scoreScale, 0, params.validN);
 }
 
+// 功能：DN 布局下对已由外部搬入 UB 的显式掩码（[validRows, 128]，非零屏蔽）执行 Softmax 与 MXFP4 量化。
+template <uint32_t ChunkN, uint32_t TaskN, QuantSchema QUANT_SCHEMA = QuantSchema::CX_DELTA_QUANT,
+          bool ScorePreScaled = false>
+__aicore__ inline void SoftmaxDnChunkExplicitMaskFp32(const LocalTensor<uint8_t>& packedProbability,
+                                                      const LocalTensor<float>& taskGroupExponent,
+                                                      const LocalTensor<float>& runningGroupMaximum,
+                                                      const LocalTensor<float>& score,
+                                                      const LocalTensor<uint8_t>& maskUb,
+                                                      const SoftmaxFp32Mxfp4Params& params)
+{
+    if (params.validN == 0) {
+        return;
+    }
+    auto* chunkProbability = (__ubuf__ uint8_t*)packedProbability.GetPhyAddr() +
+                             params.s2Offset * (VEC1_ROWS / BaseApi::MXFP4_VALUES_PER_BYTE);
+    auto* chunkExponent =
+        (__ubuf__ float*)taskGroupExponent.GetPhyAddr() + params.s2Offset / QUANT_GROUP_SIZE * VEC1_ROWS;
+    auto* maximum = (__ubuf__ float*)runningGroupMaximum.GetPhyAddr();
+    auto* scores = (__ubuf__ float*)score.GetPhyAddr();
+    auto* maskPtr = (__ubuf__ uint8_t*)maskUb.GetPhyAddr();
+    ApplyExplicitMaskDnVf(scores, maskPtr, params.validRows, params.validN);
+    PipeBarrier<PIPE_V>();
+    SoftmaxQuantizeDnChunkFp32Vf<ChunkN, TaskN, false, QUANT_SCHEMA, false, ScorePreScaled>(
+        chunkProbability, chunkExponent, maximum, scores, params.scoreScale, 0, params.validN);
+}
+
 // 功能：ND 布局按 Q16 批次切分并循环调用 SoftmaxNdBatchedRowsVf，处理整个 S128 子块的所有有效查询行。
-// 输入：score 为当前子块 score 缓冲；params 为子块维度、偏移与掩码参数；模板参数 Visibility 指定 Full/Tail/Causal
-// 模式。 输出：packedProbability、taskGroupExponent 与 runningGroupMaximum 原地更新。
+// 输入：score 为当前子块 score 缓冲；params 为子块维度、偏移与掩码参数；模板参数 Visibility 指定
+// Full/Tail/Causal 模式。 输出：packedProbability、taskGroupExponent 与 runningGroupMaximum 原地更新。
 template <uint32_t ChunkN, uint32_t TaskN, QuantSchema Schema, bool ScorePreScaled, NdVisibility Visibility>
 __aicore__ inline void RunNdBatches(const LocalTensor<uint8_t>& packedProbability,
                                     const LocalTensor<float>& taskGroupExponent,
@@ -861,6 +962,33 @@ __aicore__ inline void RunNdBatches(const LocalTensor<uint8_t>& packedProbabilit
             packed + row * ND_PACKED_HALF_ROW_BYTES, exponents + row * (TaskN / QUANT_GROUP_SIZE), maximum + row,
             scores + row * ChunkN, params.scoreScale, count, params.validN, row, firstRow,
             static_cast<float>(params.qGroupSize));
+    }
+}
+
+// 功能：ND 布局下对已搬入 UB 的显式掩码执行 Softmax 与 MXFP4 量化。
+template <uint32_t ChunkN, uint32_t TaskN, QuantSchema Schema = QuantSchema::CX_DELTA_QUANT,
+          bool ScorePreScaled = false>
+__aicore__ inline void SoftmaxNdChunkExplicitMaskFp32(const LocalTensor<uint8_t>& packedProbability,
+                                                      const LocalTensor<float>& taskGroupExponent,
+                                                      const LocalTensor<float>& runningGroupMaximum,
+                                                      const LocalTensor<float>& score,
+                                                      const LocalTensor<uint8_t>& maskUb,
+                                                      const SoftmaxFp32Mxfp4Params& params)
+{
+    if (params.validN == 0) {
+        return;
+    }
+    const uint32_t qGroupOffset = static_cast<uint32_t>(params.qGs1Start % params.qGroupSize);
+    ApplyExplicitMaskNdVf<ScorePreScaled>((__ubuf__ float*)score.GetPhyAddr(), (__ubuf__ uint8_t*)maskUb.GetPhyAddr(),
+                                          params.validRows, params.validN, params.scoreScale, qGroupOffset,
+                                          params.qGroupSize);
+    PipeBarrier<PIPE_V>();
+    if (params.validN == ChunkN) {
+        RunNdBatches<ChunkN, TaskN, Schema, true, NdVisibility::Full>(packedProbability, taskGroupExponent,
+                                                                      runningGroupMaximum, score, params);
+    } else {
+        RunNdBatches<ChunkN, TaskN, Schema, true, NdVisibility::Tail>(packedProbability, taskGroupExponent,
+                                                                      runningGroupMaximum, score, params);
     }
 }
 

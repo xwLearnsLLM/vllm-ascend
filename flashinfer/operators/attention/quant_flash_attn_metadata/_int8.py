@@ -22,6 +22,8 @@ def infer(args, layouts):
     ):
         raise ValueError("INT8 QFA metadata requires matching D/Dv and valid GQA heads")
     cu_q, used_q, used_kv = (args[name] for name in ("cu_seqlens_q", "seqused_q", "seqused_kv"))
+    if cu_q is None or used_kv is None:
+        raise ValueError("INT8 QFA metadata requires cu_seqlens_q and seqused_kv")
     if cu_q.ndim != 1 or not 2 <= cu_q.shape[0] <= MAX_BATCH + 1:
         raise ValueError("cu_seqlens_q requires shape [B+1] with B in [1, 256]")
     batch = cu_q.shape[0] - 1

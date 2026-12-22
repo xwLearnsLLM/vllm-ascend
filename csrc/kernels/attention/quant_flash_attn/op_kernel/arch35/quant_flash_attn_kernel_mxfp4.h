@@ -173,19 +173,22 @@ public:
         this->pipe_ = tPipe;
         InitConstInfo(tiling);
         constInfo_.needInitOutput = ((__gm__ uint32_t*)metadata)[QFA_HEAD_NEED_INIT_OUTPUT_INDEX] != 0;
+        if constexpr (LAYOUT_Q != LayOutTypeEnum::LAYOUT_TND) {
+            if (constInfo_.seqUsedQSize != 0) {
+                constInfo_.needInitOutput = true;
+            }
+        }
         constInfo_.enableFlashDecode = static_cast<bool>(((__gm__ uint32_t*)metadata)[1]);
 
         valuePtr_ = value;
 
-        // 当前 LAYOUT_Q 只为 LayOutTypeEnum::LAYOUT_TND
         if constexpr (LAYOUT_Q == LayOutTypeEnum::LAYOUT_TND) {
             cuSeqLensGmQ_.SetGlobalBuffer((__gm__ int32_t*)cuSeqLensQ, constInfo_.cuSeqLensQSize + 1);
             seqUsedGmQ_.SetGlobalBuffer((__gm__ int32_t*)sequsedQ, constInfo_.seqUsedQSize);
         } else {
             seqUsedGmQ_.SetGlobalBuffer((__gm__ int32_t*)sequsedQ, constInfo_.seqUsedQSize);
         }
-        // 当前 LAYOUT_KV 只为 PA
-        if constexpr (LAYOUT_KV == LayOutTypeEnum::LAYOUT_TND) {
+        if constexpr (!PAGE_ATTENTION && LAYOUT_KV == LayOutTypeEnum::LAYOUT_TND) {
             cuSeqLensGmKv_.SetGlobalBuffer((__gm__ int32_t*)cuSeqLensKv, constInfo_.cuSeqLensKVSize + 1);
             seqUsedGmKv_.SetGlobalBuffer((__gm__ int32_t*)sequsedKv, constInfo_.seqUsedKvSize);
         } else {
@@ -216,10 +219,10 @@ public:
         if ASCEND_IS_AIC {
             if constexpr (LAYOUT_Q == LayOutTypeEnum::LAYOUT_TND) {
                 cubeBlock_.InitCubeBlock(tPipe, query, key, value, blockTable, dequantScaleQuery, dequantScaleKey,
-                                         dequantScaleValue, qCuSeqLensParser_, kvCuSeqLensParser_);
+                                         dequantScaleValue, workspace, qCuSeqLensParser_, kvCuSeqLensParser_);
             } else {
                 cubeBlock_.InitCubeBlock(tPipe, query, key, value, blockTable, dequantScaleQuery, dequantScaleKey,
-                                         dequantScaleValue, qSeqUsedParser_, kvSeqUsedParser_);
+                                         dequantScaleValue, workspace, qSeqUsedParser_, kvSeqUsedParser_);
             }
         }
         if constexpr (FLASH_DECODE) {
@@ -282,6 +285,8 @@ public:
         constInfo_.seqUsedKvSize = qfaBaseParams.seqUsedKvSize;
         constInfo_.scaleValue = static_cast<float>(qfaBaseParams.scaleValue);
         constInfo_.coreNum = qfaBaseParams.coreNum;
+        constInfo_.isQDescalePacked = qfaBaseParams.isQDescalePacked != 0;
+        constInfo_.hasExplicitMask = qfaBaseParams.hasExplicitMask != 0;
         constInfo_.sparseMode = qfaAttenMaskParams.sparseMode;
         constInfo_.preTokens = qfaAttenMaskParams.winLefts;
         constInfo_.nextTokens = qfaAttenMaskParams.winRights;
@@ -427,8 +432,12 @@ public:
                     AttentionCommon::Min(static_cast<uint64_t>(s2BaseSize), actSeqLensKv_ - task.s2Idx);
                 if constexpr (USE_DN) {
                     task.dnFirstRowVisibleEnd = dnFirstRowVisibleEnd;
+                    // 显式 mask 需保留主对角线位置（d == validN - 1）给显式掩码路径消费非紧凑 score；
+                    // 仅严格低于对角线（kvEnd < dnFirstRowVisibleEnd，即 d >= validN）才使用紧凑 score。
+                    const int64_t compactVisibleEnd =
+                        (HAS_MASK && constInfo_.hasExplicitMask) ? (dnFirstRowVisibleEnd - 1) : dnFirstRowVisibleEnd;
                     const int64_t visible =
-                        ClipMxfp4SInnerToken(dnFirstRowVisibleEnd - task.s2Idx, 0, task.actSingleLoopS2Size);
+                        ClipMxfp4SInnerToken(compactVisibleEnd - task.s2Idx, 0, task.actSingleLoopS2Size);
                     task.compactScoreTokens =
                         rows <= DN_COMPACT_MAX_ROWS ? static_cast<uint32_t>(visible) / s2SplitSize * s2SplitSize : 0U;
                 }
@@ -437,7 +446,9 @@ public:
                 if constexpr (isCube) {
                     task.n2Idx = kvHead;
                     if (rows != 0 && task.actSingleLoopS2Size != 0) {
-                        cubeBlock_.CacheKvPageIndices(task);
+                        if constexpr (PAGE_ATTENTION) {
+                            cubeBlock_.CacheKvPageIndices(task);
+                        }
                         cubeBlock_.template PrefetchKvL1<true>(task, KeySlotOf(task.loop));
                     }
                 } else {

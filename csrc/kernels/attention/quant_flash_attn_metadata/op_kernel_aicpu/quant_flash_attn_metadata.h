@@ -33,6 +33,7 @@ constexpr uint32_t HEAD_M_BASE_SIZE_INDEX = 2U;
 constexpr uint32_t HEAD_S2_BASE_SIZE_INDEX = 3U;
 constexpr uint32_t HEAD_AIC_NUM_INDEX = 4U;
 constexpr uint32_t HEAD_AIV_NUM_INDEX = 5U;
+constexpr uint32_t HEAD_STD_DECODE_INDEX = 6U;
 constexpr uint32_t HEAD_NEED_INIT_OUTPUT_INDEX = 15U;
 
 constexpr uint32_t FA_BN_START_INDEX = 0U;

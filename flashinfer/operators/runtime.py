@@ -198,6 +198,11 @@ def public_function(name):
         arguments["backend"] = getattr(arguments.get("backend"), "value", arguments.get("backend"))
         ensure_registered()
         if out is None:
+            if not any(isinstance(v, torch.Tensor) for v in arguments.values()):
+                _, invocation = metadata(name, arguments, check_layouts=True)
+                outputs = tuple(allocate_output(spec) for spec in invocation.outputs)
+                getattr(torch.ops.flashinfer, name + "_out")(**arguments, **dict(zip(output_names, outputs)))
+                return outputs[0] if len(outputs) == 1 else outputs
             return getattr(torch.ops.flashinfer, name)(**arguments)
         outputs = (out,) if len(output_names) == 1 and isinstance(out, torch.Tensor) else out
         if not isinstance(outputs, (tuple, list)) or len(outputs) != len(output_names):

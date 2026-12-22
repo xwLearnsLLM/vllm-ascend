@@ -91,6 +91,7 @@ private:
     uint32_t groupSize_ = 0;
     uint32_t mBaseSize_ = NUM_64;
     uint32_t s2BaseSize_ = NUM_128;
+    bool isStdDecode_ = false;
     bool needInitOutput_ = false;
     load_balance::DeviceInfo deviceInfo;
     load_balance::BaseInfo baseInfo;

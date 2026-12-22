@@ -58,26 +58,31 @@ public:
                       QUANT_SCHEMA == QuantSchema::CX_DELTA_QUANT,
                   "Unsupported MXFP4 P quantization schema");
     static constexpr bool ENABLE_QF322F32_PRE = enableQf322F32Pre;
+    static constexpr bool IS_TND_LAYOUT = (layout == LayOutTypeEnum::LAYOUT_TND);
     static constexpr ActualSeqLensMode Q_MODE = GetQActSeqMode<layout>();
     static_assert(mBaseSize == 128 && dBaseSize == dVBaseSize &&
                       ((dBaseSize == 128 && s2BaseSize == 256) || (dBaseSize == 256 && s2BaseSize == 128)),
                   "MXFP4 Vector 只支持 M128/D128/N256 和 M128/D256/N128");
-    static_assert(layout == LayOutTypeEnum::LAYOUT_TND, "MXFP4 首版只支持 TND Q");
-    static_assert(outLayout == LayOutTypeEnum::LAYOUT_TND || outLayout == LayOutTypeEnum::LAYOUT_NTD,
-                  "MXFP4 输出布局必须为 TND 或 NTD");
+    static_assert(layout == LayOutTypeEnum::LAYOUT_TND || layout == LayOutTypeEnum::LAYOUT_BSH ||
+                      layout == LayOutTypeEnum::LAYOUT_BNSD,
+                  "MXFP4 Q 布局必须为 TND, BSND 或 BNSD");
+    static_assert(outLayout == layout, "MXFP4 输出布局必须与 Q 布局一致");
     static_assert(IsSameType<T, float>::value && IsSameType<OUTPUT_T, bfloat16_t>::value,
                   "MXFP4 使用 FP32 中间计算和 BF16 输出");
+    static constexpr uint32_t EXPLICIT_MASK_UB_BYTES = VEC_ROWS * s2SplitSize;  // 64 * 128 = 8 KiB
     using OUT_T = OUTPUT_T;
     using MM1_OUT_T = T;
     using MM2_OUT_T = T;
     using ConstInfoX = ConstInfo_t;
-    using QSeqParserType = ActualSeqLensParser<Q_MODE, int32_t, true>;
+    using QSeqParserType = typename std::conditional<IS_TND_LAYOUT, ActualSeqLensParser<Q_MODE, int32_t, true>,
+                                                     ActualSeqLensParser<Q_MODE, int32_t>>::type;
     using CrossBufferType = CVCrossBuffer<PRELOAD_N, s1TemplateType, s2TemplateType, dTemplateType, dVTemplateType>;
     GlobalTensor<OUTPUT_T> attentionOutGm_;
     GlobalTensor<float> softmaxLseGm_;
     GlobalTensor<float> accumOutGm_;
     GlobalTensor<float> softmaxFDSumGm_;
     GlobalTensor<float> softmaxFDMaxGm_;
+    GlobalTensor<uint8_t> attenMaskGm_;
     // FD carries integer binary references and raw PV; C4 never uses C8's external Pscale.
     float pScaleValue_ = 1.0F;
 
@@ -92,6 +97,11 @@ public:
         attentionOutGm_.SetGlobalBuffer(reinterpret_cast<__gm__ OUTPUT_T*>(attentionOut));
         if (constInfo_.isSoftmaxLseEnable) {
             softmaxLseGm_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(softmaxLse));
+        }
+        if constexpr (HAS_MASK) {
+            if (constInfo_.hasExplicitMask && attenMask != nullptr) {
+                attenMaskGm_.SetGlobalBuffer(attenMask);
+            }
         }
         if constexpr (FLASH_DECODE) {
             if (constInfo_.enableFlashDecode) {
@@ -114,7 +124,13 @@ public:
         if (!constInfo_.needInitOutput) {
             return;
         }
-        const uint64_t totalQueryRows = querySeqParser_->GetTSize() * constInfo_.realN2Size * constInfo_.realGSize;
+        uint64_t totalTokens = 0;
+        if constexpr (IS_TND_LAYOUT) {
+            totalTokens = querySeqParser_->GetTSize();
+        } else {
+            totalTokens = static_cast<uint64_t>(constInfo_.bSize) * constInfo_.s1Size;
+        }
+        const uint64_t totalQueryRows = totalTokens * constInfo_.realN2Size * constInfo_.realGSize;
         const uint64_t rowsPerCore = (totalQueryRows + 2 * constInfo_.coreNum - 1) / (2 * constInfo_.coreNum);
         const uint64_t firstRow = static_cast<uint64_t>(constInfo_.aivIdx) * rowsPerCore;
         if (firstRow < totalQueryRows) {
@@ -174,9 +190,10 @@ public:
 
     static __aicore__ inline constexpr uint32_t GetTransientUbSize()
     {
-        // P 使用独立双槽；D256 输出复用已消费的 PV，独立临时区只保留 Pscale。
+        // P 使用独立双槽；D256 输出复用已消费的 PV，独立临时区保留 Pscale，并在 HAS_MASK 下兼作显式 mask 8KiB 暂存区。
         // FD 另行复用已退休的 PV/history O，不占用此临时区。
-        return (REUSE_PV_OUTPUT ? 0U : OUTPUT_SCRATCH_BYTES) + 3 * STATISTICS_BYTES;
+        const uint32_t baseSize = (REUSE_PV_OUTPUT ? 0U : OUTPUT_SCRATCH_BYTES) + 3 * STATISTICS_BYTES;
+        return (HAS_MASK && baseSize < EXPLICIT_MASK_UB_BYTES) ? EXPLICIT_MASK_UB_BYTES : baseSize;
     }
     static_assert(GetFdReuseUbOffset() % 32 == 0 && GetFdReuseUbSize() % 32 == 0,
                   "MXFP4 FD reusable UB region must be 32-byte aligned");
@@ -193,6 +210,10 @@ public:
         // 持久事件必须 Alloc 占用 ID；Fetch 只查询空闲 ID，会令多个槽取到同一 ID。
         vectorToCopyEvent_ = tPipe_->AllocEventID<HardEvent::V_MTE3>();
         copyToVectorEvent_ = tPipe_->AllocEventID<HardEvent::MTE3_V>();
+        if constexpr (HAS_MASK) {
+            maskCopyToVecEvent_ = tPipe_->AllocEventID<HardEvent::MTE2_V>();
+            maskVecToCopyEvent_ = tPipe_->AllocEventID<HardEvent::V_MTE2>();
+        }
         for (uint32_t slot = 0; slot < P_SLOT_COUNT; ++slot) {
             pVectorToCopyEvents_[slot] = tPipe_->AllocEventID<HardEvent::V_MTE3>();
             pCopyToVectorEvents_[slot] = tPipe_->AllocEventID<HardEvent::MTE3_V>();
@@ -208,6 +229,10 @@ public:
             WaitFlag<HardEvent::MTE3_V>(pCopyToVectorEvents_[slot]);
             tPipe_->ReleaseEventID<HardEvent::V_MTE3>(pVectorToCopyEvents_[slot]);
             tPipe_->ReleaseEventID<HardEvent::MTE3_V>(pCopyToVectorEvents_[slot]);
+        }
+        if constexpr (HAS_MASK) {
+            tPipe_->ReleaseEventID<HardEvent::MTE2_V>(maskCopyToVecEvent_);
+            tPipe_->ReleaseEventID<HardEvent::V_MTE2>(maskVecToCopyEvent_);
         }
         tPipe_->ReleaseEventID<HardEvent::V_MTE3>(vectorToCopyEvent_);
         tPipe_->ReleaseEventID<HardEvent::MTE3_V>(copyToVectorEvent_);
@@ -234,13 +259,20 @@ public:
         if constexpr (USE_DN) {
             aivFirstRowVisibleEnd = runInfo.dnFirstRowVisibleEnd + firstRow;
             const int64_t taskEnd = static_cast<int64_t>(runInfo.s2Idx) + runInfo.actSingleLoopS2Size;
-            overwritesProbability = validRows != 0 && runInfo.actSingleLoopS2Size == s2BaseSize &&
-                                    (!HAS_MASK || taskEnd <= aivFirstRowVisibleEnd);
+            const int64_t fullVisibleEnd =
+                (HAS_MASK && constInfo_.hasExplicitMask) ? (aivFirstRowVisibleEnd - 1) : aivFirstRowVisibleEnd;
+            overwritesProbability =
+                validRows != 0 && runInfo.actSingleLoopS2Size == s2BaseSize && (!HAS_MASK || taskEnd <= fullVisibleEnd);
         } else if constexpr (s2BaseSize == ND_P_TILE_TOKENS) {
             // 满 S128 tile 且仅有一个有效 Q16 块时，CopyProbabilityToL1/UpdatePScale 读取的全部 P
-            // 字节与指数均会被覆写。
+            // 字节与指数均会被覆写；显式 mask 仅在跨越对角线窗口时保留预清零。
+            const int64_t qStart =
+                static_cast<int64_t>((static_cast<uint64_t>(runInfo.gS1Idx) + firstRow) / constInfo_.realGSize);
+            const int64_t taskEnd = static_cast<int64_t>(runInfo.s2Idx) + runInfo.actSingleLoopS2Size;
+            const bool fullyVisibleExplicit =
+                !HAS_MASK || !constInfo_.hasExplicitMask || (qStart + runInfo.causalOffset >= taskEnd);
             overwritesProbability = validRows == ND_P_TILE_ROWS && GetAivRowCapacity(runInfo) == ND_P_TILE_ROWS &&
-                                    runInfo.actSingleLoopS2Size == s2BaseSize;
+                                    runInfo.actSingleLoopS2Size == s2BaseSize && fullyVisibleExplicit;
         }
         if (!overwritesProbability) {
             Duplicate<uint32_t>(packedQuantP.ReinterpretCast<uint32_t>(), 0, P_PACK_BYTES / sizeof(uint32_t));
@@ -261,22 +293,88 @@ public:
                 LocalTensor<float> score = crossBuffers_.GetBmm1Slot(scoreSlot);
                 if constexpr (USE_DN) {
                     params.compactDnScore = CrossBufferType::UsesCompactDnScore(runInfo, chunkOffset);
-                    if (ENABLE_QF322F32_PRE && CrossBufferType::CanScaleInFixpipe(params.scoreScale)) {
-                        Mxfp4Api::SoftmaxDnChunkFp32<s2SplitSize, s2BaseSize, HAS_MASK, QUANT_SCHEMA, true>(
+                    if constexpr (HAS_MASK) {
+                        if (constInfo_.hasExplicitMask) {
+                            const int64_t d = (aivFirstRowVisibleEnd - 1) - static_cast<int64_t>(params.kvStart);
+                            if (d >= static_cast<int64_t>(params.validN)) {
+                                if (ENABLE_QF322F32_PRE && CrossBufferType::CanScaleInFixpipe(params.scoreScale)) {
+                                    Mxfp4Api::SoftmaxDnChunkFp32<s2SplitSize, s2BaseSize, false, QUANT_SCHEMA, true>(
+                                        packedQuantP, taskExponent, groupMaximum, score, params, aivFirstRowVisibleEnd);
+                                } else {
+                                    Mxfp4Api::SoftmaxDnChunkFp32<s2SplitSize, s2BaseSize, false, QUANT_SCHEMA, false>(
+                                        packedQuantP, taskExponent, groupMaximum, score, params, aivFirstRowVisibleEnd);
+                                }
+                            } else if (d + static_cast<int64_t>(params.validRows) > 0) {
+                                LocalTensor<uint8_t> maskUb = tempCommBuf_.Get<uint8_t>();
+                                StageExplicitMask(maskUb, d, params.validRows, params.validN);
+                                if (ENABLE_QF322F32_PRE && CrossBufferType::CanScaleInFixpipe(params.scoreScale)) {
+                                    Mxfp4Api::SoftmaxDnChunkExplicitMaskFp32<s2SplitSize, s2BaseSize, QUANT_SCHEMA,
+                                                                             true>(packedQuantP, taskExponent,
+                                                                                   groupMaximum, score, maskUb, params);
+                                } else {
+                                    Mxfp4Api::SoftmaxDnChunkExplicitMaskFp32<s2SplitSize, s2BaseSize, QUANT_SCHEMA,
+                                                                             false>(
+                                        packedQuantP, taskExponent, groupMaximum, score, maskUb, params);
+                                }
+                            }
+                        } else if (ENABLE_QF322F32_PRE && CrossBufferType::CanScaleInFixpipe(params.scoreScale)) {
+                            Mxfp4Api::SoftmaxDnChunkFp32<s2SplitSize, s2BaseSize, HAS_MASK, QUANT_SCHEMA, true>(
+                                packedQuantP, taskExponent, groupMaximum, score, params, aivFirstRowVisibleEnd);
+                        } else {
+                            Mxfp4Api::SoftmaxDnChunkFp32<s2SplitSize, s2BaseSize, HAS_MASK, QUANT_SCHEMA, false>(
+                                packedQuantP, taskExponent, groupMaximum, score, params, aivFirstRowVisibleEnd);
+                        }
+                    } else if (ENABLE_QF322F32_PRE && CrossBufferType::CanScaleInFixpipe(params.scoreScale)) {
+                        Mxfp4Api::SoftmaxDnChunkFp32<s2SplitSize, s2BaseSize, false, QUANT_SCHEMA, true>(
                             packedQuantP, taskExponent, groupMaximum, score, params, aivFirstRowVisibleEnd);
                     } else {
-                        Mxfp4Api::SoftmaxDnChunkFp32<s2SplitSize, s2BaseSize, HAS_MASK, QUANT_SCHEMA, false>(
+                        Mxfp4Api::SoftmaxDnChunkFp32<s2SplitSize, s2BaseSize, false, QUANT_SCHEMA, false>(
                             packedQuantP, taskExponent, groupMaximum, score, params, aivFirstRowVisibleEnd);
                     }
                 } else {
                     params.qGs1Start = static_cast<uint64_t>(runInfo.gS1Idx) + firstRow;
                     params.qGroupSize = constInfo_.realGSize;
                     params.causalOffset = runInfo.causalOffset;
-                    if (ENABLE_QF322F32_PRE && CrossBufferType::CanScaleInFixpipe(params.scoreScale)) {
-                        Mxfp4Api::SoftmaxNdChunkFp32<s2SplitSize, s2BaseSize, HAS_MASK, QUANT_SCHEMA, true>(
+                    if constexpr (HAS_MASK) {
+                        if (constInfo_.hasExplicitMask) {
+                            const uint64_t qStart = params.qGs1Start / params.qGroupSize;
+                            const uint64_t qEnd = (params.qGs1Start + params.validRows - 1U) / params.qGroupSize + 1U;
+                            const uint32_t qCount = static_cast<uint32_t>(qEnd - qStart);
+                            const int64_t d = static_cast<int64_t>(qStart) + params.causalOffset -
+                                              static_cast<int64_t>(params.kvStart);
+                            if (d >= static_cast<int64_t>(params.validN)) {
+                                if (ENABLE_QF322F32_PRE && CrossBufferType::CanScaleInFixpipe(params.scoreScale)) {
+                                    Mxfp4Api::SoftmaxNdChunkFp32<s2SplitSize, s2BaseSize, false, QUANT_SCHEMA, true>(
+                                        packedQuantP, taskExponent, groupMaximum, score, params);
+                                } else {
+                                    Mxfp4Api::SoftmaxNdChunkFp32<s2SplitSize, s2BaseSize, false, QUANT_SCHEMA, false>(
+                                        packedQuantP, taskExponent, groupMaximum, score, params);
+                                }
+                            } else if (d + static_cast<int64_t>(qCount) > 0) {
+                                LocalTensor<uint8_t> maskUb = tempCommBuf_.Get<uint8_t>();
+                                StageExplicitMask(maskUb, d, qCount, params.validN);
+                                if (ENABLE_QF322F32_PRE && CrossBufferType::CanScaleInFixpipe(params.scoreScale)) {
+                                    Mxfp4Api::SoftmaxNdChunkExplicitMaskFp32<s2SplitSize, s2BaseSize, QUANT_SCHEMA,
+                                                                             true>(packedQuantP, taskExponent,
+                                                                                   groupMaximum, score, maskUb, params);
+                                } else {
+                                    Mxfp4Api::SoftmaxNdChunkExplicitMaskFp32<s2SplitSize, s2BaseSize, QUANT_SCHEMA,
+                                                                             false>(
+                                        packedQuantP, taskExponent, groupMaximum, score, maskUb, params);
+                                }
+                            }
+                        } else if (ENABLE_QF322F32_PRE && CrossBufferType::CanScaleInFixpipe(params.scoreScale)) {
+                            Mxfp4Api::SoftmaxNdChunkFp32<s2SplitSize, s2BaseSize, HAS_MASK, QUANT_SCHEMA, true>(
+                                packedQuantP, taskExponent, groupMaximum, score, params);
+                        } else {
+                            Mxfp4Api::SoftmaxNdChunkFp32<s2SplitSize, s2BaseSize, HAS_MASK, QUANT_SCHEMA, false>(
+                                packedQuantP, taskExponent, groupMaximum, score, params);
+                        }
+                    } else if (ENABLE_QF322F32_PRE && CrossBufferType::CanScaleInFixpipe(params.scoreScale)) {
+                        Mxfp4Api::SoftmaxNdChunkFp32<s2SplitSize, s2BaseSize, false, QUANT_SCHEMA, true>(
                             packedQuantP, taskExponent, groupMaximum, score, params);
                     } else {
-                        Mxfp4Api::SoftmaxNdChunkFp32<s2SplitSize, s2BaseSize, HAS_MASK, QUANT_SCHEMA, false>(
+                        Mxfp4Api::SoftmaxNdChunkFp32<s2SplitSize, s2BaseSize, false, QUANT_SCHEMA, false>(
                             packedQuantP, taskExponent, groupMaximum, score, params);
                     }
                 }
@@ -399,7 +497,28 @@ private:
     uint64_t scoreSequence_ = 0;  // 连续编号每个 QK score 子块，通过 % 2 选择两个 score UB 槽
     uint64_t nextGroupId_ = 0;  // 为 V1 的每个新 group 分配连续编号，通过 % GROUP_MAX_SLOTS 选择组参考槽
     TEventID vectorToCopyEvent_, copyToVectorEvent_;
+    TEventID maskCopyToVecEvent_, maskVecToCopyEvent_;
     TEventID pVectorToCopyEvents_[P_SLOT_COUNT], pCopyToVectorEvents_[P_SLOT_COUNT];
+
+    __aicore__ inline void StageExplicitMask(const LocalTensor<uint8_t>& maskUb, int64_t diagonalOffset, uint32_t qRows,
+                                             uint32_t validN)
+    {
+        const uint64_t m = diagonalOffset > 0 ? static_cast<uint64_t>(diagonalOffset) : 0ULL;
+        const uint64_t n = diagonalOffset < 0 ? static_cast<uint64_t>(-diagonalOffset) : 0ULL;
+        const uint32_t maskStride = constInfo_.attenMaskS2Size;
+        const uint32_t alignedBytes = ((validN + 31U) / 32U) * 32U;
+        DataCopyExtParams copyParams{};
+        copyParams.blockCount = static_cast<uint16_t>(qRows);
+        copyParams.blockLen = validN;
+        copyParams.srcStride = maskStride - validN;
+        copyParams.dstStride = (s2SplitSize - alignedBytes) / 32U;
+        DataCopyPadExtParams<uint8_t> padParams{true, 0, static_cast<uint8_t>(alignedBytes - validN), 1};
+        SetFlag<HardEvent::V_MTE2>(maskVecToCopyEvent_);
+        WaitFlag<HardEvent::V_MTE2>(maskVecToCopyEvent_);
+        DataCopyPad(maskUb, attenMaskGm_[m * maskStride + n], copyParams, padParams);
+        SetFlag<HardEvent::MTE2_V>(maskCopyToVecEvent_);
+        WaitFlag<HardEvent::MTE2_V>(maskCopyToVecEvent_);
+    }
 
     __aicore__ inline uint32_t GetAivRowCapacity(const Mxfp4VecTask& runInfo) const
     {
@@ -528,9 +647,26 @@ private:
         LocalTensor<OUTPUT_T> convertedOutput = scratch.ReinterpretCast<OUTPUT_T>();
         Mxfp4Api::processOutNd<dVBaseSize>(convertedOutput, historyOutput, rowSum, validRows);
         WaitVectorBeforeCopy();
-        const uint64_t batchTokenBase = querySeqParser_->GetTBase(runInfo.bIdx);
         const uint64_t totalHeads = static_cast<uint64_t>(constInfo_.realN2Size) * constInfo_.realGSize;
-        if constexpr (outLayout == LayOutTypeEnum::LAYOUT_TND) {
+        if constexpr (outLayout == LayOutTypeEnum::LAYOUT_BNSD) {
+            // BNSD runs DN (realGSize == 1); rows along S1 are contiguous for the same (batch, head).
+            const uint64_t firstToken = static_cast<uint64_t>(runInfo.gS1Idx) + GetFirstQueryRow(runInfo);
+            const uint64_t outputRow =
+                (static_cast<uint64_t>(runInfo.bIdx) * totalHeads + runInfo.realN2Idx) * constInfo_.s1Size + firstToken;
+            DataCopyExtParams outputCopy{1, static_cast<uint32_t>(validRows * dVBaseSize * sizeof(OUTPUT_T)), 0, 0, 0};
+            DataCopyPad(attentionOutGm_[outputRow * dVBaseSize], convertedOutput, outputCopy);
+            if (constInfo_.isSoftmaxLseEnable) {
+                DataCopyExtParams lseCopy{static_cast<uint16_t>(validRows), sizeof(float), 0, 0, 0};
+                DataCopyPad(softmaxLseGm_[outputRow], lse, lseCopy);
+            }
+        } else {
+            // TND [T, N, D] and BSND [B, S1, N, D] share token-major head-interleaved writeback.
+            uint64_t batchTokenBase = 0;
+            if constexpr (IS_TND_LAYOUT) {
+                batchTokenBase = querySeqParser_->GetTBase(runInfo.bIdx);
+            } else {
+                batchTokenBase = static_cast<uint64_t>(runInfo.bIdx) * constInfo_.s1Size;
+            }
             const uint32_t groupSize = constInfo_.realGSize;
             const uint64_t firstMergedRow = static_cast<uint64_t>(runInfo.gS1Idx) + GetFirstQueryRow(runInfo);
             uint32_t copiedRows = 0;
@@ -559,28 +695,15 @@ private:
                     }
                     const uint16_t rowCount = static_cast<uint16_t>((validRows - firstLocalRow - 1) / groupSize + 1);
                     const uint64_t queryHead = static_cast<uint64_t>(runInfo.realN2Idx) * groupSize + head;
-                    const uint64_t queryToken = batchTokenBase + (firstMergedRow + firstLocalRow) / groupSize;
-                    // Each UB statistic occupies 32 bytes; GM LSE is contiguous in T.
+                    const uint64_t tokenInBatch = (firstMergedRow + firstLocalRow) / groupSize;
+                    // TND LSE: [N_q, T]; BSND LSE: [B, N_q, S1].
+                    const uint64_t lseGmOffset =
+                        IS_TND_LAYOUT
+                            ? (queryHead * constInfo_.t1Size + batchTokenBase + tokenInBatch)
+                            : ((static_cast<uint64_t>(runInfo.bIdx) * totalHeads + queryHead) * constInfo_.s1Size +
+                               tokenInBatch);
                     DataCopyExtParams lseCopy{rowCount, sizeof(float), groupSize - 1, 0, 0};
-                    DataCopyPad(softmaxLseGm_[queryHead * constInfo_.t1Size + queryToken], lse[firstLocalRow * 8],
-                                lseCopy);
-                }
-            }
-        } else {
-            for (uint32_t localRow = 0; localRow < validRows; ++localRow) {
-                const uint64_t mergedRow = static_cast<uint64_t>(runInfo.gS1Idx) + GetFirstQueryRow(runInfo) + localRow;
-                const uint64_t queryToken = batchTokenBase + mergedRow / constInfo_.realGSize;
-                const uint64_t queryHead =
-                    static_cast<uint64_t>(runInfo.realN2Idx) * constInfo_.realGSize + mergedRow % constInfo_.realGSize;
-                const uint64_t outputRow = outLayout == LayOutTypeEnum::LAYOUT_TND
-                                               ? queryToken * totalHeads + queryHead
-                                               : queryHead * constInfo_.t1Size + queryToken;
-                DataCopyExtParams outputCopy{1, static_cast<uint32_t>(constInfo_.dSizeV * sizeof(OUTPUT_T)), 0, 0, 0};
-                DataCopyPad(attentionOutGm_[outputRow * constInfo_.dSizeV], convertedOutput[localRow * dVBaseSize],
-                            outputCopy);
-                if (constInfo_.isSoftmaxLseEnable) {
-                    DataCopyExtParams lseCopy{1, sizeof(float), 0, 0, 0};
-                    DataCopyPad(softmaxLseGm_[queryHead * constInfo_.t1Size + queryToken], lse[localRow * 8], lseCopy);
+                    DataCopyPad(softmaxLseGm_[lseGmOffset], lse[firstLocalRow * 8], lseCopy);
                 }
             }
         }

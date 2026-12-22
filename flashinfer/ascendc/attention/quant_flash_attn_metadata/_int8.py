@@ -22,10 +22,10 @@ _IMPLEMENTATIONS = AscendCImplementation.for_targets(
     support=Support(soc_models=ARCH22_SOCS, dtypes=("int32", "none")),
     binding=NativeBinding(
         tensors=(
-            TensorParameter("cu_seqlens_q", "input", "int32", ("BatchPlusOne",)),
+            TensorParameter("cu_seqlens_q", "input", "int32", ("BatchPlusOne",), optional=True),
             TensorParameter("cu_seqlens_kv", "input", "int32", ("BatchPlusOne",), optional=True),
             TensorParameter("seqused_q", "input", "int32", ("Batch",), optional=True),
-            TensorParameter("seqused_kv", "input", "int32", ("Batch",)),
+            TensorParameter("seqused_kv", "input", "int32", ("Batch",), optional=True),
             TensorParameter("metadata", "output", "int32", (2, 4096)),
         ),
         dimensions=(ShapeConstraint("BatchPlusOne", 2, 257), ShapeConstraint("Batch", 1, 256)),

@@ -53,8 +53,10 @@ public:
     static constexpr uint32_t MIN_KV_PAGE_TOKENS = 64U;
     static_assert(s2BaseSize <= Mxfp4CubeTask::KV_PAGE_CAPACITY * MIN_KV_PAGE_TOKENS,
                   "MXFP4 S2 tile exceeds the KV page cache capacity");
-    static_assert(KvLayoutType >= 1 && KvLayoutType <= 3 && layout == LayOutTypeEnum::LAYOUT_TND,
-                  "MXFP4 requires Q TND and paged KV (PA_BBND, PA_BNBD or PA_NZ)");
+    static_assert(KvLayoutType <= 3 && (layout == LayOutTypeEnum::LAYOUT_TND || layout == LayOutTypeEnum::LAYOUT_BSH ||
+                                        layout == LayOutTypeEnum::LAYOUT_BNSD),
+                  "MXFP4 requires Q in TND/BSND/BNSD and KV in non-PA or PA_BBND/PA_BNBD/PA_NZ");
+    static_assert(layout != LayOutTypeEnum::LAYOUT_BNSD || useDn, "MXFP4 BNSD layout uses Prefill DN path only");
     static_assert(isDAligned, "MXFP4 unaligned D is not implemented");
     static_assert(std::is_same<T, float>::value && std::is_same<INPUT_T, fp4x2_e2m1_t>::value,
                   "MXFP4 requires FP4 E2M1 input and FP32 accumulation");
@@ -114,6 +116,7 @@ public:
     GlobalTensor<uint16_t> keyScaleGm_;
     GlobalTensor<uint16_t> valueScaleGm_;
     GlobalTensor<int32_t> blockTableGm_;
+    GlobalTensor<uint16_t> wsQScaleGm_;
 
     QSeqParserType* qSeqParserPtr_ = nullptr;
     KvSeqParserType* kvSeqParserPtr_ = nullptr;
@@ -188,7 +191,7 @@ public:
     __aicore__ inline void InitCubeBlock(TPipe* pipe, __gm__ uint8_t* query, __gm__ uint8_t* key, __gm__ uint8_t* value,
                                          __gm__ uint8_t* blockTable, __gm__ uint8_t* dequantScaleQuery,
                                          __gm__ uint8_t* dequantScaleKey, __gm__ uint8_t* dequantScaleValue,
-                                         QSeqParserType& qParser, KvSeqParserType& kvParser)
+                                         __gm__ uint8_t* workspace, QSeqParserType& qParser, KvSeqParserType& kvParser)
     {
         tPipe_ = pipe;
         this->qSeqParserPtr_ = &qParser;
@@ -205,6 +208,10 @@ public:
         queryScaleGm_.SetGlobalBuffer((__gm__ uint16_t*)dequantScaleQuery);
         keyScaleGm_.SetGlobalBuffer((__gm__ uint16_t*)dequantScaleKey);
         valueScaleGm_.SetGlobalBuffer((__gm__ uint16_t*)dequantScaleValue);
+        const uint64_t wsQScaleByteOffset =
+            (static_cast<uint64_t>(constInfo_.accumOutSize) + 2ULL * constInfo_.logSumExpSize) * sizeof(float) +
+            static_cast<uint64_t>(constInfo_.aicIdx) * 2048ULL;
+        wsQScaleGm_.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(workspace + wsQScaleByteOffset));
     }
 
     // process循环之前，进行buffer初始化
@@ -510,14 +517,15 @@ public:
     // 仅缓存本任务有效 token 覆盖的页号，供 K/V payload 与 scale 搬运按页序复用。
     __aicore__ inline void CacheKvPageIndices(Mxfp4CubeTask& runInfo)
     {
-        static_assert(KvLayoutType >= 1 && KvLayoutType <= 3, "MXFP4 KV copy requires a paged KV layout");
-        const uint64_t firstPage = static_cast<uint64_t>(runInfo.s2Idx) >> pageShift_;
-        const uint64_t lastPage =
-            (static_cast<uint64_t>(runInfo.s2Idx) + runInfo.actSingleLoopS2Size - 1U) >> pageShift_;
-        uint32_t cached = 0;
-        for (uint64_t page = firstPage; page <= lastPage; ++page) {
-            runInfo.kvPageIdx[cached++] =
-                blockTableGm_.GetValue(static_cast<uint64_t>(runInfo.bIdx) * constInfo_.maxBlockNumPerBatch + page);
+        if constexpr (PAGE_ATTENTION) {
+            const uint64_t firstPage = static_cast<uint64_t>(runInfo.s2Idx) >> pageShift_;
+            const uint64_t lastPage =
+                (static_cast<uint64_t>(runInfo.s2Idx) + runInfo.actSingleLoopS2Size - 1U) >> pageShift_;
+            uint32_t cached = 0;
+            for (uint64_t page = firstPage; page <= lastPage; ++page) {
+                runInfo.kvPageIdx[cached++] =
+                    blockTableGm_.GetValue(static_cast<uint64_t>(runInfo.bIdx) * constInfo_.maxBlockNumPerBatch + page);
+            }
         }
     }
 
@@ -553,6 +561,9 @@ public:
 
     __aicore__ inline bool CanCopyFullKvPage() const
     {
+        if constexpr (!PAGE_ATTENTION) {
+            return false;
+        }
         // BBND interleaves heads. Its scale-copy source stride is a 16-bit field.
         return constInfo_.blockSize == s2BaseSize && (KvLayoutType != 1 || constInfo_.n2Size <= 65535U / dVBaseSize);
     }
@@ -915,7 +926,6 @@ public:
 
     __aicore__ inline void CopyQGm2L1Dn(const LocalTensor<Q_T>& queryL1Tensor, Mxfp4CubeTask& runInfo)
     {
-        static_assert(LAYOUT == LayOutTypeEnum::LAYOUT_TND, "MXFP4 Q copy currently supports TND only");
         if (runInfo.actMSize == 0) {
             return;
         }
@@ -923,13 +933,28 @@ public:
         LocalTensor<uint8_t> queryL1Bytes = queryL1Tensor.template ReinterpretCast<uint8_t>();
         constexpr uint32_t queryRowBytes = dBaseSize / 2;
         const uint64_t queryHeadCount = static_cast<uint64_t>(constInfo_.realN2Size) * constInfo_.realGSize;
-        const uint64_t batchTokenBase = qSeqParserPtr_->GetTBase(runInfo.bIdx);
-        // DN 已展开 head，realGSize == 1，realN2Idx 是 Q head（不是 KV head）。
-        const uint64_t queryGmByteOffset =
-            ((batchTokenBase + runInfo.gS1Idx) * queryHeadCount + runInfo.realN2Idx) * queryRowBytes;
+        uint64_t queryGmByteOffset = 0;
+        uint64_t rowStride = queryRowBytes;
+        if constexpr (LAYOUT == LayOutTypeEnum::LAYOUT_BNSD) {
+            queryGmByteOffset =
+                ((static_cast<uint64_t>(runInfo.bIdx) * queryHeadCount + runInfo.realN2Idx) * constInfo_.s1Size +
+                 runInfo.gS1Idx) *
+                queryRowBytes;
+            rowStride = queryRowBytes;
+        } else {
+            uint64_t batchTokenBase = 0;
+            if constexpr (LAYOUT == LayOutTypeEnum::LAYOUT_TND) {
+                batchTokenBase = qSeqParserPtr_->GetTBase(runInfo.bIdx);
+            } else {
+                batchTokenBase = static_cast<uint64_t>(runInfo.bIdx) * constInfo_.s1Size;
+            }
+            // DN 已展开 head，realGSize == 1，realN2Idx 是 Q head（不是 KV head）。
+            queryGmByteOffset =
+                ((batchTokenBase + runInfo.gS1Idx) * queryHeadCount + runInfo.realN2Idx) * queryRowBytes;
+            rowStride = queryHeadCount * queryRowBytes;
+        }
         if (NeedsQueryRowGap(runInfo)) {
             const uint32_t firstRows = CrossBufferType::FirstAivRows(runInfo);
-            const uint64_t rowStride = queryHeadCount * queryRowBytes;
             CopyFp4RowsGm2L1(queryL1Bytes, queryGm_[queryGmByteOffset], firstRows, queryRowBytes, rowStride,
                              runInfo.actMSizeAlign32);
             CopyFp4RowsGm2L1(queryL1Bytes[CrossBufferType::AlignedHalfRows(runInfo) * FP4_L1_NZ_ROW_BYTES],
@@ -937,8 +962,8 @@ public:
                              queryRowBytes, rowStride, runInfo.actMSizeAlign32);
             return;
         }
-        CopyFp4RowsGm2L1(queryL1Bytes, queryGm_[queryGmByteOffset], runInfo.actMSize, queryRowBytes,
-                         queryHeadCount * queryRowBytes, runInfo.actMSizeAlign32);
+        CopyFp4RowsGm2L1(queryL1Bytes, queryGm_[queryGmByteOffset], runInfo.actMSize, queryRowBytes, rowStride,
+                         runInfo.actMSizeAlign32);
     }
 
     __aicore__ inline bool NeedsQueryRowGap(const Mxfp4CubeTask& task) const
@@ -962,93 +987,211 @@ public:
     __aicore__ inline void CopyQRowsNd(const LocalTensor<uint8_t>& queryL1Bytes, const Mxfp4CubeTask& runInfo,
                                        uint32_t firstMergedRow, uint32_t remainingQueryRows)
     {
-        static_assert(LAYOUT == LayOutTypeEnum::LAYOUT_TND, "MXFP4 Q copy currently supports TND only");
-        constexpr uint32_t queryRowBytes = dBaseSize / 2;
-        const uint32_t groupSize = constInfo_.realGSize;
-        const uint64_t tokenByteStride = static_cast<uint64_t>(constInfo_.realN2Size) * groupSize * queryRowBytes;
-        const uint64_t batchTokenBase = qSeqParserPtr_->GetTBase(runInfo.bIdx);
-        const uint32_t firstGroupHead = firstMergedRow % groupSize;
-        uint64_t queryGmByteOffset =
-            (batchTokenBase + firstMergedRow / groupSize) * tokenByteStride +
-            (static_cast<uint64_t>(runInfo.realN2Idx) * groupSize + firstGroupHead) * queryRowBytes;
-        uint32_t copiedRows = 0;
-        // 只有一个 KV head 时，GM 中 T、G 本来就是连续的。
-        if (constInfo_.realN2Size == 1) {
-            CopyFp4RowsGm2L1(queryL1Bytes, queryGm_[queryGmByteOffset], remainingQueryRows, queryRowBytes,
-                             queryRowBytes, runInfo.actMSizeAlign32);
-            return;
-        }
-        // 不完整首 tokenIndex 单独搬；完整的首、尾 tokenIndex 均参与批量搬运。
-        if (firstGroupHead != 0) {
-            const uint32_t firstTokenRowCount = AttentionCommon::Min(remainingQueryRows, groupSize - firstGroupHead);
-            CopyFp4RowsGm2L1(queryL1Bytes, queryGm_[queryGmByteOffset], firstTokenRowCount, queryRowBytes,
-                             queryRowBytes, runInfo.actMSizeAlign32);
-            copiedRows += firstTokenRowCount;
-            remainingQueryRows -= firstTokenRowCount;
-            queryGmByteOffset += tokenByteStride - firstGroupHead * queryRowBytes;
-        }
-        const uint32_t fullTokenCount = remainingQueryRows / groupSize;
-        if (fullTokenCount != 0) {
-            Nd2NzParams queryCopyParams{};
-            queryCopyParams.ndNum = fullTokenCount;
-            queryCopyParams.nValue = groupSize;
-            queryCopyParams.dValue = queryRowBytes;
-            queryCopyParams.srcDValue = queryRowBytes;
-            queryCopyParams.dstNzC0Stride = runInfo.actMSizeAlign32;
-            queryCopyParams.dstNzNStride = 1;
-            // 多个 tokenIndex 拼入同一个 NZ 矩阵，目标行偏移以 32B 为单位。
-            queryCopyParams.dstNzMatrixStride = groupSize * 32U;
-            if (tokenByteStride <= 65535U) {
-                queryCopyParams.srcNdMatrixStride = static_cast<uint16_t>(tokenByteStride);
-                DataCopy<uint8_t>(queryL1Bytes[copiedRows * 32U], queryGm_[queryGmByteOffset], queryCopyParams);
+        if constexpr (LAYOUT != LayOutTypeEnum::LAYOUT_BNSD) {
+            constexpr uint32_t queryRowBytes = dBaseSize / 2;
+            const uint32_t groupSize = constInfo_.realGSize;
+            const uint64_t tokenByteStride = static_cast<uint64_t>(constInfo_.realN2Size) * groupSize * queryRowBytes;
+            uint64_t batchTokenBase = 0;
+            if constexpr (LAYOUT == LayOutTypeEnum::LAYOUT_TND) {
+                batchTokenBase = qSeqParserPtr_->GetTBase(runInfo.bIdx);
             } else {
-                queryCopyParams.ndNum = 1;
-                for (uint32_t tokenIndex = 0; tokenIndex < fullTokenCount; ++tokenIndex) {
-                    DataCopy<uint8_t>(queryL1Bytes[(copiedRows + tokenIndex * groupSize) * 32U],
-                                      queryGm_[queryGmByteOffset + tokenIndex * tokenByteStride], queryCopyParams);
+                batchTokenBase = static_cast<uint64_t>(runInfo.bIdx) * constInfo_.s1Size;
+            }
+            const uint32_t firstGroupHead = firstMergedRow % groupSize;
+            uint64_t queryGmByteOffset =
+                (batchTokenBase + firstMergedRow / groupSize) * tokenByteStride +
+                (static_cast<uint64_t>(runInfo.realN2Idx) * groupSize + firstGroupHead) * queryRowBytes;
+            uint32_t copiedRows = 0;
+            // 只有一个 KV head 时，GM 中 T、G 本来就是连续的。
+            if (constInfo_.realN2Size == 1) {
+                CopyFp4RowsGm2L1(queryL1Bytes, queryGm_[queryGmByteOffset], remainingQueryRows, queryRowBytes,
+                                 queryRowBytes, runInfo.actMSizeAlign32);
+                return;
+            }
+            // 不完整首 tokenIndex 单独搬；完整的首、尾 tokenIndex 均参与批量搬运。
+            if (firstGroupHead != 0) {
+                const uint32_t firstTokenRowCount =
+                    AttentionCommon::Min(remainingQueryRows, groupSize - firstGroupHead);
+                CopyFp4RowsGm2L1(queryL1Bytes, queryGm_[queryGmByteOffset], firstTokenRowCount, queryRowBytes,
+                                 queryRowBytes, runInfo.actMSizeAlign32);
+                copiedRows += firstTokenRowCount;
+                remainingQueryRows -= firstTokenRowCount;
+                queryGmByteOffset += tokenByteStride - firstGroupHead * queryRowBytes;
+            }
+            const uint32_t fullTokenCount = remainingQueryRows / groupSize;
+            if (fullTokenCount != 0) {
+                Nd2NzParams queryCopyParams{};
+                queryCopyParams.ndNum = fullTokenCount;
+                queryCopyParams.nValue = groupSize;
+                queryCopyParams.dValue = queryRowBytes;
+                queryCopyParams.srcDValue = queryRowBytes;
+                queryCopyParams.dstNzC0Stride = runInfo.actMSizeAlign32;
+                queryCopyParams.dstNzNStride = 1;
+                // 多个 tokenIndex 拼入同一个 NZ 矩阵，目标行偏移以 32B 为单位。
+                queryCopyParams.dstNzMatrixStride = groupSize * 32U;
+                if (tokenByteStride <= 65535U) {
+                    queryCopyParams.srcNdMatrixStride = static_cast<uint16_t>(tokenByteStride);
+                    DataCopy<uint8_t>(queryL1Bytes[copiedRows * 32U], queryGm_[queryGmByteOffset], queryCopyParams);
+                } else {
+                    queryCopyParams.ndNum = 1;
+                    for (uint32_t tokenIndex = 0; tokenIndex < fullTokenCount; ++tokenIndex) {
+                        DataCopy<uint8_t>(queryL1Bytes[(copiedRows + tokenIndex * groupSize) * 32U],
+                                          queryGm_[queryGmByteOffset + tokenIndex * tokenByteStride], queryCopyParams);
+                    }
+                }
+                const uint32_t fullTokenRowCount = fullTokenCount * groupSize;
+                copiedRows += fullTokenRowCount;
+                remainingQueryRows -= fullTokenRowCount;
+                queryGmByteOffset += fullTokenCount * tokenByteStride;
+            }
+            if (remainingQueryRows != 0) {
+                CopyFp4RowsGm2L1(queryL1Bytes[copiedRows * 32U], queryGm_[queryGmByteOffset], remainingQueryRows,
+                                 queryRowBytes, queryRowBytes, runInfo.actMSizeAlign32);
+            }
+        }
+    }
+
+    __aicore__ inline void CopyQScaleRowsNdStandard(const LocalTensor<uint16_t>& queryScaleL1Pairs,
+                                                    const Mxfp4CubeTask& runInfo, uint32_t firstMergedRow,
+                                                    uint32_t rowCount, uint32_t wsPairOffset)
+    {
+        if constexpr (LAYOUT != LayOutTypeEnum::LAYOUT_BNSD) {
+            if (rowCount == 0) {
+                return;
+            }
+            constexpr uint32_t scalePairsPerQueryRow = dBaseSize / MXFP_DIVISOR_SIZE;
+            const uint32_t groupSize = constInfo_.realGSize;
+            const uint64_t queryHeadCount = static_cast<uint64_t>(constInfo_.realN2Size) * groupSize;
+            const uint64_t tokenPairStride = queryHeadCount * scalePairsPerQueryRow;
+            uint64_t batchTokenBase = 0;
+            if constexpr (LAYOUT == LayOutTypeEnum::LAYOUT_TND) {
+                batchTokenBase = qSeqParserPtr_->GetTBase(runInfo.bIdx);
+            } else {
+                batchTokenBase = static_cast<uint64_t>(runInfo.bIdx) * constInfo_.s1Size;
+            }
+            const uint32_t firstGroupHead = firstMergedRow % groupSize;
+            const uint64_t firstGmOffset =
+                (batchTokenBase + firstMergedRow / groupSize) * tokenPairStride +
+                (static_cast<uint64_t>(runInfo.realN2Idx) * groupSize + firstGroupHead) * scalePairsPerQueryRow;
+
+            Dn2NzParams copyParams{};
+            copyParams.dnNum = 1;
+            copyParams.nValue = scalePairsPerQueryRow;
+            copyParams.srcDValue = scalePairsPerQueryRow;
+            copyParams.dstNzC0Stride = scalePairsPerQueryRow;
+            copyParams.dstNzNStride = 1;
+
+            // Fast path 1: single KV head or all rows within one token (e.g. Sq=1 Decode) — contiguous in GM.
+            if (constInfo_.realN2Size == 1 || firstGroupHead + rowCount <= groupSize) {
+                copyParams.dValue = rowCount;
+                DataCopy<uint16_t>(queryScaleL1Pairs, queryScaleGm_[firstGmOffset], copyParams);
+                return;
+            }
+            // Fast path 2: G is a multiple of 16 and starts at head 0 — each token lands on a 16-row fractal boundary.
+            if (firstGroupHead == 0 && (groupSize % FRACTAL_SIZE) == 0U) {
+                uint32_t copied = 0;
+                uint64_t gmOffset = firstGmOffset;
+                while (copied < rowCount) {
+                    const uint32_t rowsThisToken = AttentionCommon::Min(rowCount - copied, groupSize);
+                    copyParams.dValue = rowsThisToken;
+                    DataCopy<uint16_t>(queryScaleL1Pairs[copied * scalePairsPerQueryRow], queryScaleGm_[gmOffset],
+                                       copyParams);
+                    copied += rowsThisToken;
+                    gmOffset += tokenPairStride;
+                }
+                return;
+            }
+            // General path (MTP Sq >= 2 with G % 16 != 0 and N_kv > 1):
+            // Pack <= 128 rows (<= 1 KiB) contiguously in per-AIC workspace, flush cache, then single Dn2Nz DMA.
+            const uint32_t totalPairs = rowCount * scalePairsPerQueryRow;
+            for (uint32_t row = 0; row < rowCount; ++row) {
+                const uint32_t merged = firstMergedRow + row;
+                const uint64_t srcOffset =
+                    (batchTokenBase + merged / groupSize) * tokenPairStride +
+                    (static_cast<uint64_t>(runInfo.realN2Idx) * groupSize + merged % groupSize) * scalePairsPerQueryRow;
+                for (uint32_t p = 0; p < scalePairsPerQueryRow; ++p) {
+                    wsQScaleGm_.SetValue(wsPairOffset + row * scalePairsPerQueryRow + p,
+                                         queryScaleGm_.GetValue(srcOffset + p));
                 }
             }
-            const uint32_t fullTokenRowCount = fullTokenCount * groupSize;
-            copiedRows += fullTokenRowCount;
-            remainingQueryRows -= fullTokenRowCount;
-            queryGmByteOffset += fullTokenCount * tokenByteStride;
-        }
-        if (remainingQueryRows != 0) {
-            CopyFp4RowsGm2L1(queryL1Bytes[copiedRows * 32U], queryGm_[queryGmByteOffset], remainingQueryRows,
-                             queryRowBytes, queryRowBytes, runInfo.actMSizeAlign32);
+            for (uint32_t off = 0; off < totalPairs; off += 32U) {
+                DataCacheCleanAndInvalid<uint16_t, CacheLine::SINGLE_CACHE_LINE, DcciDst::CACHELINE_OUT>(
+                    wsQScaleGm_[wsPairOffset + off]);
+            }
+            copyParams.dValue = rowCount;
+            DataCopy<uint16_t>(queryScaleL1Pairs, wsQScaleGm_[wsPairOffset], copyParams);
         }
     }
 
     __aicore__ inline void CopyQScaleGm2L1(const LocalTensor<SCALE_T>& queryScaleL1Tensor, Mxfp4CubeTask& runInfo)
     {
-        static_assert(LAYOUT == LayOutTypeEnum::LAYOUT_TND, "MXFP4 Q scale copy currently supports TND only");
         if (runInfo.actMSize == 0) {
             return;
         }
         // uint16_t 原样搬运一对 E8M0，不做数值转换。
-        // GM: DN [T,N1,D/64,2]；ND [N2,T,G,D/64,2]。
         // L1: [ceil(M/16),D/64,16,2]，scale 起点由完整 Q payload 预留决定。
-
         LocalTensor<uint16_t> queryScaleL1Pairs = queryScaleL1Tensor.template ReinterpretCast<uint16_t>();
         constexpr uint32_t scalePairsPerQueryRow = dBaseSize / MXFP_DIVISOR_SIZE;
         const uint32_t groupSize = constInfo_.realGSize;
         const uint64_t queryHeadCount = static_cast<uint64_t>(constInfo_.realN2Size) * groupSize;
-        const uint64_t batchTokenBase = qSeqParserPtr_->GetTBase(runInfo.bIdx);
-        uint64_t queryScaleGmPairOffset;
+
+        if constexpr (!USE_DN) {
+            if (!constInfo_.isQDescalePacked) {
+                if (NeedsQueryRowGap(runInfo)) {
+                    const uint32_t firstRows = CrossBufferType::FirstAivRows(runInfo);
+                    CopyQScaleRowsNdStandard(queryScaleL1Pairs, runInfo, runInfo.gS1Idx, firstRows, 0U);
+                    CopyQScaleRowsNdStandard(
+                        queryScaleL1Pairs[CrossBufferType::AlignedHalfRows(runInfo) * scalePairsPerQueryRow], runInfo,
+                        runInfo.gS1Idx + firstRows, runInfo.actMSize - firstRows, 512U);
+                } else {
+                    CopyQScaleRowsNdStandard(queryScaleL1Pairs, runInfo, runInfo.gS1Idx, runInfo.actMSize, 0U);
+                }
+                return;
+            }
+        }
+
+        uint64_t queryScaleGmPairOffset = 0;
+        uint32_t srcDValue = scalePairsPerQueryRow;
         if constexpr (USE_DN) {
-            queryScaleGmPairOffset =
-                ((batchTokenBase + runInfo.gS1Idx) * queryHeadCount + runInfo.realN2Idx) * scalePairsPerQueryRow;
+            if constexpr (LAYOUT == LayOutTypeEnum::LAYOUT_BNSD) {
+                queryScaleGmPairOffset =
+                    ((static_cast<uint64_t>(runInfo.bIdx) * queryHeadCount + runInfo.realN2Idx) * constInfo_.s1Size +
+                     runInfo.gS1Idx) *
+                    scalePairsPerQueryRow;
+                srcDValue = scalePairsPerQueryRow;
+            } else {
+                uint64_t batchTokenBase = 0;
+                if constexpr (LAYOUT == LayOutTypeEnum::LAYOUT_TND) {
+                    batchTokenBase = qSeqParserPtr_->GetTBase(runInfo.bIdx);
+                } else {
+                    batchTokenBase = static_cast<uint64_t>(runInfo.bIdx) * constInfo_.s1Size;
+                }
+                queryScaleGmPairOffset =
+                    ((batchTokenBase + runInfo.gS1Idx) * queryHeadCount + runInfo.realN2Idx) * scalePairsPerQueryRow;
+                srcDValue = static_cast<uint32_t>(queryHeadCount * scalePairsPerQueryRow);
+            }
         } else {
-            queryScaleGmPairOffset =
-                (static_cast<uint64_t>(runInfo.realN2Idx) * qSeqParserPtr_->GetTSize() * groupSize +
-                 batchTokenBase * groupSize + runInfo.gS1Idx) *
-                scalePairsPerQueryRow;
+            // Packed ND decode q_descale: N2TGD [N2, T, G, D/64, 2] or BN2SGD [B, N2, S1, G, D/64, 2].
+            if constexpr (LAYOUT == LayOutTypeEnum::LAYOUT_TND) {
+                const uint64_t batchTokenBase = qSeqParserPtr_->GetTBase(runInfo.bIdx);
+                queryScaleGmPairOffset =
+                    (static_cast<uint64_t>(runInfo.realN2Idx) * qSeqParserPtr_->GetTSize() * groupSize +
+                     batchTokenBase * groupSize + runInfo.gS1Idx) *
+                    scalePairsPerQueryRow;
+            } else {
+                queryScaleGmPairOffset =
+                    ((static_cast<uint64_t>(runInfo.bIdx) * constInfo_.realN2Size + runInfo.realN2Idx) *
+                         constInfo_.s1Size * groupSize +
+                     runInfo.gS1Idx) *
+                    scalePairsPerQueryRow;
+            }
+            srcDValue = scalePairsPerQueryRow;
         }
         Dn2NzParams queryScaleCopyParams{};
         queryScaleCopyParams.dnNum = 1;
         queryScaleCopyParams.nValue = scalePairsPerQueryRow;
         queryScaleCopyParams.dValue = runInfo.actMSize;
-        queryScaleCopyParams.srcDValue = USE_DN ? queryHeadCount * scalePairsPerQueryRow : scalePairsPerQueryRow;
+        queryScaleCopyParams.srcDValue = static_cast<uint16_t>(srcDValue);
         queryScaleCopyParams.dstNzC0Stride = scalePairsPerQueryRow;
         queryScaleCopyParams.dstNzNStride = 1;
         if (NeedsQueryRowGap(runInfo)) {
@@ -1070,7 +1213,29 @@ public:
                                               uint64_t pageLogicalStride, uint64_t headLogicalStride,
                                               uint32_t payloadRowBytes, Mxfp4CubeTask& runInfo)
     {
-        static_assert(KvLayoutType >= 1 && KvLayoutType <= 3, "MXFP4 KV copy requires a paged KV layout");
+        if constexpr (!PAGE_ATTENTION) {
+            if constexpr (LAYOUT == LayOutTypeEnum::LAYOUT_BNSD) {
+                const uint64_t srcOffset =
+                    ((static_cast<uint64_t>(runInfo.bIdx) * constInfo_.n2Size + runInfo.n2Idx) * constInfo_.s2Size +
+                     runInfo.s2Idx) *
+                    payloadRowBytes;
+                CopyFp4RowsGm2L1<false>(kvPayloadL1Tensor, kvPayloadGmTensor[srcOffset], runInfo.actSingleLoopS2Size,
+                                        payloadRowBytes, payloadRowBytes, s2BaseSize);
+            } else {
+                uint64_t batchTokenBase = 0;
+                if constexpr (LAYOUT == LayOutTypeEnum::LAYOUT_TND) {
+                    batchTokenBase = kvSeqParserPtr_->GetTBase(runInfo.bIdx);
+                } else {
+                    batchTokenBase = static_cast<uint64_t>(runInfo.bIdx) * constInfo_.s2Size;
+                }
+                const uint64_t tokenByteStride = static_cast<uint64_t>(constInfo_.n2Size) * payloadRowBytes;
+                const uint64_t srcOffset = (batchTokenBase + runInfo.s2Idx) * tokenByteStride +
+                                           static_cast<uint64_t>(runInfo.n2Idx) * payloadRowBytes;
+                CopyFp4RowsGm2L1<true>(kvPayloadL1Tensor, kvPayloadGmTensor[srcOffset], runInfo.actSingleLoopS2Size,
+                                       payloadRowBytes, tokenByteStride, s2BaseSize);
+            }
+            return;
+        }
 
         const uint32_t blockSize = constInfo_.blockSize;
         const uint64_t tokenByteStride =
@@ -1121,10 +1286,39 @@ public:
 
     __aicore__ inline void CopyKScaleGm2L1(const LocalTensor<SCALE_T>& keyScaleL1Tensor, Mxfp4CubeTask& runInfo)
     {
-        static_assert(KvLayoutType >= 1 && KvLayoutType <= 3, "MXFP4 K scale copy requires a paged KV layout");
-        // 三种布局统一转换为 L1 [ceil(S/16),D/64,16,2]；PA_NZ 与该分形天然一致。
+        // 统一转换为 L1 [ceil(S/16),D/64,16,2]；PA_NZ 与该分形天然一致。
         constexpr uint32_t scalePairsPerKeyRow = dBaseSize / MXFP_DIVISOR_SIZE;
         LocalTensor<uint16_t> keyScaleL1Pairs = keyScaleL1Tensor.template ReinterpretCast<uint16_t>();
+        if constexpr (!PAGE_ATTENTION) {
+            Dn2NzParams keyScaleCopyParams{};
+            keyScaleCopyParams.dnNum = 1;
+            keyScaleCopyParams.nValue = scalePairsPerKeyRow;
+            keyScaleCopyParams.dValue = runInfo.actSingleLoopS2Size;
+            keyScaleCopyParams.dstNzC0Stride = scalePairsPerKeyRow;
+            keyScaleCopyParams.dstNzNStride = 1;
+            if constexpr (LAYOUT == LayOutTypeEnum::LAYOUT_BNSD) {
+                const uint64_t srcOffset =
+                    ((static_cast<uint64_t>(runInfo.bIdx) * constInfo_.n2Size + runInfo.n2Idx) * constInfo_.s2Size +
+                     runInfo.s2Idx) *
+                    scalePairsPerKeyRow;
+                keyScaleCopyParams.srcDValue = scalePairsPerKeyRow;
+                DataCopy<uint16_t>(keyScaleL1Pairs, keyScaleGm_[srcOffset], keyScaleCopyParams);
+            } else {
+                uint64_t batchTokenBase = 0;
+                if constexpr (LAYOUT == LayOutTypeEnum::LAYOUT_TND) {
+                    batchTokenBase = kvSeqParserPtr_->GetTBase(runInfo.bIdx);
+                } else {
+                    batchTokenBase = static_cast<uint64_t>(runInfo.bIdx) * constInfo_.s2Size;
+                }
+                const uint64_t tokenPairStride = static_cast<uint64_t>(constInfo_.n2Size) * scalePairsPerKeyRow;
+                const uint64_t srcOffset = (batchTokenBase + runInfo.s2Idx) * tokenPairStride +
+                                           static_cast<uint64_t>(runInfo.n2Idx) * scalePairsPerKeyRow;
+                keyScaleCopyParams.srcDValue = static_cast<uint16_t>(tokenPairStride);
+                DataCopy<uint16_t>(keyScaleL1Pairs, keyScaleGm_[srcOffset], keyScaleCopyParams);
+            }
+            return;
+        }
+
         const uint32_t blockSize = constInfo_.blockSize;
         const uint64_t defaultHeadPairStride = static_cast<uint64_t>(blockSize) * scalePairsPerKeyRow;
         const uint64_t headPairStride =
@@ -1226,11 +1420,61 @@ public:
 
     __aicore__ inline void CopyVScaleGm2L1(const LocalTensor<SCALE_T>& valueScaleL1Tensor, Mxfp4CubeTask& runInfo)
     {
-        static_assert(KvLayoutType >= 1 && KvLayoutType <= 3, "MXFP4 V scale copy requires a paged KV layout");
-        // L1 固定为 [Dv/16,S2/64,16,2]；PA_NZ 直拷 32B 分形，BBND/BNBD 做 ND2NZ。
+        // L1 固定为 [Dv/16,S2/64,16,2]；PA_NZ 直拷 32B 分形，其余布局做 ND2NZ。
         LocalTensor<uint16_t> valueScaleL1Pairs = valueScaleL1Tensor.template ReinterpretCast<uint16_t>();
-        const uint32_t scaleGroupsPerPage = constInfo_.blockSize / MXFP_DIVISOR_SIZE;
         const uint32_t scaleGroupCount = (runInfo.actSingleLoopS2Size + 63U) / MXFP_DIVISOR_SIZE;
+        Nd2NzParams valueScaleCopyParams{};
+        valueScaleCopyParams.ndNum = 1;
+        valueScaleCopyParams.dValue = dVBaseSize;
+        valueScaleCopyParams.dstNzC0Stride = s2BaseSize / MXFP_DIVISOR_SIZE;
+        valueScaleCopyParams.dstNzNStride = 1;
+
+        if constexpr (!PAGE_ATTENTION) {
+            const uint64_t s2ScaleGroupIdx = static_cast<uint64_t>(runInfo.s2Idx) / MXFP_DIVISOR_SIZE;
+            if constexpr (LAYOUT == LayOutTypeEnum::LAYOUT_BNSD) {
+                const uint64_t s2ScaleBlocksPerBatch = (constInfo_.s2Size + 63ULL) / MXFP_DIVISOR_SIZE;
+                const uint64_t sourceOffset =
+                    ((static_cast<uint64_t>(runInfo.bIdx) * constInfo_.n2Size + runInfo.n2Idx) * s2ScaleBlocksPerBatch +
+                     s2ScaleGroupIdx) *
+                    dVBaseSize;
+                valueScaleCopyParams.nValue = scaleGroupCount;
+                valueScaleCopyParams.srcDValue = dVBaseSize;
+                DataCopy<uint16_t>(valueScaleL1Pairs, valueScaleGm_[sourceOffset], valueScaleCopyParams);
+            } else {
+                uint64_t batchScaleBase = 0;
+                if constexpr (LAYOUT == LayOutTypeEnum::LAYOUT_TND) {
+                    // 非分页 TND 下 v_descale 按每条请求的物理分配段长向上 64 对齐后拼接（与 cu_seqlens_kv 一致），
+                    // 即使传入 seqused_kv < physicalLen 也不改变后续 batch 的物理基址。
+                    for (uint32_t idx = 0; idx < runInfo.bIdx; ++idx) {
+                        const uint64_t physicalLen =
+                            kvSeqParserPtr_->GetTBase(idx + 1U) - kvSeqParserPtr_->GetTBase(idx);
+                        batchScaleBase += (physicalLen + 63ULL) >> 6;
+                    }
+                } else {
+                    batchScaleBase =
+                        static_cast<uint64_t>(runInfo.bIdx) * ((constInfo_.s2Size + 63ULL) / MXFP_DIVISOR_SIZE);
+                }
+                const uint64_t scaleGroupPairStride = static_cast<uint64_t>(constInfo_.n2Size) * dVBaseSize;
+                const uint64_t sourceOffset = (batchScaleBase + s2ScaleGroupIdx) * scaleGroupPairStride +
+                                              static_cast<uint64_t>(runInfo.n2Idx) * dVBaseSize;
+                if (scaleGroupPairStride <= 65535U) {
+                    valueScaleCopyParams.nValue = scaleGroupCount;
+                    valueScaleCopyParams.srcDValue = static_cast<uint16_t>(scaleGroupPairStride);
+                    DataCopy<uint16_t>(valueScaleL1Pairs, valueScaleGm_[sourceOffset], valueScaleCopyParams);
+                } else {
+                    valueScaleCopyParams.nValue = 1;
+                    valueScaleCopyParams.srcDValue = dVBaseSize;
+                    for (uint32_t scaleGroupIndex = 0; scaleGroupIndex < scaleGroupCount; ++scaleGroupIndex) {
+                        DataCopy<uint16_t>(valueScaleL1Pairs[scaleGroupIndex * 16U],
+                                           valueScaleGm_[sourceOffset + scaleGroupIndex * scaleGroupPairStride],
+                                           valueScaleCopyParams);
+                    }
+                }
+            }
+            return;
+        }
+
+        const uint32_t scaleGroupsPerPage = constInfo_.blockSize / MXFP_DIVISOR_SIZE;
         const uint64_t defaultHeadPairStride = static_cast<uint64_t>(scaleGroupsPerPage) * dVBaseSize;
         const uint64_t headPairStride =
             KvLayoutType == 1 ? dVBaseSize
@@ -1241,11 +1485,6 @@ public:
         const uint64_t pagePairStride = constInfo_.vDescaleStrides.bnStride == 0
                                             ? static_cast<uint64_t>(constInfo_.n2Size) * defaultHeadPairStride
                                             : constInfo_.vDescaleStrides.bnStride / 2;
-        Nd2NzParams valueScaleCopyParams{};
-        valueScaleCopyParams.ndNum = 1;
-        valueScaleCopyParams.dValue = dVBaseSize;
-        valueScaleCopyParams.dstNzC0Stride = s2BaseSize / MXFP_DIVISOR_SIZE;
-        valueScaleCopyParams.dstNzNStride = 1;
         uint32_t copiedScaleGroupCount = 0;
         uint32_t pageChunk = 0;  // 页序号：与 runInfo.kvPageIdx 的缓存序一致
         while (copiedScaleGroupCount < scaleGroupCount) {

@@ -18,12 +18,15 @@
 
 #include <cstdint>
 
+static constexpr uint32_t QFA_HEAD_STD_DECODE_INDEX = 6U;
 static constexpr uint32_t QFA_HEAD_NEED_INIT_OUTPUT_INDEX = 15U;
 
 #define ASCENDC_TPL_5_BW 5
 #define ASCENDC_TPL_10_BW 10
 
 enum class inferFaLayOutTypeEnum {
+    LAYOUT_BSH = 1,
+    LAYOUT_BNSD = 3,
     LAYOUT_TND = 4,
 };
 
@@ -42,16 +45,21 @@ enum class inferS2TemplateType {
     Aligned256 = 256,
 };
 
+#define InOutLayoutType_BSND 0
+#define InOutLayoutType_BNSD 1
 #define InOutLayoutType_TND 2
+#define InOutLayoutType_BSND_BSND InOutLayoutType_BSND
+#define InOutLayoutType_BNSD_BNSD InOutLayoutType_BNSD
 #define InOutLayoutType_TND_TND InOutLayoutType_TND
 
-// The layout key indexes this table directly. Only TND_TND is selected.
+// The layout key indexes this table directly.
 static constexpr inferFaLayOutTypeEnum InOutLayoutTypeValue[InOutLayoutType_TND_TND + 1][2] = {
-    {},
-    {},
+    {inferFaLayOutTypeEnum::LAYOUT_BSH, inferFaLayOutTypeEnum::LAYOUT_BSH},
+    {inferFaLayOutTypeEnum::LAYOUT_BNSD, inferFaLayOutTypeEnum::LAYOUT_BNSD},
     {inferFaLayOutTypeEnum::LAYOUT_TND, inferFaLayOutTypeEnum::LAYOUT_TND},
 };
 
+#define KvLayoutType_NON_PA 0
 #define KvLayoutType_PA_BBND 1
 #define KvLayoutType_PA_BNBD 2
 #define KvLayoutType_PA_NZ 3
@@ -130,6 +138,8 @@ struct CommonConstInfo {
 
     bool needInitOutput;     // 是否需要初始化输出的标记
     bool enableFlashDecode;  // 运行时是否启用 FD 的标记
+    bool isQDescalePacked;   // true: N2TGD/BN2SGD 打包排布；false: 标准 TND/BSND/BNSD 排布
+    bool hasExplicitMask;    // true: mode=3 传入显式 INT8 [2048, 2048] attn_mask；false: 隐式因果/无掩码
 
     // 四个平面的 stride
     StridesConstInfo keyStrides;

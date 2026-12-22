@@ -85,6 +85,8 @@ struct QuantFlashAttnBaseParams {
     uint32_t coreNum;
     uint32_t outputLayout;
     bool needInitOutput;
+    uint8_t isQDescalePacked = 0;  // 0: standard (TND/BSND/BNSD), 1: packed decode (N2TGD/BN2SGD)
+    uint8_t hasExplicitMask = 0;   // 0: implicit mask or no mask, 1: explicit INT8 [2048, 2048] attn_mask
     // strides参数
     StridesParams keyStrides;
     StridesParams valueStrides;

@@ -144,7 +144,9 @@ def _sample_c4a4(
         cu_seqlens_q=(0, *accumulate(q_lengths)),
         seqused_q=used_q,
         seqused_kv=kv_lengths,
+        layout_q="TND",
         q_scale_layout=qscale_layout,
+        max_seqlen_q=max(q_lengths),
         mask_mode=mask_mode,
         softmax_scale=scale,
         quant_schema=schema,
@@ -191,10 +193,21 @@ def _sample_c4a4(
             mask_mode=mask_mode,
             aic=props.cube_core_num,
             aiv=props.vector_core_num,
+            layout_q="TND",
+            max_seqlen_q=max(q_lengths),
         )
         metadata = to_nd(schedule)
     else:
-        metadata = metadata_builder(heads, kv_heads, dim, quant_mode=quant_mode, **lengths, **layout, backend="ascendc")
+        metadata = metadata_builder(
+            heads,
+            kv_heads,
+            dim,
+            quant_mode=quant_mode,
+            max_seqlen_q=max(q_lengths),
+            **lengths,
+            **layout,
+            backend="ascendc",
+        )
         schedule = metadata.cpu()
     options = dict(
         block_table=to_nd(data["block_table_torch"]),

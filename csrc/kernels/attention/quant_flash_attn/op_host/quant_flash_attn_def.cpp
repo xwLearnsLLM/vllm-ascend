@@ -27,12 +27,18 @@ constexpr auto kQkvType = ge::DT_INT8;
 constexpr auto kDescaleType = ge::DT_FLOAT;
 constexpr auto kQuantMode = 12;
 constexpr char kQDescaleLayout[] = "NT";
+constexpr auto kBlockTableParamType = ops::REQUIRED;
+constexpr auto kCuSeqlensQParamType = ops::REQUIRED;
+constexpr auto kSequsedKvParamType = ops::REQUIRED;
 #else
 // GE wire values from ops-transformer's op_const_def_transformer.h.
 constexpr auto kQkvType = static_cast<ge::DataType>(40);      // E2M1
 constexpr auto kDescaleType = static_cast<ge::DataType>(37);  // E8M0
 constexpr auto kQuantMode = quant_flash_attn_host::kC4A4;
 constexpr char kQDescaleLayout[] = "TND";
+constexpr auto kBlockTableParamType = ops::OPTIONAL;
+constexpr auto kCuSeqlensQParamType = ops::OPTIONAL;
+constexpr auto kSequsedKvParamType = ops::OPTIONAL;
 #endif
 }  // namespace
 
@@ -47,17 +53,33 @@ public:
         Input("q_descale").ParamType(REQUIRED).DataType({kDescaleType}).FormatList({ge::FORMAT_ND}).AutoContiguous();
         Input("k_descale").ParamType(REQUIRED).DataType({kDescaleType}).FormatList({ge::FORMAT_ND}).IgnoreContiguous();
         Input("v_descale").ParamType(REQUIRED).DataType({kDescaleType}).FormatList({ge::FORMAT_ND}).IgnoreContiguous();
-        Input("block_table").ParamType(REQUIRED).DataType({ge::DT_INT32}).FormatList({ge::FORMAT_ND}).AutoContiguous();
+        Input("block_table")
+            .ParamType(kBlockTableParamType)
+            .DataTypeList({ge::DT_INT32})
+            .FormatList({ge::FORMAT_ND})
+            .AutoContiguous();
         // Keep the reserved inputs in the upstream device argument order.
         Input("p_scale").ParamType(OPTIONAL).DataTypeList({ge::DT_FLOAT}).FormatList({ge::FORMAT_ND}).AutoContiguous();
-        Input("cu_seqlens_q").ParamType(REQUIRED).DataType({ge::DT_INT32}).FormatList({ge::FORMAT_ND}).AutoContiguous();
-        Input("cu_seqlens_kv").ParamType(OPTIONAL).DataTypeList({ge::DT_INT32}).FormatList({ge::FORMAT_ND});
+        Input("cu_seqlens_q")
+            .ParamType(kCuSeqlensQParamType)
+            .DataTypeList({ge::DT_INT32})
+            .FormatList({ge::FORMAT_ND})
+            .AutoContiguous();
+        Input("cu_seqlens_kv")
+            .ParamType(OPTIONAL)
+            .DataTypeList({ge::DT_INT32})
+            .FormatList({ge::FORMAT_ND})
+            .AutoContiguous();
         Input("seqused_q")
             .ParamType(OPTIONAL)
             .DataTypeList({ge::DT_INT32})
             .FormatList({ge::FORMAT_ND})
             .AutoContiguous();
-        Input("seqused_kv").ParamType(REQUIRED).DataType({ge::DT_INT32}).FormatList({ge::FORMAT_ND}).AutoContiguous();
+        Input("seqused_kv")
+            .ParamType(kSequsedKvParamType)
+            .DataTypeList({ge::DT_INT32})
+            .FormatList({ge::FORMAT_ND})
+            .AutoContiguous();
         Input("sinks").ParamType(OPTIONAL).DataTypeList({ge::DT_FLOAT}).FormatList({ge::FORMAT_ND});
         Input("attn_mask").ParamType(OPTIONAL).DataTypeList({ge::DT_INT8}).FormatList({ge::FORMAT_ND}).AutoContiguous();
         Input("metadata").ParamType(REQUIRED).DataType({ge::DT_INT32}).FormatList({ge::FORMAT_ND}).AutoContiguous();

@@ -171,29 +171,31 @@ inline aclnnStatus FiQuantFlashAttnMetadataCheck::CheckBaseAttr(int64_t batchSiz
                "When quantMode is %ld (MxFP8), layoutQ only supports TND, BNSD and BSND, but got %s", quantMode,
                layoutQ);
 
-    // 一致性校验：MxFP4 (quantMode=5) 场景下，layout_out 暂时只支持 TND
-    CHECK_COND(!(quantMode == A4C4_QKV_MXFP4_P_MXFP4_SOFTMAX_FP32 && strcmp(layoutOut, "TND") != 0),
-               ACLNN_ERR_RUNTIME_ERROR, "When quantMode is %ld (MxFP4), layoutOut only supports TND, but got %s",
-               quantMode, layoutOut);
-
-    // 一致性校验：MxFP4 (quantMode=5) 场景下，layout_q 暂时只支持 TND
-    CHECK_COND(!(quantMode == A4C4_QKV_MXFP4_P_MXFP4_SOFTMAX_FP32 && strcmp(layoutQ, "TND") != 0),
-               ACLNN_ERR_RUNTIME_ERROR, "When quantMode is %ld (MxFP4), layoutQ only supports TND, but got %s",
-               quantMode, layoutQ);
-
-    // 一致性校验：MxFP4 (quantMode=5) 场景下，layoutKv 支持 PA_BBND/PA_BNBD/PA_NZ
-    CHECK_COND(!(quantMode == A4C4_QKV_MXFP4_P_MXFP4_SOFTMAX_FP32 && strcmp(layoutKv, "PA_BBND") != 0 &&
-                 strcmp(layoutKv, "PA_BNBD") != 0 && strcmp(layoutKv, "PA_NZ") != 0),
-               ACLNN_ERR_RUNTIME_ERROR,
-               "When quantMode is %ld (MxFP4), layoutKv only supports PA_BBND/PA_BNBD/PA_NZ, but got %s", quantMode,
-               layoutKv);
-
-    // 一致性校验：MxFP4 (quantMode=5) 场景下，layoutQDescale 暂时只支持 TND/N2TGD
-    CHECK_COND(!(quantMode == A4C4_QKV_MXFP4_P_MXFP4_SOFTMAX_FP32 && strcmp(layoutQDescale, "TND") != 0 &&
-                 strcmp(layoutQDescale, "N2TGD") != 0),
-               ACLNN_ERR_RUNTIME_ERROR,
-               "When quantMode is %ld (MxFP4), layoutQDescale only supports TND and N2TGD, but got %s", quantMode,
-               layoutQDescale);
+    // 一致性校验：MxFP4 (quantMode=5) 场景下，layout_q/layout_out 支持 TND/BSND/BNSD 且需一致
+    if (quantMode == A4C4_QKV_MXFP4_P_MXFP4_SOFTMAX_FP32) {
+        const bool validQ =
+            (strcmp(layoutQ, "TND") == 0 || strcmp(layoutQ, "BSND") == 0 || strcmp(layoutQ, "BNSD") == 0);
+        CHECK_COND(validQ, ACLNN_ERR_RUNTIME_ERROR,
+                   "When quantMode is %ld (MxFP4), layoutQ only supports TND, BSND and BNSD, but got %s", quantMode,
+                   layoutQ);
+        CHECK_COND(strcmp(layoutOut, layoutQ) == 0, ACLNN_ERR_RUNTIME_ERROR,
+                   "When quantMode is %ld (MxFP4), layoutOut must match layoutQ (%s), but got %s", quantMode, layoutQ,
+                   layoutOut);
+        const bool isPaKv =
+            (strcmp(layoutKv, "PA_BBND") == 0 || strcmp(layoutKv, "PA_BNBD") == 0 || strcmp(layoutKv, "PA_NZ") == 0);
+        CHECK_COND(isPaKv || strcmp(layoutKv, layoutQ) == 0, ACLNN_ERR_RUNTIME_ERROR,
+                   "When quantMode is %ld (MxFP4), layoutKv must be PA_BBND/PA_BNBD/PA_NZ or match layoutQ (%s), "
+                   "but got %s",
+                   quantMode, layoutQ, layoutKv);
+        const bool validQDescale = (strcmp(layoutQ, "TND") == 0 &&
+                                    (strcmp(layoutQDescale, "TND") == 0 || strcmp(layoutQDescale, "N2TGD") == 0)) ||
+                                   (strcmp(layoutQ, "BSND") == 0 &&
+                                    (strcmp(layoutQDescale, "BSND") == 0 || strcmp(layoutQDescale, "BN2SGD") == 0)) ||
+                                   (strcmp(layoutQ, "BNSD") == 0 && strcmp(layoutQDescale, "BNSD") == 0);
+        CHECK_COND(validQDescale, ACLNN_ERR_RUNTIME_ERROR,
+                   "When quantMode is %ld (MxFP4) with layoutQ=%s, unsupported layoutQDescale=%s", quantMode, layoutQ,
+                   layoutQDescale);
+    }
 
     // 一致性校验：MxFP4 (quantMode=5) 场景下，headDim 暂时只支持 128/256
     CHECK_COND(

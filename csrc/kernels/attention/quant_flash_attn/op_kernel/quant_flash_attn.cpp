@@ -138,6 +138,36 @@ __global__ __aicore__ void fi_quant_flash_attn(
         // Uniform dispatch before constructing the pipeline; hot loops remain compile-time specialized.
         const auto quantSchema =
             static_cast<BaseApi::QuantSchema>(tilingData.baseTiling.quantFlashAttnBaseParams.quantSchema);
+        // Backward compatibility: if a legacy caller omits max_seqlen_q on quant_flash_attn_metadata
+        // (so AICPU schedules DN with header[6]==0) while passing max_seqlen_q<=16 to quant_flash_attn
+        // with standard TND/BSND q_descale, follow the metadata schedule (DN) instead of mismatching.
+        const bool fallbackToDn = (quantMode == QFA_MXFP4_FP32_DECODE) &&
+                                  (tilingData.baseTiling.quantFlashAttnBaseParams.isQDescalePacked == 0U) &&
+                                  (reinterpret_cast<__gm__ uint32_t*>(metadata)[QFA_HEAD_STD_DECODE_INDEX] == 0U);
+        if constexpr (quantMode == QFA_MXFP4_FP32_DECODE) {
+            if (fallbackToDn) {
+                if (quantSchema == BaseApi::QuantSchema::OCP_QUANT) {
+                    quant_flash_attn_mxfp4<inOutLayoutType, config, QFA_MXFP4_FP32_PREFILL, hasAttenMask, KvLayoutType,
+                                           isFd, vDescaleMode, false, BaseApi::QuantSchema::OCP_QUANT>(
+                        query, key, value, dequantScaleQuery, dequantScaleKey, dequantScaleValue, blockTable, pScale,
+                        cuSeqLensQ, cuSeqLensKv, sequsedQ, sequsedKv, sinks, attnMask, metadata, attnOut, softmaxLse,
+                        user, tilingData);
+                } else if (quantSchema == BaseApi::QuantSchema::CX_QUANT) {
+                    quant_flash_attn_mxfp4<inOutLayoutType, config, QFA_MXFP4_FP32_PREFILL, hasAttenMask, KvLayoutType,
+                                           isFd, vDescaleMode, false, BaseApi::QuantSchema::CX_QUANT>(
+                        query, key, value, dequantScaleQuery, dequantScaleKey, dequantScaleValue, blockTable, pScale,
+                        cuSeqLensQ, cuSeqLensKv, sequsedQ, sequsedKv, sinks, attnMask, metadata, attnOut, softmaxLse,
+                        user, tilingData);
+                } else {
+                    quant_flash_attn_mxfp4<inOutLayoutType, config, QFA_MXFP4_FP32_PREFILL, hasAttenMask, KvLayoutType,
+                                           isFd, vDescaleMode>(query, key, value, dequantScaleQuery, dequantScaleKey,
+                                                               dequantScaleValue, blockTable, pScale, cuSeqLensQ,
+                                                               cuSeqLensKv, sequsedQ, sequsedKv, sinks, attnMask,
+                                                               metadata, attnOut, softmaxLse, user, tilingData);
+                }
+                return;
+            }
+        }
         if (quantSchema == BaseApi::QuantSchema::OCP_QUANT) {
             quant_flash_attn_mxfp4<inOutLayoutType, config, quantMode, hasAttenMask, KvLayoutType, isFd, vDescaleMode,
                                    false, BaseApi::QuantSchema::OCP_QUANT>(

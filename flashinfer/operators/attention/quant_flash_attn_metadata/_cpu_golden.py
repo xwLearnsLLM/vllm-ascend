@@ -234,6 +234,14 @@ def _schedule_section(batches, heads, first, stop, aic, aiv, full_block_cost):
     return fa, []
 
 
+def is_decode_mode(layout_q, qscale_layout, heads, kv_heads, max_seqlen_q=-1):
+    if layout_q == "BNSD":
+        return False
+    if qscale_layout in ("N2TGD", "BN2SGD"):
+        return True
+    return qscale_layout in ("TND", "BSND") and heads > kv_heads and 0 < max_seqlen_q <= 16
+
+
 def section_stream_k(
     *,
     dim,
@@ -248,9 +256,12 @@ def section_stream_k(
     aic,
     aiv,
     query_pair_bytes,
+    layout_q="TND",
+    max_seqlen_q=-1,
 ):
     """Return FA core ranges and FD reductions before serializing metadata."""
-    scheduled_heads = kv_heads if qscale_layout == "N2TGD" else heads
+    decode = is_decode_mode(layout_q, qscale_layout, heads, kv_heads, max_seqlen_q)
+    scheduled_heads = kv_heads if decode else heads
     group = heads // scheduled_heads
     causal = mask_mode == 3
     batches = [_Batch(q, kv, group, m_tile, s2_tile, causal) for q, kv in zip(q_lengths, kv_lengths)]
@@ -266,7 +277,21 @@ def _record(fields):
     return fields + (0,) * (_RECORD_SIZE - len(fields))
 
 
-def forward_metadata(*, dim, heads, kv_heads, q_lengths, kv_lengths, used_q, qscale_layout, mask_mode, aic, aiv):
+def forward_metadata(
+    *,
+    dim,
+    heads,
+    kv_heads,
+    q_lengths,
+    kv_lengths,
+    used_q,
+    qscale_layout,
+    mask_mode,
+    aic,
+    aiv,
+    layout_q="TND",
+    max_seqlen_q=-1,
+):
     """Compute the initialized forward row from the public metadata inputs."""
     effective_q = q_lengths if used_q is None else used_q
     m_tile = 64 * (aiv // aic)
@@ -285,13 +310,24 @@ def forward_metadata(*, dim, heads, kv_heads, q_lengths, kv_lengths, used_q, qsc
         aic=aic,
         aiv=aiv,
         query_pair_bytes=1,
+        layout_q=layout_q,
+        max_seqlen_q=max_seqlen_q,
     )
 
     need_init = any(
-        q == 0 or q < stored or kv == 0 or (causal and q > kv)
+        q == 0
+        or q < stored
+        or (layout_q != "TND" and max_seqlen_q > 0 and q < max_seqlen_q)
+        or kv == 0
+        or (causal and q > kv)
         for stored, q, kv in zip(q_lengths, effective_q, kv_lengths)
     )
-    header = [len(sections), int(any(fd for _, fd in sections)), m_tile, s2_tile, aic, aiv] + [0] * 10
+    is_std_decode = (
+        layout_q != "BNSD" and qscale_layout in ("TND", "BSND") and heads > kv_heads and 0 < max_seqlen_q <= 16
+    )
+    header = [len(sections), int(any(fd for _, fd in sections)), m_tile, s2_tile, aic, aiv, int(is_std_decode)] + [
+        0
+    ] * 9
     header[15] = int(need_init)
     fa_records, fd_records = [], []
     start = _ORIGIN

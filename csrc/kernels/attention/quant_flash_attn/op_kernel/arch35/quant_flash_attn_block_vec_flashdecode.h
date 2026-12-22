@@ -35,9 +35,11 @@ template <typename INPUT_T, typename T, typename OUTPUT_T, LayOutTypeEnum layout
           bool useDn = false>
 class QuantFlashAttnBlockVecFlashDecode {
     static_assert(IsSameType<INPUT_T, fp4x2_e2m1_t>::value, "FlashDecode requires FP4 input");
-    static_assert(layout == LayOutTypeEnum::LAYOUT_TND && outLayout == LayOutTypeEnum::LAYOUT_TND,
-                  "FlashDecode requires TND query and output");
-    static_assert(KvLayoutType > 0, "FlashDecode requires paged KV");
+    static_assert((layout == LayOutTypeEnum::LAYOUT_TND || layout == LayOutTypeEnum::LAYOUT_BSH ||
+                   layout == LayOutTypeEnum::LAYOUT_BNSD) &&
+                      outLayout == layout,
+                  "FlashDecode requires matching TND/BSND/BNSD query and output");
+    static_assert(KvLayoutType <= 3, "FlashDecode requires valid KV layout type");
 
 public:
     // =================================类型定义区=================================
@@ -94,10 +96,15 @@ protected:
     GlobalTensor<OUTPUT_T> attentionOutGm_;
     GlobalTensor<float> softmaxLseGm_;
 
+    static constexpr bool IS_TND_LAYOUT = (layout == LayOutTypeEnum::LAYOUT_TND);
+    static constexpr bool PAGE_ATTENTION = (KvLayoutType > 0);
     static constexpr ActualSeqLensMode Q_MODE = GetQActSeqMode<layout>();
-    static constexpr ActualSeqLensMode KV_MODE = GetKvActSeqMode<layout, true>();
-    using QSeqParserType = ActualSeqLensParser<Q_MODE, int32_t, true>;
-    using KvSeqParserType = ActualSeqLensParser<KV_MODE, int32_t>;
+    static constexpr ActualSeqLensMode KV_MODE = GetKvActSeqMode<layout, PAGE_ATTENTION>();
+    using QSeqParserType = typename std::conditional<IS_TND_LAYOUT, ActualSeqLensParser<Q_MODE, int32_t, true>,
+                                                     ActualSeqLensParser<Q_MODE, int32_t>>::type;
+    using KvSeqParserType =
+        typename std::conditional<(!PAGE_ATTENTION && IS_TND_LAYOUT), ActualSeqLensParser<KV_MODE, int32_t, true>,
+                                  ActualSeqLensParser<KV_MODE, int32_t>>::type;
 
     QSeqParserType* qActSeqLensParser_ = nullptr;
     KvSeqParserType* kvActSeqLensParser_ = nullptr;
@@ -253,6 +260,20 @@ protected:
     __aicore__ inline void Bmm2DataCopyOutTrans(LocalTensor<OUTPUT_T>& attenOutUb, uint32_t startRow,
                                                 uint32_t dealRowCount, uint32_t columnCount)
     {
+        if constexpr (outLayout == LayOutTypeEnum::LAYOUT_BNSD) {
+            // BNSD uses DN (realGSize == 1); rows along S1 are contiguous in GM.
+            const uint64_t totalHeads = static_cast<uint64_t>(constInfo_.realN2Size) * constInfo_.realGSize;
+            const uint64_t outputRow =
+                (static_cast<uint64_t>(taskInfo_.bIdx) * totalHeads + taskInfo_.n2Idx) * constInfo_.s1Size +
+                taskInfo_.gS1Idx + startRow;
+            DataCopyExtParams copyParams{};
+            copyParams.blockCount = static_cast<uint16_t>(dealRowCount);
+            copyParams.blockLen = constInfo_.dSizeV * sizeof(OUTPUT_T);
+            copyParams.srcStride = (columnCount - constInfo_.dSizeV) / (BYTE_BLOCK / sizeof(OUTPUT_T));
+            copyParams.dstStride = 0;
+            DataCopyPad(attentionOutGm_[outputRow * constInfo_.dSizeV], attenOutUb, copyParams);
+            return;
+        }
         FaUbTensor<OUTPUT_T> ubTensor{
             .tensor = attenOutUb,
             .rowCount = dealRowCount,
@@ -265,13 +286,23 @@ protected:
                                 .gS1DealSize = dealRowCount,
                                 .dDealSize = (uint32_t)constInfo_.dSizeV};
 
-        constexpr GmFormat OUT_FORMAT = GmFormat::TNGD;
-        FaGmTensor<OUTPUT_T, OUT_FORMAT, int32_t, true> outGmTensor;
-        outGmTensor.gmTensor = attentionOutGm_;
-        outGmTensor.offsetCalculator.Init(constInfo_.realN2Size, constInfo_.realGSize, constInfo_.dSizeV,
-                                          *qActSeqLensParser_);
-        CopyAttenOutUbToGm<OUTPUT_T, OUT_FORMAT, GetOutUbFormat<layout>()> copyAttenOutUbToGm;
-        copyAttenOutUbToGm(outGmTensor, ubTensor, gmCoord);
+        if constexpr (outLayout == LayOutTypeEnum::LAYOUT_TND) {
+            constexpr GmFormat OUT_FORMAT = GmFormat::TNGD;
+            FaGmTensor<OUTPUT_T, OUT_FORMAT, int32_t, true> outGmTensor;
+            outGmTensor.gmTensor = attentionOutGm_;
+            outGmTensor.offsetCalculator.Init(constInfo_.realN2Size, constInfo_.realGSize, constInfo_.dSizeV,
+                                              *qActSeqLensParser_);
+            CopyAttenOutUbToGm<OUTPUT_T, OUT_FORMAT, UbFormat::S1G> copyAttenOutUbToGm;
+            copyAttenOutUbToGm(outGmTensor, ubTensor, gmCoord);
+        } else {
+            constexpr GmFormat OUT_FORMAT = GmFormat::BSNGD;
+            FaGmTensor<OUTPUT_T, OUT_FORMAT, int32_t> outGmTensor;
+            outGmTensor.gmTensor = attentionOutGm_;
+            outGmTensor.offsetCalculator.Init(constInfo_.bSize, constInfo_.realN2Size, constInfo_.realGSize,
+                                              constInfo_.s1Size, constInfo_.dSizeV);
+            CopyAttenOutUbToGm<OUTPUT_T, OUT_FORMAT, UbFormat::S1G> copyAttenOutUbToGm;
+            copyAttenOutUbToGm(outGmTensor, ubTensor, gmCoord);
+        }
     }
     __aicore__ inline void ReduceFinalRes(LocalTensor<T>& reduceOut, LocalTensor<T>& mm2Res, LocalTensor<T>& lseLocal,
                                           uint32_t cntKV, uint32_t dealRowCount)
@@ -377,15 +408,36 @@ public:
                 LocalTensor<T> maxLseUb = fdLseUbBuf_;
                 Mutex::Lock<PIPE_MTE3>(SYNC_LSEOUTPUT_BUF_FLAG);
                 uint32_t mOffset = taskInfo_.gS1Idx + startRow;
-                // LSE 输出改为 N-major 排布 [N2*G, T]: N 在外, T 在内
-                uint32_t prefixBS1 = qActSeqLensParser_->GetTBase(taskInfo_.bIdx);
-                uint64_t bN2Offset = taskInfo_.n2Idx * constInfo_.realGSize * constInfo_.t1Size + prefixBS1;
-                if constexpr (useDn) {
+                if constexpr (outLayout == LayOutTypeEnum::LAYOUT_TND) {
+                    // TND LSE 输出排布 [N2*G, T]: N 在外, T 在内
+                    uint32_t prefixBS1 = qActSeqLensParser_->GetTBase(taskInfo_.bIdx);
+                    uint64_t bN2Offset = taskInfo_.n2Idx * constInfo_.realGSize * constInfo_.t1Size + prefixBS1;
+                    if constexpr (useDn) {
+                        DataCopySoftmaxLseTNDtoNTArch35NoGS1Merge<T, ConstInfoX>(softmaxLseGm_, maxLseUb, bN2Offset,
+                                                                                 mOffset, actualGSplitSize, constInfo_);
+                    } else {
+                        DataCopySoftmaxLseTNDtoNTArch35<T, ConstInfoX>(softmaxLseGm_, maxLseUb, bN2Offset, mOffset,
+                                                                       actualGSplitSize, constInfo_);
+                    }
+                } else if constexpr (outLayout == LayOutTypeEnum::LAYOUT_BNSD) {
+                    // BNSD LSE 输出排布 [B, N1, S1], DN 下 realGSize == 1
+                    uint64_t bN2Offset =
+                        (static_cast<uint64_t>(taskInfo_.bIdx) * constInfo_.realN2Size + taskInfo_.n2Idx) *
+                        constInfo_.s1Size;
                     DataCopySoftmaxLseTNDtoNTArch35NoGS1Merge<T, ConstInfoX>(softmaxLseGm_, maxLseUb, bN2Offset,
                                                                              mOffset, actualGSplitSize, constInfo_);
                 } else {
-                    DataCopySoftmaxLseTNDtoNTArch35<T, ConstInfoX>(softmaxLseGm_, maxLseUb, bN2Offset, mOffset,
-                                                                   actualGSplitSize, constInfo_);
+                    // BSND LSE 输出排布 [B, N2*G, S1]
+                    uint64_t bN2Offset =
+                        (static_cast<uint64_t>(taskInfo_.bIdx) * constInfo_.realN2Size + taskInfo_.n2Idx) *
+                        constInfo_.realGSize * constInfo_.s1Size;
+                    if constexpr (useDn) {
+                        DataCopySoftmaxLseTNDtoNTArch35NoGS1Merge<T, ConstInfoX>(softmaxLseGm_, maxLseUb, bN2Offset,
+                                                                                 mOffset, actualGSplitSize, constInfo_);
+                    } else {
+                        DataCopySoftmaxLseBSNDArch35<T, ConstInfoX>(softmaxLseGm_, maxLseUb, bN2Offset, mOffset,
+                                                                    actualGSplitSize, constInfo_);
+                    }
                 }
                 Mutex::Unlock<PIPE_MTE3>(SYNC_LSEOUTPUT_BUF_FLAG);
             }

@@ -147,7 +147,16 @@ def decode_sections(metadata, p):
         raise ValueError(f'Unsupported C4 metadata header: {meta[:5]}')
     if len(meta) < 16 + sections * cores * 16:
         raise ValueError('C4 metadata FA records are truncated')
-    head_num = p['N_kv'] if p['q_scale_layout'] == 'N2TGD' else p['N_q']
+    from flashinfer.operators.attention.quant_flash_attn_metadata._cpu_golden import is_decode_mode
+
+    decode = is_decode_mode(
+        p.get('layout_q', 'TND'),
+        p['q_scale_layout'],
+        p['N_q'],
+        p['N_kv'],
+        p.get('max_seqlen_q', -1),
+    )
+    head_num = p['N_kv'] if decode else p['N_q']
     group = p['N_q'] // head_num
     qs, ks = effective_lengths(p), p['seqused_kv']
     counts = [(q * group + m_base - 1) // m_base for q in qs]

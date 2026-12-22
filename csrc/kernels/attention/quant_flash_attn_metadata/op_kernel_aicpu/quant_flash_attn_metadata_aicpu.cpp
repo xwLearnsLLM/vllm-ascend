@@ -230,10 +230,22 @@ bool FiQuantFlashAttnMetadataCpuKernel::ParamsInit()
     }
     uint32_t sOuterFactor = 0;
     uint32_t sInnerFactor = 0;
-    // N2TGD(TND decode) / BN2SGD(BSND decode) 均对应 DECODE 模板;
+    // N2TGD(TND decode) / BN2SGD(BSND decode) 均显式对应 DECODE 模板;
+    // MXFP4 下标准 TND / BSND q_descale 在 G > 1 且 1 <= max_seqlen_q <= 16 时亦自动路由 DECODE (ND 合轴);
     // BNSD 仅支持 prefill 模板(USE_DN=true), 不路由 DECODE
+    constexpr int32_t kMxfp4StandardDecodeMaxSeqlenQ = 16;
     bool isMxfp8Decode = (layoutQDescale_ == "N2TGD" || layoutQDescale_ == "BN2SGD");
-    bool isMxfp4Decode = layoutQDescale_ == "N2TGD";
+    bool isMxfp4Decode = false;
+    isStdDecode_ = false;
+    if (layoutQ_ != "BNSD") {
+        if (layoutQDescale_ == "N2TGD" || layoutQDescale_ == "BN2SGD") {
+            isMxfp4Decode = true;
+        } else if ((layoutQDescale_ == "TND" || layoutQDescale_ == "BSND") && numHeadsQ_ > numHeadsKv_ &&
+                   maxSeqlenQ_ > 0 && maxSeqlenQ_ <= kMxfp4StandardDecodeMaxSeqlenQ) {
+            isMxfp4Decode = true;
+            isStdDecode_ = (quantMode_ == 5);
+        }
+    }
     optiling::quant_flash_attn::qfa_tiling_util::AdjustSinnerAndSouter(
         static_cast<uint32_t>(headDim_), static_cast<int64_t>(maxSeqlenQ_), static_cast<int64_t>(maxSeqlenKv_),
         maskMode_, static_cast<int64_t>(winLeft_), static_cast<int64_t>(winRight_),
@@ -328,6 +340,9 @@ bool FiQuantFlashAttnMetadataCpuKernel::CheckNeedInitOutput()
         if (qAllocLen < 0 && hasSeqQ && qUsedLen < maxSeqUsedQ) {
             return true;
         }
+        if (qAllocLen < 0 && maxSeqlenQ_ > 0 && qUsedLen < maxSeqlenQ_) {
+            return true;
+        }
         // KV 侧: cu_seqlens_kv 差分为 0 → 零长 batch
         int64_t kvAllocLen = hasCuKv ? cuSeqlensKv[bIdx + 1] - cuSeqlensKv[bIdx] : -1;
         if (kvAllocLen == 0) {
@@ -405,6 +420,7 @@ void FiQuantFlashAttnMetadataCpuKernel::SetMetadataHead(const SectionStreamKResu
     faMetadata.SetHeadMedata(optiling::HEAD_S2_BASE_SIZE_INDEX, s2BaseSize_);
     faMetadata.SetHeadMedata(optiling::HEAD_AIC_NUM_INDEX, static_cast<uint32_t>(aicCoreNum_));
     faMetadata.SetHeadMedata(optiling::HEAD_AIV_NUM_INDEX, static_cast<uint32_t>(aivCoreNum_));
+    faMetadata.SetHeadMedata(optiling::HEAD_STD_DECODE_INDEX, isStdDecode_ ? 1U : 0U);
     faMetadata.SetHeadMedata(optiling::HEAD_NEED_INIT_OUTPUT_INDEX, needInitOutput_ ? 1U : 0U);
 }
 
