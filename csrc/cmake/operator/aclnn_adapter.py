@@ -50,7 +50,7 @@ def workspace_signature(recipe, headers):
     expected = [
         (
             p["name"] + ("Optional" if p.get("optional", False) else ""),
-            "aclTensorList*" if p.get("tensor_list") else "aclTensor*",
+            "aclIntArray*" if p.get("host_int_array") else "aclTensorList*" if p.get("tensor_list") else "aclTensor*",
         )
         for p in tensors
         if p["role"] == "input"
@@ -155,6 +155,14 @@ def torch_call(recipe):
             value = f't{i} ? t{i}->front() : at::Tensor()'
         else:
             value = f't{i}->front()'
+        if param.get("host_int_array"):
+            # Operands retains the CPU tensor through queued submission.
+            lines.append(f'    const auto& array{i} = {value};')
+            lines.append(
+                f'    TORCH_CHECK(array{i}.device().is_cpu() && array{i}.scalar_type() == at::kLong'
+                f' && array{i}.dim() == 1 && array{i}.is_contiguous(), "invalid ACLNN host IntArray");'
+            )
+            value = f'at::IntArrayRef(array{i}.data_ptr<int64_t>(), array{i}.numel())'
         conversion = param.get("native_conversions", ())
         if conversion:
             kind = {"int4": "Int4", "uint64": "UInt64", "float4_e2m1": "Float4E2M1", "float8_e8m0": "Float8E8M0"}[

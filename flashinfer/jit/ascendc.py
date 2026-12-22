@@ -308,6 +308,10 @@ def compile_recipe(spec, resolved: ResolvedBuildRecipe, toolchain: AscendCToolch
         if recipe.task_type == "aicpu":
             cmake_source = inputs / "csrc/cmake/operator/aicpu"
         jobs = build_parallelism()
+        timeout_setting = os.environ.get("FLASHINFER_NPU_BUILD_TIMEOUT_SECONDS", "600")
+        if not timeout_setting.isdecimal() or int(timeout_setting) < 1:
+            raise SchemaError("FLASHINFER_NPU_BUILD_TIMEOUT_SECONDS must be a positive integer")
+        timeout = int(timeout_setting)
         commands = [
             [
                 str(toolchain.cmake),
@@ -350,7 +354,7 @@ def compile_recipe(spec, resolved: ResolvedBuildRecipe, toolchain: AscendCToolch
                 log.write("command: " + json.dumps(command) + "\n")
                 log.flush()
                 result = subprocess.run(
-                    command, env=env, stdout=log, stderr=subprocess.STDOUT, check=False, timeout=600
+                    command, env=env, stdout=log, stderr=subprocess.STDOUT, check=False, timeout=timeout
                 )
                 if result.returncode:
                     raise JitCompilationError(

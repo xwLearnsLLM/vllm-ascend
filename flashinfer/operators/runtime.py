@@ -80,7 +80,13 @@ def metadata(name, arguments, *, check_layouts=False):
         )
         _reject_output_overlap(parameters, tensors)
     device = next(t.device for t in tensors if t is not None)
-    if any(t is not None and t.device != device for t in tensors):
+    host_inputs = frozenset(invocation.host_input_indices)
+    if any(type(i) is not int or not 0 <= i < len(invocation.inputs) for i in host_inputs):
+        raise SchemaError("host input positions must refer to declared inputs")
+    if any(
+        t is not None and t.device != device and not (i in host_inputs and t.device.type == "cpu")
+        for i, t in enumerate(tensors)
+    ):
         raise ValueError("operator Tensors must share one device")
     return tensors, invocation
 

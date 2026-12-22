@@ -71,6 +71,8 @@ class Invocation:
     attributes: dict
     inference: object
     specializations: tuple = ()
+    # Explicit input positions that may reside on the host, never outputs.
+    host_input_indices: tuple = ()
 
 
 @dataclass(frozen=True)

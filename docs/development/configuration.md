@@ -73,3 +73,5 @@ ALL、CONFIG、PREBUILT 互斥。原生构建与安装要求见 [编译交付](.
 只调用 `--help` 不执行编译或设备 handler。具体参数以当前模块帮助为准；开发环境变量如 `FLASHINFER_TEST_NPU_DEVICE` 属于验收工具，不作为生产路由开关。
 
 代码来源：[config](../../flashinfer/config.py)、[CLI](../../flashinfer/cli.py)、[构建入口](../../setup.py)、[调优存储](../../flashinfer/tuning/store.py)、[AOT 发现](../../flashinfer/jit/discovery.py)。
+
+大型融合算子冷编译时，设置 `FLASHINFER_NPU_BUILD_TIMEOUT_SECONDS=1800` 延长单次 CMake 命令的时限。默认值为 600 秒。

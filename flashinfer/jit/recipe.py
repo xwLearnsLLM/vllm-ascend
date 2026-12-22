@@ -125,6 +125,7 @@ class TensorParameter:
     device: str = "npu"
     allow_strided: bool = False
     alias_of: Optional[str] = None
+    host_int_array: bool = False
 
     def __post_init__(self):
         if (
@@ -148,6 +149,21 @@ class TensorParameter:
             raise SchemaError("Invalid ACLNN tensor list/device declaration")
         if self.tensor_list and self.native_conversions or self.device == "cpu" and self.role != "input":
             raise SchemaError("Packed TensorList or host output requires a different data representation")
+        if (
+            type(self.host_int_array) is not bool
+            or self.host_int_array
+            and (
+                self.device != "cpu"
+                or self.dtype != "int64"
+                or self.role != "input"
+                or len(self.shape) != 1
+                or self.optional
+                or self.tensor_list
+                or self.shape_alternatives
+                or self.native_conversions
+            )
+        ):
+            raise SchemaError("an ACLNN host IntArray requires a contiguous rank-one CPU int64 input")
         layouts = tuple(self.physical_layouts)
         if not layouts or len(set(layouts)) != len(layouts) or set(layouts) - {"ND", "NZ"}:
             raise SchemaError("Tensor physical_layouts must explicitly declare ND/NZ")
@@ -203,6 +219,7 @@ class TensorParameter:
             ("device", "npu"),
             ("allow_strided", False),
             ("alias_of", None),
+            ("host_int_array", False),
         ):
             if getattr(self, name) == default:
                 value.pop(name)

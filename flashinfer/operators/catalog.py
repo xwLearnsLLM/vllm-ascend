@@ -115,13 +115,13 @@ def install_exports(namespace, *, domain=None):
     from .runtime import public_function
 
     for record in entries():
-        # Model-owned custom facades are installed through public_entry too;
-        # public_function resolves that facade instead of synthesizing one.
-        if not record["export"] and not record["model"]:
+        # A model-owned operator (including custom facades via public_entry) is
+        # reachable only through its own ``flashinfer.<model>`` namespace, never
+        # from the flat top level: the model is what disambiguates two models'
+        # takes on the same operator.
+        model_owned = domain is not None and record["model"] == domain
+        if not record["export"] and not model_owned:
             continue
-        # A model-owned operator is reachable only through its own
-        # ``flashinfer.<model>`` namespace, never from the flat top level: the
-        # model is what disambiguates two models' takes on the same operator.
         if domain is None:
             if record["model"]:
                 continue
@@ -133,3 +133,13 @@ def install_exports(namespace, *, domain=None):
         namespace[name] = public_function(record["op"])
         if "__all__" in namespace:
             namespace["__all__"].append(name)
+        if model_owned and not record["export"]:
+            operator = definition(record["op"])
+            if operator.public_entry:
+                entry_module = importlib.import_module(operator.public_entry.split(":", 1)[0])
+                for helper in getattr(entry_module, "__all__", ()):
+                    if helper == name or helper in namespace:
+                        continue
+                    namespace[helper] = getattr(entry_module, helper)
+                    if "__all__" in namespace:
+                        namespace["__all__"].append(helper)

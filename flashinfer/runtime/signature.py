@@ -136,11 +136,12 @@ def _tensor_physical_layout(tensor: Any) -> str:
 
 def _physical_layouts(tensors):
     if _batch_format_query is not None and tensors:
-        torch, query = _batch_format_query
+        torch, query = _batch_format_query  # pylint: disable=unpacking-non-sequence
         plain_types = (torch.Tensor, torch.nn.Parameter)
         if (
             all(type(t) in plain_types for t in tensors)
             and tensors[0].device.type in ("npu", "privateuseone")
+            and all(t.device == tensors[0].device for t in tensors)
             and not torch.overrides.has_torch_function(tensors)
             and not torch.utils._python_dispatch.is_in_torch_dispatch_mode()
         ):
