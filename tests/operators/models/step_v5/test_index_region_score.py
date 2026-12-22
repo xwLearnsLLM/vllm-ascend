@@ -5,7 +5,7 @@ import pytest
 
 from tests.operators.conftest import check_public_case, public_cases
 
-OP = "step5.index_region_score"
+OP = "step_v5.index_region_score"
 
 
 @pytest.mark.parametrize("configuration", public_cases(OP))
@@ -27,7 +27,7 @@ def test_visible_negative_infinity(npu_runtime, aot_runtime, history, top_k, dty
     query = torch.ones((1, 1, 4, 256), dtype=torch.float32, device=device).to(getattr(torch, dtype))
     weights = torch.full((1, 1, 4), -torch.finfo(torch.float32).max, device=device)
     key = torch.ones(((history + 15) // 16, 16, 1, 256), device=device).to(query.dtype)
-    result = flashinfer.step5.index_region_score(
+    result = flashinfer.step_v5.index_region_score(
         query,
         weights,
         key,

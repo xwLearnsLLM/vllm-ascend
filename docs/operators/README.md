@@ -79,16 +79,11 @@
 | [`indexer_prolog`](models/kimi_v3_1/indexer_prolog.md) | A5 | Kimi V3.1 decode 的 indexer prologue 融合，T=1..256，权重输出支持 BF16/FP32 |
 | [`grouped_matmul_situ_quant`](models/kimi_v3_1/grouped_matmul_situ_quant.md) | A5 | 用于 Kimi V3.1 MoE 推理，融合分组矩阵乘、反量化、SiTU 激活和 MXFP8 动态量化 |
 
-### Step5
-
-| 算子 | SoC | 说明 |
-| --- | --- | --- |
-| [index_region_score](models/step5/index_region_score.md) | A5 | 分页历史 region 加权评分、TopK 选择与当前 region 追加 |
-
 ### Step V5
 
 | 算子 | SoC | 说明 |
 | --- | --- | --- |
+| [`index_region_score`](models/step_v5/index_region_score.md) | A5 | 分页历史 region 加权评分、TopK 选择与当前 region 追加 |
 | [`swa_prolog`](models/step_v5/swa_prolog.md) | A5 | Step5 BF16 稠密投影、Q/K RMSNorm 与 RoPE，原地写入 FP8 分页 KV 缓存 |
 
 ### LongCat

@@ -9,12 +9,12 @@ from flashinfer.jit.recipe import BuildDependency, CATLASS_REVISION, ShapeConstr
 from flashinfer.operators.author_api import Support
 from flashinfer.runtime import CapabilityCase
 
-from flashinfer.operators.models.step5.index_region_score.operator import OPERATOR
+from flashinfer.operators.models.step_v5.index_region_score.operator import OPERATOR
 from .runner import admission, make_runner
 
 QUERY_DTYPES = ("float8_e4m3fn", "bfloat16", "float16")
 WEIGHT_DTYPES = ("float16", "bfloat16", "float32")
-KERNEL_ID = "ascendc/step5/index_region_score/catlass/Ascend950"
+KERNEL_ID = "ascendc/step_v5/index_region_score/catlass/Ascend950"
 
 _SHARED_DIRS = (
     "csrc/kernels/sparse_indexer/common/include",
@@ -37,7 +37,7 @@ IMPLEMENTATION = _IndexRegionScoreImplementation(
     operator=OPERATOR,
     kernel_id=KERNEL_ID,
     name="catlass",
-    source_dir="csrc/kernels/models/step5/index_region_score",
+    source_dir="csrc/kernels/models/step_v5/index_region_score",
     support=Support(
         soc_models=("Ascend950",),
         dtypes=QUERY_DTYPES + ("float32", "int32", "none"),

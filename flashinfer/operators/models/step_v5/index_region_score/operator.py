@@ -7,7 +7,7 @@ from functools import partial
 from flashinfer.operators import Invocation, OperatorDefinition, OutputSpec
 from flashinfer.runtime import InferenceSpec
 
-OP = "step5.index_region_score"
+OP = "step_v5.index_region_score"
 INPUT_NAMES = ("query", "weights", "key_summary", "actual_kv_lengths", "block_table", "cu_seq_lens")
 ATTRIBUTE_NAMES = (
     "mask_mode",
@@ -130,17 +130,20 @@ def torch_declarations():
 
     return (
         AscendCOp(
-            "flashinfer::step5_index_region_score", _TORCH_SCHEMA, _torch_call, partial(_torch_call, metadata_only=True)
+            "flashinfer::step_v5_index_region_score",
+            _TORCH_SCHEMA,
+            _torch_call,
+            partial(_torch_call, metadata_only=True),
         ),
     )
 
 
 OPERATOR = OperatorDefinition(
     name="index_region_score",
-    domain="step5",
-    model="step5",
+    domain="step_v5",
+    model="step_v5",
     op=OP,
-    public_entry="flashinfer.operators.models.step5.index_region_score.api:index_region_score",
+    public_entry="flashinfer.operators.models.step_v5.index_region_score.api:index_region_score",
     torch_declarations=torch_declarations,
     output_names=("score", "idx", "counts"),
     infer=infer,

@@ -99,30 +99,37 @@ def test_hy_v4_model_exports_and_kernel_identity(name):
 
 def test_custom_public_entry_is_only_exported_in_its_model_namespace():
     import flashinfer
-    from flashinfer.step5 import index_region_score
+    from flashinfer.step_v5 import index_region_score
 
     assert not hasattr(flashinfer, "index_region_score")
-    assert "index_region_score" in flashinfer.step5.__all__
-    assert index_region_score is flashinfer.step5.index_region_score
+    assert not hasattr(flashinfer, "step5")
+    assert "step5" not in flashinfer.__all__
+    assert "swa_prolog" in flashinfer.step_v5.__all__
+    with pytest.raises(ModuleNotFoundError):
+        __import__("flashinfer.step5")
+    assert "index_region_score" in flashinfer.step_v5.__all__
+    assert index_region_score is flashinfer.step_v5.index_region_score
 
 
-def test_step5_irs_has_no_legacy_ascendc_build():
+def test_step_v5_irs_has_no_legacy_ascendc_build():
     irs = [
         d
         for _, _, d in discover_implementations(ROOT)
-        if d.backend is Backend.ASCENDC and d.op in {"attention.index_region_score", "step5.index_region_score"}
+        if d.backend is Backend.ASCENDC
+        and d.op in {"attention.index_region_score", "step5.index_region_score", "step_v5.index_region_score"}
     ]
     assert sum(d.native.target_soc == "Ascend950" for d in irs) == 1
-    assert all(d.op == "step5.index_region_score" for d in irs)
-    assert all(d.native.source_dir == "csrc/kernels/models/step5/index_region_score" for d in irs)
+    assert all(d.op == "step_v5.index_region_score" for d in irs)
+    assert all(d.native.source_dir == "csrc/kernels/models/step_v5/index_region_score" for d in irs)
 
 
-def test_step5_torch_registration_uses_the_model_namespace():
+def test_step_v5_torch_registration_uses_the_model_namespace():
     from flashinfer.operators.runtime import torch_declarations
 
     declarations = {d.name: d for d in torch_declarations()}
     assert "flashinfer::index_region_score" not in declarations
-    declaration = declarations["flashinfer::step5_index_region_score"]
+    assert "flashinfer::step5_index_region_score" not in declarations
+    declaration = declarations["flashinfer::step_v5_index_region_score"]
     for legacy in ("mask_mode", "cache_mode", "sort_mode", "max_region_len"):
         assert legacy not in declaration.schema
     assert "int max_num_regions" in declaration.schema
@@ -132,7 +139,8 @@ def test_step5_torch_registration_uses_the_model_namespace():
 
     ensure_registered()
     assert not hasattr(torch.ops.flashinfer, "index_region_score")
-    assert torch.ops.flashinfer.step5_index_region_score.default is not None
+    assert not hasattr(torch.ops.flashinfer, "step5_index_region_score")
+    assert torch.ops.flashinfer.step_v5_index_region_score.default is not None
 
 
 def test_a_generated_declaration_carries_the_model_that_owns_it():

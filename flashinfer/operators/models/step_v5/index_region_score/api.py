@@ -34,7 +34,7 @@ def index_region_score(
     from flashinfer.aclnn._ops import ensure_registered
 
     ensure_registered()
-    result = torch.ops.flashinfer.step5_index_region_score(
+    result = torch.ops.flashinfer.step_v5_index_region_score(
         query,
         weights,
         key_summary,

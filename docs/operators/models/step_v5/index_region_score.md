@@ -5,7 +5,7 @@
 
 | 接口名称 | 使用模型 | 支持硬件类型 | 代码仓 |
 | --- | --- | --- | --- |
-| `flashinfer.step5.index_region_score` | Step5 分页稀疏注意力的 Decode、MTP Verify 和 Prefill | Ascend950，后端为 `ascendc` | Ascend/flashinfer-ascend |
+| `flashinfer.step_v5.index_region_score` | Step5 分页稀疏注意力的 Decode、MTP Verify 和 Prefill | Ascend950，后端为 `ascendc` | Ascend/flashinfer-ascend |
 
 输入和输出位于同一 NPU。CPU golden 用于数值校验。设备实现需要匹配 Ascend950 的 CANN、TorchNPU 和 CATLASS 构建环境。
 
@@ -36,7 +36,7 @@ I_{g,t}=\operatorname{sort\_ascending}\!\left(\operatorname{TopK}_{0\le r<V_{b,j
 ## 函数原型
 
 ```python
-flashinfer.step5.index_region_score(
+flashinfer.step_v5.index_region_score(
     query,
     weights,
     key_summary,
@@ -94,9 +94,9 @@ Torch 层检查元数据、dtype、shape、属性类型和范围。原生 Host �
 
 | kernel ID | 后端 | SoC | 说明 |
 | --- | --- | --- | --- |
-| `ascendc/step5/index_region_score/catlass/Ascend950` | `ascendc` | Ascend950 | Cube 计算点积，Vector 做权重归约和 TopK，自动选择分页分核与 Query 驻留路径 |
+| `ascendc/step_v5/index_region_score/catlass/Ascend950` | `ascendc` | Ascend950 | Cube 计算点积，Vector 做权重归约和 TopK，自动选择分页分核与 Query 驻留路径 |
 
-源码在 `csrc/kernels/models/step5/index_region_score`。公共分核逻辑位于 `csrc/kernels/sparse_indexer/common`。FP32 分数选择与 ID 排序复用 `csrc/kernels/attention/common/op_kernel/topk`。Step5 根据请求长度确定每行可见范围，分配行任务，并在选出的历史 ID 之后追加当前 region。Host 自动选择 key 13、269、525 或 1037。13 为通用分页因果路径，269 和 525 分别为 Query Resident 与 Adaptive Resident，1037 面向满足布局和形状条件的模型 Decode。调用方无需指定 tilingKey。
+源码在 `csrc/kernels/models/step_v5/index_region_score`。公共分核逻辑位于 `csrc/kernels/sparse_indexer/common`。FP32 分数选择与 ID 排序复用 `csrc/kernels/attention/common/op_kernel/topk`。Step5 根据请求长度确定每行可见范围，分配行任务，并在选出的历史 ID 之后追加当前 region。Host 自动选择 key 13、269、525 或 1037。13 为通用分页因果路径，269 和 525 分别为 Query Resident 与 Adaptive Resident，1037 面向满足布局和形状条件的模型 Decode。调用方无需指定 tilingKey。
 
 ## 数值验证
 
@@ -105,7 +105,7 @@ Torch 层检查元数据、dtype、shape、属性类型和范围。原生 Host �
 运行本算子的测试入口，设备测试需要预先构建 AOT 产物及原生桥。
 
 ```bash
-python -m pytest tests/operators/models/step5 -q
+python -m pytest tests/operators/models/step_v5/test_index_region_score.py -q
 ```
 
 历史范围内计算得到的 `-inf` 分数仍参与 TopK，分数相同时优先较小的 region ID。NaN 分数不参与选择。对齐填充区和历史范围之外的 Score 不参与选择。
