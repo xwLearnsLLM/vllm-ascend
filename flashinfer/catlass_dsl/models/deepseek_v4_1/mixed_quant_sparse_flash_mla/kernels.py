@@ -6900,6 +6900,52 @@ def _pack_prefetched_decode_tile(
 
 
 @tla.jit
+def _prefetch_decode_cmp_tile(
+    sync,
+    bufs,
+    banks,
+    cmp_kv,
+    idx,
+    cmp_bt,
+    seq,
+    cmp_pages,
+    cmp_page,
+    idx0,
+    count,
+    bank,
+    fp4: tla.Constexpr[bool],
+    column,
+    record_bytes: tla.Constexpr[int],
+    topk_value_mode: tla.Constexpr[int] = 1,
+    cmp_page_stride: tla.Constexpr[int] = 0,
+    force_copy_idx: tla.Constexpr[bool] = False,
+):
+    count = count if count < KV_BLOCK else KV_BLOCK
+    _prefetch_decode_tile(
+        sync,
+        bufs,
+        banks,
+        cmp_kv,
+        idx,
+        idx0,
+        cmp_bt,
+        seq,
+        cmp_pages,
+        cmp_page,
+        0,
+        count,
+        True,
+        bank,
+        fp4,
+        column,
+        (not fp4) or force_copy_idx,
+        record_bytes,
+        topk_value_mode=topk_value_mode,
+        page_stride=cmp_page_stride,
+    )
+
+
+@tla.jit
 def _prefetch_next_decode_input(
     sync,
     bufs,
@@ -6941,6 +6987,8 @@ def _prefetch_next_decode_input(
     cmp_skip=0,
     ori_page_stride: tla.Constexpr[int] = 0,
     cmp_page_stride: tla.Constexpr[int] = 0,
+    next_first_cmp=0,
+    next_cmp_count=0,
 ):
     if tla.const_expr(full_ori):
         nt = i + 1
@@ -6996,35 +7044,57 @@ def _prefetch_next_decode_input(
                 )
         elif before_next:
             next_seq = next_task // q_span
-            next_row = next_task % q_span
-            ori_length = ori_span if uniform_ori else cu_kv[next_seq + 1] - cu_kv[next_seq]
-            if tla.const_expr(dense_ori):
-                next_hi = ori_length
+            if next_first_cmp != 0:
+                _prefetch_decode_cmp_tile(
+                    sync,
+                    bufs,
+                    banks,
+                    cmp_kv,
+                    idx,
+                    cmp_bt,
+                    next_seq,
+                    cmp_pages,
+                    cmp_page,
+                    next_task * idx_width,
+                    next_cmp_count,
+                    bank,
+                    fp4,
+                    0,
+                    record_bytes,
+                    topk_value_mode=topk_value_mode,
+                    cmp_page_stride=cmp_page_stride,
+                    force_copy_idx=True,
+                )
             else:
-                next_hi = ori_length - q_span + next_row + 1
-            leaf = tla.as_numeric(0)
-            valid = next_hi if next_hi < KV_BLOCK else KV_BLOCK
-            if valid < 0:
-                valid = tla.as_numeric(0)
-            _prefetch_decode_tile(
-                sync,
-                bufs,
-                banks,
-                ori_kv,
-                idx,
-                0,
-                ori_bt,
-                next_seq,
-                ori_pages,
-                ori_page,
-                leaf,
-                valid,
-                False,
-                bank,
-                record_bytes=record_bytes,
-                topk_value_mode=topk_value_mode,
-                page_stride=ori_page_stride,
-            )
+                next_row = next_task % q_span
+                ori_length = ori_span if uniform_ori else cu_kv[next_seq + 1] - cu_kv[next_seq]
+                if tla.const_expr(dense_ori):
+                    next_hi = ori_length
+                else:
+                    next_hi = ori_length - q_span + next_row + 1
+                leaf = tla.as_numeric(0)
+                valid = next_hi if next_hi < KV_BLOCK else KV_BLOCK
+                if valid < 0:
+                    valid = tla.as_numeric(0)
+                _prefetch_decode_tile(
+                    sync,
+                    bufs,
+                    banks,
+                    ori_kv,
+                    idx,
+                    0,
+                    ori_bt,
+                    next_seq,
+                    ori_pages,
+                    ori_page,
+                    leaf,
+                    valid,
+                    False,
+                    bank,
+                    record_bytes=record_bytes,
+                    topk_value_mode=topk_value_mode,
+                    page_stride=ori_page_stride,
+                )
     elif tla.const_expr(ori_win_right > 0):
         nt = i + 1
         if nt < tiles and nt >= ori_tiles:
@@ -7054,43 +7124,66 @@ def _prefetch_next_decode_input(
                 page_stride=cmp_page_stride,
             )
         elif (nt < tiles and nt < ori_tiles) or before_next:
-            p_seq = seq
-            p_leaf = ori_lo + nt * KV_BLOCK
-            p_valid = hi - nt * KV_BLOCK
-            if nt >= tiles:
+            if nt >= tiles and next_first_cmp != 0:
                 p_seq = next_task // q_span
-                next_row = next_task % q_span
-                ori_length = ori_span if uniform_ori else cu_kv[p_seq + 1] - cu_kv[p_seq]
-                next_hi = ori_length - q_span + next_row + 1
-                d_lo = next_hi - win_span
-                p_leaf = d_lo * (d_lo > 0).to(tla.Int32)
-                r_bound = next_hi + ori_win_right
-                d_hi = ori_length - r_bound
-                next_hi_r = r_bound + d_hi * (d_hi < 0).to(tla.Int32)
-                if next_hi_r < 0:
-                    next_hi_r = tla.as_numeric(0)
-                p_valid = next_hi_r - p_leaf
-                p_valid = p_valid * (p_valid > 0).to(tla.Int32)
-            p_valid = p_valid if p_valid < KV_BLOCK else KV_BLOCK
-            _prefetch_decode_tile(
-                sync,
-                bufs,
-                banks,
-                ori_kv,
-                idx,
-                0,
-                ori_bt,
-                p_seq,
-                ori_pages,
-                ori_page,
-                p_leaf,
-                p_valid,
-                False,
-                bank,
-                record_bytes=record_bytes,
-                topk_value_mode=topk_value_mode,
-                page_stride=ori_page_stride,
-            )
+                _prefetch_decode_cmp_tile(
+                    sync,
+                    bufs,
+                    banks,
+                    cmp_kv,
+                    idx,
+                    cmp_bt,
+                    p_seq,
+                    cmp_pages,
+                    cmp_page,
+                    next_task * idx_width,
+                    next_cmp_count,
+                    bank,
+                    fp4,
+                    0,
+                    record_bytes,
+                    topk_value_mode=topk_value_mode,
+                    cmp_page_stride=cmp_page_stride,
+                    force_copy_idx=True,
+                )
+            else:
+                p_seq = seq
+                p_leaf = ori_lo + nt * KV_BLOCK
+                p_valid = hi - nt * KV_BLOCK
+                if nt >= tiles:
+                    p_seq = next_task // q_span
+                    next_row = next_task % q_span
+                    ori_length = ori_span if uniform_ori else cu_kv[p_seq + 1] - cu_kv[p_seq]
+                    next_hi = ori_length - q_span + next_row + 1
+                    d_lo = next_hi - win_span
+                    p_leaf = d_lo * (d_lo > 0).to(tla.Int32)
+                    r_bound = next_hi + ori_win_right
+                    d_hi = ori_length - r_bound
+                    next_hi_r = r_bound + d_hi * (d_hi < 0).to(tla.Int32)
+                    if next_hi_r < 0:
+                        next_hi_r = tla.as_numeric(0)
+                    p_valid = next_hi_r - p_leaf
+                    p_valid = p_valid * (p_valid > 0).to(tla.Int32)
+                p_valid = p_valid if p_valid < KV_BLOCK else KV_BLOCK
+                _prefetch_decode_tile(
+                    sync,
+                    bufs,
+                    banks,
+                    ori_kv,
+                    idx,
+                    0,
+                    ori_bt,
+                    p_seq,
+                    ori_pages,
+                    ori_page,
+                    p_leaf,
+                    p_valid,
+                    False,
+                    bank,
+                    record_bytes=record_bytes,
+                    topk_value_mode=topk_value_mode,
+                    page_stride=ori_page_stride,
+                )
     else:
         if i + 1 < tiles:
             column = cmp_skip + (i + 1 - ori_tiles) * KV_BLOCK
@@ -7119,36 +7212,58 @@ def _prefetch_next_decode_input(
                 page_stride=cmp_page_stride,
             )
         elif before_next:
-            # The batched route guarantees a full original window for each query.
             next_seq = next_task // q_span
-            next_row = next_task % q_span
-            ori_length = ori_span if uniform_ori else cu_kv[next_seq + 1] - cu_kv[next_seq]
-            next_hi = ori_length - q_span + next_row + 1
-            next_valid = next_hi if next_hi < win_span else win_span
-            if next_valid < 0:
-                next_valid = tla.as_numeric(0)
-            leaf = next_hi - next_valid
-            if leaf < 0:
-                leaf = tla.as_numeric(0)
-            _prefetch_decode_tile(
-                sync,
-                bufs,
-                banks,
-                ori_kv,
-                idx,
-                0,
-                ori_bt,
-                next_seq,
-                ori_pages,
-                ori_page,
-                leaf,
-                next_valid,
-                False,
-                bank,
-                record_bytes=record_bytes,
-                topk_value_mode=topk_value_mode,
-                page_stride=ori_page_stride,
-            )
+            if next_first_cmp != 0:
+                _prefetch_decode_cmp_tile(
+                    sync,
+                    bufs,
+                    banks,
+                    cmp_kv,
+                    idx,
+                    cmp_bt,
+                    next_seq,
+                    cmp_pages,
+                    cmp_page,
+                    next_task * idx_width,
+                    next_cmp_count,
+                    bank,
+                    fp4,
+                    0,
+                    record_bytes,
+                    topk_value_mode=topk_value_mode,
+                    cmp_page_stride=cmp_page_stride,
+                    force_copy_idx=True,
+                )
+            else:
+                # The batched route guarantees a full original window for each query.
+                next_row = next_task % q_span
+                ori_length = ori_span if uniform_ori else cu_kv[next_seq + 1] - cu_kv[next_seq]
+                next_hi = ori_length - q_span + next_row + 1
+                next_valid = next_hi if next_hi < win_span else win_span
+                if next_valid < 0:
+                    next_valid = tla.as_numeric(0)
+                leaf = next_hi - next_valid
+                if leaf < 0:
+                    leaf = tla.as_numeric(0)
+                _prefetch_decode_tile(
+                    sync,
+                    bufs,
+                    banks,
+                    ori_kv,
+                    idx,
+                    0,
+                    ori_bt,
+                    next_seq,
+                    ori_pages,
+                    ori_page,
+                    leaf,
+                    next_valid,
+                    False,
+                    bank,
+                    record_bytes=record_bytes,
+                    topk_value_mode=topk_value_mode,
+                    page_stride=ori_page_stride,
+                )
 
 
 @tla.jit
@@ -7213,6 +7328,136 @@ def _csa_batched_next_visible_task(
                         if cand < task_end:
                             nxt = cand
     return nxt
+
+
+@tla.jit
+def _csa_batched_task_first_tile(
+    task,
+    q_span: tla.Constexpr[int],
+    ori_span,
+    uniform_ori: tla.Constexpr[bool],
+    cu_kv,
+    full_ori: tla.Constexpr[bool],
+    dense_ori: tla.Constexpr[bool],
+    ori_win_right: tla.Constexpr[int],
+    cmp_span,
+    uniform_cmp: tla.Constexpr[bool],
+    cu_cmp,
+    topk,
+    idx_width: tla.Constexpr[int],
+):
+    seq = task // q_span
+    row = task - seq * q_span
+    ori_length = ori_span if tla.const_expr(uniform_ori) else cu_kv[seq + 1] - cu_kv[seq]
+    first = _csa_batched_first_visible_row(ori_length, q_span, full_ori, dense_ori, ori_win_right)
+    ori_visible = 1 if row >= first else 0
+    cmp_length = cmp_span if tla.const_expr(uniform_cmp) else cu_cmp[seq + 1] - cu_cmp[seq]
+    count = topk[task]
+    count = count if count > 0 else 0
+    count = count if count < idx_width else idx_width
+    count = count if count < cmp_length else cmp_length
+    return (ori_visible, count)
+
+
+@tla.jit
+def _csa_batched_next_pref_task(
+    task,
+    task_end,
+    q_span: tla.Constexpr[int],
+    ori_span,
+    uniform_ori: tla.Constexpr[bool],
+    cu_kv,
+    full_ori: tla.Constexpr[bool],
+    dense_ori: tla.Constexpr[bool],
+    ori_win_right: tla.Constexpr[int],
+    cmp_span,
+    uniform_cmp: tla.Constexpr[bool],
+    cu_cmp,
+    topk,
+    idx_width: tla.Constexpr[int],
+):
+    nxt = tla.as_numeric(-1)
+    nxt_cmp = tla.as_numeric(0)
+    nxt_cmp_count = tla.as_numeric(0)
+    ov = tla.as_numeric(0)
+    cc = tla.as_numeric(0)
+    ori_nxt = tla.as_numeric(-1)
+    scan_end = tla.as_numeric(0)
+    if q_span > 0 and task < task_end:
+        if task + 1 < task_end:
+            ov, cc = _csa_batched_task_first_tile(
+                task + 1,
+                q_span,
+                ori_span,
+                uniform_ori,
+                cu_kv,
+                full_ori,
+                dense_ori,
+                ori_win_right,
+                cmp_span,
+                uniform_cmp,
+                cu_cmp,
+                topk,
+                idx_width,
+            )
+            if ov != 0 or cc > 0:
+                nxt = task + 1
+                nxt_cmp = 0 if ov != 0 else 1
+                nxt_cmp_count = cc
+        if nxt < 0:
+            ori_nxt = _csa_batched_next_visible_task(
+                task,
+                task_end,
+                q_span,
+                ori_span,
+                uniform_ori,
+                cu_kv,
+                full_ori,
+                dense_ori,
+                ori_win_right,
+            )
+            scan_end = ori_nxt if ori_nxt >= 0 else task_end
+            for cand in tla.range(task + 1, scan_end):
+                if nxt < 0:
+                    ov, cc = _csa_batched_task_first_tile(
+                        cand,
+                        q_span,
+                        ori_span,
+                        uniform_ori,
+                        cu_kv,
+                        full_ori,
+                        dense_ori,
+                        ori_win_right,
+                        cmp_span,
+                        uniform_cmp,
+                        cu_cmp,
+                        topk,
+                        idx_width,
+                    )
+                    if cc > 0:
+                        nxt = cand
+                        nxt_cmp = tla.as_numeric(1)
+                        nxt_cmp_count = cc
+            if nxt < 0 and ori_nxt >= 0:
+                ov, cc = _csa_batched_task_first_tile(
+                    ori_nxt,
+                    q_span,
+                    ori_span,
+                    uniform_ori,
+                    cu_kv,
+                    full_ori,
+                    dense_ori,
+                    ori_win_right,
+                    cmp_span,
+                    uniform_cmp,
+                    cu_cmp,
+                    topk,
+                    idx_width,
+                )
+                nxt = ori_nxt
+                nxt_cmp = tla.as_numeric(0)
+                nxt_cmp_count = cc
+    return (nxt, nxt_cmp, nxt_cmp_count)
 
 
 @tla.jit
@@ -7332,6 +7577,8 @@ def _csa_decode_schedule(
     local_slot = tla.as_numeric(0)
     has_partial = tla.as_numeric(0)
     next_pref_task = tla.as_numeric(-1)
+    next_pref_cmp = tla.as_numeric(0)
+    next_pref_cmp_count = tla.as_numeric(0)
     pref_next_task = tla.as_numeric(-1)
     pref_before_next = tla.as_numeric(0)
     qk_next_task = tla.as_numeric(-1)
@@ -7416,10 +7663,39 @@ def _csa_decode_schedule(
                 else:
                     cmp_count = left_count
             tiles = ori_tiles + (cmp_count + KV_BLOCK - 1) // KV_BLOCK
+            if tla.const_expr(batched):
+                if tla.const_expr(split_kv == 1):
+                    if tiles == 0:
+                        # 空可见窗口任务不会进入 PV 流水线，需显式清零该 query 的输出/LSE；
+                        # 否则复用 out 缓冲时会残留旧值（如 MTP 虚拟请求/短 KV 行）。
+                        with tla.vector():
+                            zero_row = task * m + tla.arch.sub_block_idx() * rows
+                            init_output_gm(
+                                sync,
+                                bufs,
+                                out,
+                                zero_row * HEAD_DIM,
+                                rows * HEAD_DIM,
+                                INIT_POP_ELE,
+                                dtype,
+                            )
+                            if tla.const_expr(enable_lse):
+                                init_output_gm(
+                                    sync,
+                                    bufs,
+                                    lse,
+                                    zero_row,
+                                    rows,
+                                    INIT_POP_ELE,
+                                    tla.Float32,
+                                    1,
+                                )
             next_pref_task = tla.as_numeric(-1)
+            next_pref_cmp = tla.as_numeric(0)
+            next_pref_cmp_count = tla.as_numeric(0)
             if tla.const_expr(batched):
                 if tiles > 0:
-                    next_pref_task = _csa_batched_next_visible_task(
+                    next_pref_task, next_pref_cmp, next_pref_cmp_count = _csa_batched_next_pref_task(
                         task,
                         task_start + steps,
                         q_span,
@@ -7429,6 +7705,11 @@ def _csa_decode_schedule(
                         full_ori,
                         dense_ori,
                         ori_win_right,
+                        cmp_span,
+                        uniform_cmp,
+                        cu_cmp,
+                        topk,
+                        idx_width,
                     )
             pref_next_task = tla.as_numeric(-1)
             pref_before_next = tla.as_numeric(0)
@@ -7459,8 +7740,47 @@ def _csa_decode_schedule(
                         remaining = cmp_count - cmp_skip - (i - ori_tiles) * KV_BLOCK
                         current_count = remaining if remaining < KV_BLOCK else KV_BLOCK
                     bank = x % 2
+                    if tla.const_expr(cmp_fp4):
+                        if i == 0:
+                            _preload_decode_indices(
+                                sync,
+                                bufs,
+                                idx,
+                                cmp_bt,
+                                seq,
+                                cmp_pages,
+                                task * idx_width,
+                                cmp_count,
+                                page=cmp_page,
+                                physical_mode=int(topk_value_mode == 2),
+                                copy_bt=(step == 0 or row == 0) if tla.const_expr(q_span > 1) else True,
+                            )
+                            if precomp_active and cmp_count > 0 and ori_tiles == 0:
+                                with tla.vector():
+                                    tla.wait_flag(sync.phy_vs)
                     if x == 0:
-                        if tla.const_expr(full_ori):
+                        if i >= ori_tiles:
+                            column = cmp_skip + (i - ori_tiles) * KV_BLOCK
+                            _prefetch_decode_cmp_tile(
+                                sync,
+                                bufs,
+                                raw_banks,
+                                cmp_kv,
+                                idx,
+                                cmp_bt,
+                                seq,
+                                cmp_pages,
+                                cmp_page,
+                                task * idx_width + column,
+                                current_count,
+                                bank,
+                                cmp_fp4,
+                                column,
+                                record_bytes,
+                                topk_value_mode=topk_value_mode,
+                                cmp_page_stride=cmp_page_stride,
+                            )
+                        elif tla.const_expr(full_ori):
                             _prefetch_decode_tile(
                                 sync,
                                 bufs,
@@ -7499,21 +7819,6 @@ def _csa_decode_schedule(
                                 record_bytes=record_bytes,
                                 topk_value_mode=topk_value_mode,
                                 page_stride=ori_page_stride,
-                            )
-                    if tla.const_expr(cmp_fp4):
-                        if i == 0:
-                            _preload_decode_indices(
-                                sync,
-                                bufs,
-                                idx,
-                                cmp_bt,
-                                seq,
-                                cmp_pages,
-                                task * idx_width,
-                                cmp_count,
-                                page=cmp_page,
-                                physical_mode=int(topk_value_mode == 2),
-                                copy_bt=(step == 0 or row == 0) if tla.const_expr(q_span > 1) else True,
                             )
                     if x > 0 and not (precomp_active and i == 0):
                         _prefetch_next_decode_input(
@@ -7557,6 +7862,8 @@ def _csa_decode_schedule(
                             cmp_skip=cmp_skip,
                             ori_page_stride=ori_page_stride,
                             cmp_page_stride=cmp_page_stride,
+                            next_first_cmp=next_pref_cmp,
+                            next_cmp_count=next_pref_cmp_count,
                         )
                     _pack_prefetched_decode_tile(
                         sync,
@@ -7572,7 +7879,7 @@ def _csa_decode_schedule(
                         record_bytes,
                     )
                     if (x == 0 and not precomp_active) or (precomp_active and i == 0):
-                        if precomp_active and i == 0 and cmp_count > 0:
+                        if precomp_active and i == 0 and cmp_count > 0 and ori_tiles > 0:
                             with tla.vector():
                                 tla.wait_flag(sync.phy_vs)
                         _prefetch_next_decode_input(
@@ -7616,6 +7923,8 @@ def _csa_decode_schedule(
                             cmp_skip=cmp_skip,
                             ori_page_stride=ori_page_stride,
                             cmp_page_stride=cmp_page_stride,
+                            next_first_cmp=next_pref_cmp,
+                            next_cmp_count=next_pref_cmp_count,
                         )
                 else:
                     if i < ori_tiles:
@@ -12483,6 +12792,59 @@ def resolve_ori_window(ori_mask_mode, ori_win_left, ori_win_right):
     return om, wl, wr
 
 
+def _host_int_list_if_safe(t):
+    key = _metadata_cache_key(t)
+    hit = _INT_LIST_CACHE.get(key)
+    if hit is not None and hit[0] is t:
+        return hit[1]
+    if t.device.type != "cpu" and torch_npu.npu.is_current_stream_capturing():
+        return None
+    return _cached_int_list(t)
+
+
+def _tnd_uniform_q_span(num_seqs, run_rows, cu_seqlens_q, seqused_q):
+    if num_seqs == 1:
+        return run_rows if run_rows > 0 else 0
+    if cu_seqlens_q is not None:
+        vals = _host_int_list_if_safe(cu_seqlens_q)
+        if vals is None or len(vals) != num_seqs + 1 or vals[0] != 0 or vals[-1] != run_rows:
+            return 0
+        span = vals[1] - vals[0]
+        if span < 1:
+            return 0
+        for idx, value in enumerate(vals):
+            if value != idx * span:
+                return 0
+        return span
+    if seqused_q is not None:
+        vals = _host_int_list_if_safe(seqused_q)
+        if vals is None or len(vals) != num_seqs:
+            return 0
+        span = vals[0] if vals else 0
+        if span < 1 or span * num_seqs != run_rows:
+            return 0
+        for value in vals:
+            if value != span:
+                return 0
+        return span
+    return 0
+
+
+def _bsnd_uniform_q_span(num_seqs, s1_len, run_rows, seqused_q):
+    if seqused_q is None:
+        return s1_len if s1_len > 0 and run_rows == num_seqs * s1_len else 0
+    vals = _host_int_list_if_safe(seqused_q)
+    if vals is None or len(vals) != num_seqs:
+        return 0
+    span = vals[0] if vals else 0
+    if span < 1 or span > s1_len or span * num_seqs != run_rows:
+        return 0
+    for value in vals:
+        if value != span:
+            return 0
+    return span
+
+
 def attention_run(
     q,
     ori_kv,
@@ -12695,12 +13057,14 @@ def attention_run(
     f32 = torch.float32
     zero_len = _zero_len(device)
     if total_rows == 0:
-        output = _pooled_output(q)
+        output = _check_out(q, out) if out is not None else _pooled_output(q)
         lse = (
             _pooled_lse(device, (total_rows, heads))  # FlashMLA [s_q,h_q] 契约
             if want_lse
             else zero_len
         )
+        if return_plan:
+            return (output, lse, (lambda: None, lambda: None, output, lse, ()))
         return (output, lse)
     per_q = (batch, s1_len) if layout_q == "BSND" else None
     per_kv = (batch, kv_bs) if layout_kv == "BSND" else None
@@ -12821,13 +13185,11 @@ def attention_run(
         if not all(value == i * bounded_q_span for i, value in enumerate(cu_q)):
             bounded_q_span = 0
     elif num_seqs == 1:
-        bounded_q_span = run_rows
-    elif layout_q == "BSND" and seqused_q is None:
-        bounded_q_span = s1_len
-    elif num_seqs > 0 and run_rows % num_seqs == 0:
-        bounded_q_span = run_rows // num_seqs
+        bounded_q_span = run_rows if run_rows > 0 else 0
+    elif layout_q == "BSND":
+        bounded_q_span = _bsnd_uniform_q_span(num_seqs, s1_len, run_rows, seqused_q)
     else:
-        bounded_q_span = 0
+        bounded_q_span = _tnd_uniform_q_span(num_seqs, run_rows, cu_seqlens_q, seqused_q)
     batched_records = (
         not swa_fused
         and direct_kv
@@ -12965,11 +13327,10 @@ def attention_run(
             heads_e = (heads + 63) // 64 * 64
         n_tok = int(q2.shape[0]) // heads
         q_pad = torch.zeros((n_tok * heads_e, HEAD_DIM), dtype=q2.dtype, device=device)
-        q_pad.view(n_tok, heads_e, HEAD_DIM)[:, :heads] = q2.view(n_tok, heads, HEAD_DIM)
         q_use = q_pad
         s_pad = torch.zeros(heads_e, dtype=f32, device=device)
-        s_pad[:heads] = sinks_use
         sinks_use2 = s_pad
+        # q_pad/s_pad 由 _launch 每次下发前刷新，避免准备期与首轮 launch 重复拷贝。
         out_use = torch.empty((run_rows * heads_e, HEAD_DIM), dtype=output.dtype, device=device)
         lse_use = torch.empty(run_rows * heads_e, dtype=f32, device=device)
         pad_heads_e = heads_e
@@ -13413,6 +13774,11 @@ def attention_run(
             )
 
     def _launch():
+        if need_csa_pad:
+            n_tok = int(q2.shape[0]) // heads
+            q_pad.view(n_tok, heads_e, HEAD_DIM)[:, :heads] = q2.view(n_tok, heads, HEAD_DIM)
+            if has_sinks:
+                s_pad[:heads].copy_(sinks_use)
         if cu_replay:
             _record_cu_replay(cu_replay)
         executor(*tensor_args, scale_t, *extra, block_num=block_num)
@@ -13457,7 +13823,7 @@ def attention_run(
 _BIND_LIMIT = 64
 # 小 head 数（<4）补到 16 时复用的 q 补位缓冲与下标（补位 lane 恒为 0）。
 _SMALL_HEAD_SCRATCH = {}
-_SMALL_HEAD_INDEX = {}
+_SMALL_HEAD_SINK_NONE = {}
 _PAGE_CACHE = {}
 _FUSED_DEQUANT = True
 _FUSED_ORI = True
@@ -13956,20 +14322,21 @@ def run(
         _q_shape[_haxis] = 16
         # 补 head 的 q 缓冲与下标按 (shape,dtype,device) 复用：补位 lane 始终为 0，
         # 每次只覆盖真实 head，省掉每次调用的 ZerosLike/Arange 辅助 kernel。
-        _pad_key = (tuple(_q_shape), q.dtype, str(q.device))
+        # 缓存键包含真实头数，使每个 _q_pad 的补位 lane 始终为零，无需每步再清零。
+        _pad_key = (tuple(_q_shape), _heads, q.dtype, str(q.device))
         _q_pad = _SMALL_HEAD_SCRATCH.get(_pad_key)
         if _q_pad is None:
             _q_pad = q.new_zeros(_q_shape)
             if len(_SMALL_HEAD_SCRATCH) >= 8:
                 _SMALL_HEAD_SCRATCH.clear()
             _SMALL_HEAD_SCRATCH[_pad_key] = _q_pad
-        _idx_pad = _SMALL_HEAD_INDEX.get(str(q.device))
-        if _idx_pad is None or _idx_pad.numel() < _heads:
-            _idx_pad = torch.arange(16, device=q.device)
-            _SMALL_HEAD_INDEX[str(q.device)] = _idx_pad
-        _q_pad.index_copy_(_haxis, _idx_pad[:_heads], q)
         if sinks is None:
-            _s_pad = torch.full((16,), float("-inf"), dtype=torch.float32, device=q.device)
+            _s_pad = _SMALL_HEAD_SINK_NONE.get(str(q.device))
+            if _s_pad is None:
+                _s_pad = torch.full((16,), float("-inf"), dtype=torch.float32, device=q.device)
+                if len(_SMALL_HEAD_SINK_NONE) >= 4:
+                    _SMALL_HEAD_SINK_NONE.clear()
+                _SMALL_HEAD_SINK_NONE[str(q.device)] = _s_pad
         else:
             _s_pad = torch.cat(
                 (
@@ -13982,6 +14349,12 @@ def run(
                     ),
                 )
             )
+
+        def _refresh_small_head_inputs(refresh_sinks=False):
+            _q_pad.narrow(_haxis, 0, _heads).copy_(q)
+            if refresh_sinks and sinks is not None:
+                _s_pad[:_heads].copy_(sinks)
+
         _kw = dict(
             ori_kv=ori_kv,
             cmp_kv=cmp_kv,
@@ -14006,7 +14379,8 @@ def run(
             topk_value_mode=topk_value_mode,
         )
 
-        def _small_heads_call():
+        def _small_heads_call(refresh_sinks=False):
+            _refresh_small_head_inputs(refresh_sinks)
             return run(
                 _q_pad,
                 sinks=_s_pad,
@@ -14023,10 +14397,12 @@ def run(
 
             def _launch():
                 nonlocal _out_e, _lse_e
-                _out_e, _lse_e = _small_heads_call()
+                _out_e, _lse_e = _small_heads_call(True)
 
             def _post():
                 _out.copy_(_out_e.narrow(_haxis, 0, _heads))
+                if return_softmax_lse:
+                    _lse.copy_(_lse_e.narrow(-1, 0, _heads))
 
             return (_out, _lse, (_launch, _post, _out, _lse))
         return (_out, _lse)
@@ -15073,20 +15449,22 @@ def _batch_qspan_info(q, layout_q, cu_seqlens_q, seqused_q):
     BSND：q [B,S,N,D]，batch=B，q_span 取 seqused_q（须全相等），rows=batch*q_span。
     """
     if layout_q == "TND":
-        if q.ndim != 3 or cu_seqlens_q is None:
+        if q.ndim != 3 or (cu_seqlens_q is None and seqused_q is None):
             return None
-        batch = int(cu_seqlens_q.numel()) - 1
+        batch = int(cu_seqlens_q.numel()) - 1 if cu_seqlens_q is not None else int(seqused_q.numel())
         rows = int(q.shape[0])
-        if batch < 1 or rows < 1 or rows % batch:
+        if batch < 1 or rows < 1:
             return None
-        q_span = rows // batch
+        q_span = _tnd_uniform_q_span(batch, rows, cu_seqlens_q, seqused_q)
+        if q_span < 1:
+            return None
         return (batch, q_span, rows)
     if layout_q == "BSND":
         if q.ndim != 4 or seqused_q is None:
             return None
         batch = int(q.shape[0])
-        used = _cached_int_list(seqused_q)
-        if batch < 1 or len(used) != batch or len(set(used)) != 1:
+        used = _host_int_list_if_safe(seqused_q)
+        if batch < 1 or used is None or len(used) != batch or len(set(used)) != 1:
             return None
         q_span = used[0]
         if q_span < 1 or q_span > int(q.shape[1]):
@@ -15538,6 +15916,8 @@ class _PreparedMixedQuantSparseFlashMlaRecords:
             # 仅在未传入 out、两份计划各自使用内部缓冲时拷贝一次。
             if full_out is not self.output:
                 self.output.copy_(full_out)
+            if self._full.lse is not self.lse:
+                self.lse.copy_(self._full.lse)
             return self.output
         for launch in self._launches:
             launch()
