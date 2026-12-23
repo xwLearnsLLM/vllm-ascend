@@ -330,6 +330,7 @@ __aicore__ inline void AddRmsNormMoeRouting::SelectBatch(uint32_t token, uint32_
         for (uint32_t col = 0; col < topK_; ++col) {
             sum += scores.GetValue(col);
         }
+        Wait<HardEvent::S_V>();
         Muls(scores, scores, 1.0f / sum, static_cast<int32_t>(topK_));
     }
     Wait<HardEvent::V_MTE3>();
@@ -579,6 +580,8 @@ __aicore__ inline void AddRmsNormMoeRouting::ScatterSmallShard(uint32_t shard, u
         }
     }
     Wait<HardEvent::MTE3_S>();
+    // The next phase reuses the prefix tables for DMA input.
+    Wait<HardEvent::S_MTE2>();
 }
 
 struct SharedActivationInputs {
@@ -674,8 +677,9 @@ __aicore__ inline void AddRmsNormMoeSharedActivation::ProcessShard(uint32_t shar
     auto values = reductions_.Get<float>();
     auto indices = gateIndex_.Get<uint32_t>();
     auto up = upFp32_.Get<float>();
-    for (uint32_t j = 0; j < batch_; ++j) {
-        indices.SetValue(j, 32 * j);
+    // Gather loads a full 32-byte index block even for a short batch.
+    for (uint32_t j = 0; j < 8; ++j) {
+        indices.SetValue(j, j < batch_ ? 32 * j : 0);
     }
     Wait<HardEvent::S_V>();
     for (uint32_t token = first; token < end; token += batch_) {

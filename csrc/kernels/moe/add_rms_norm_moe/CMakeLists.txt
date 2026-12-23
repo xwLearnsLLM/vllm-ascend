@@ -25,3 +25,15 @@ set(pingpong_overlay "${CMAKE_BINARY_DIR}/add_rms_norm_moe_catlass")
 file(MAKE_DIRECTORY "${pingpong_overlay}/catlass/gemm/block")
 file(WRITE "${pingpong_overlay}/${pingpong_relative}" "${pingpong}")
 list(PREPEND FI_INCLUDES "${pingpong_overlay}")
+
+# With UnitFlag enabled the pinned TLA helper skips the FIX_M event setup,
+# but still reads the single L0C event ID for MTE1_M. Keep this fix local.
+get_filename_component(block_dir "${pingpong_source}" DIRECTORY)
+set(tla_header "${block_dir}/block_mmad_pingpong_tla.hpp")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${tla_header}")
+file(READ "${tla_header}" tla_source)
+string(REPLACE "int32_t l0CEventList[L0C_STAGES];" "int32_t l0CEventList[L0C_STAGES]{};" tla_source "${tla_source}")
+if(NOT tla_source MATCHES "l0CEventList[[]L0C_STAGES[]][{][}];")
+  message(FATAL_ERROR "Unsupported CATLASS L0C event declaration")
+endif()
+file(WRITE "${pingpong_overlay}/catlass/gemm/block/block_mmad_pingpong_tla.hpp" "${tla_source}")

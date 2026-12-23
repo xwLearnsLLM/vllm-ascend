@@ -1,6 +1,7 @@
 #pragma once
 
 #include "catlass/arch/arch.hpp"
+#include "catlass/arch/cross_core_sync.hpp"
 #include "catlass/arch/resource.hpp"
 #include "catlass/gemm_coord.hpp"
 #include "catlass/gemm/block/block_mmad.hpp"
@@ -133,6 +134,9 @@ __aicore__ inline void ProcessSharedDown(const SharedDownInputs& inputs, uint32_
         mmad(tileA, tileB, tileC, Catlass::GemmCoord{rows, kProjectionColumns, inputs.intermediate});
     }
     AscendC::PipeBarrier<PIPE_ALL>();
+    // The expert stripe aliases sharedActivated. Finish all shared-down reads
+    // before any cube can publish GMM2 panels to its vector lanes.
+    Catlass::Arch::CrossCoreBarrier<0x0, PIPE_FIX>();
 }
 
 }  // namespace add_rms_norm_moe

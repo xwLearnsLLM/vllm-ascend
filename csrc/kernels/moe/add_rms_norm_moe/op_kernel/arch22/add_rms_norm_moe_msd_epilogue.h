@@ -464,6 +464,8 @@ __aicore__ inline void AddRmsNormMoeMsdEpilogue::PrepareTokenScales(GM_ADDR qSca
     auto compact = raw_.Get<float>()[rowsPerLane];
     auto gather = indices.ReinterpretCast<uint32_t>();
     Wait<HardEvent::MTE2_V>();
+    // The vector gather reuses the slot indices just read by the scalar pipe.
+    Wait<HardEvent::S_V>();
     ShiftLeft(gather, gatherIndex_.Get<uint32_t>(), static_cast<uint32_t>(2), rowsPerLane);
     Duplicate(compact, 0.0f, rowsPerLane);
     PipeBarrier<PIPE_V>();

@@ -197,6 +197,8 @@ __aicore__ inline void AddRmsNormMoeVector::ProcessNormQuant(uint32_t vectorRank
             WholeReduceMax(scratch, work, floatsPerRepeat, static_cast<uint8_t>(rows * chunksPerRow), 1, 1,
                            floatsPerRepeat / scalarStride, ReduceOrder::ORDER_ONLY_VALUE);
             PipeBarrier<PIPE_V>();
+            SetFlag<HardEvent::S_V>(EVENT_ID0);
+            WaitFlag<HardEvent::S_V>(EVENT_ID0);
             WholeReduceMax(stat, scratch, chunksPerRow, static_cast<uint8_t>(rows), scalarStride, 1,
                            chunksPerRow / scalarStride, ReduceOrder::ORDER_ONLY_VALUE);
             SetFlag<HardEvent::V_S>(EVENT_ID0);
@@ -207,6 +209,8 @@ __aicore__ inline void AddRmsNormMoeVector::ProcessNormQuant(uint32_t vectorRank
                 Duplicate(work[row * hidden_], rowScale == 0 ? 1.0f : rowScale, hidden_);
             }
             PipeBarrier<PIPE_V>();
+            SetFlag<HardEvent::S_V>(EVENT_ID0);
+            WaitFlag<HardEvent::S_V>(EVENT_ID0);
             Div(x, x, work, elements);
             PipeBarrier<PIPE_V>();
 

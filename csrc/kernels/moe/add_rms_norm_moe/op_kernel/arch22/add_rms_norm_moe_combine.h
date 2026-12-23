@@ -217,6 +217,9 @@ __aicore__ inline void AddRmsNormMoeCombine::ProcessStripe(uint32_t stripeCol, u
             WaitFlag<HardEvent::MTE2_V>(slot == 0 ? EVENT_ID1 : EVENT_ID2);
             ProcessRows(rowOffset + row * hidden_, row, 1, slot, validSlots[slot]);
         }
+        // Finish scalar reads of the index, weight and gate buffers before reuse.
+        Wait<HardEvent::S_MTE2>();
+        Wait<HardEvent::S_V>();
     }
 }
 
