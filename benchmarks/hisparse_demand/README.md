@@ -1,0 +1,63 @@
+# A5 HiSparse demand-fill experiment
+
+Use this branch on Ascend 950 with FP8, 128-token pages, TopK 2048 and one to four query rows per request.
+The existing fused switch selects these kernels on A5. The A3 INT8 implementation and the unfused route retain their own operators.
+
+```bash
+--additional-config '{"enable_hisparse_fused": true, "hisparse_empty_slots": 1536}'
+```
+
+The target is per request and index group. It defaults to 1536 and accepts integers from 0 through 32640.
+The effective target is capped at the active hot capacity. A target of zero disables proactive eviction.
+A higher target leaves less space for cached hits.
+
+## Ownership and ordering
+
+| Operator | Reads | Produces |
+| --- | --- | --- |
+| `HisparsePrepareSlots` on AICPU | Core block tables, state rows, physical host tags and page history | Copy-SFA tables, active query ends, a temporary token-to-slot map, empty slot IDs and row metadata |
+| `HisparseQuantLightningIndexerHit` on AI Core | FP8 indexer inputs, active rows, temporary map, empty IDs and row metadata | Per-route TopK IDs, destination slots and Miss counts, a per-request unique copy plan and score keys |
+| `HisparseEvictSlots` on AICPU | Copy plan, scores, page translation and current physical tags | Updated physical tags for the next visit to this group |
+
+- The native `device_global_indices` holds one physical host row per hot slot. Invalid entries are `-1`.
+  Preparation enumerates free IDs each time. No free list or per-token inverse survives a step.
+- The temporary int16 map uses `-2` for a Miss, `-1` for resident and nonnegative values for hot slots.
+  One six-column int32 row stores the state row, hot capacity, empty count, query count, sequence length and offloaded token count.
+- LIH looks up the final 2048 IDs per query, keeps hits in their original order, sorts the Miss prefix by token ID and merges it across queries.
+  The union consumes the empty IDs in order. Only overflow builds a temporary bitmap to exclude all current hits and already assigned slots.
+  Remaining slots are chosen in slot order without scoring. Cold starts use the same path with all slots empty.
+- FE commits copied tags, then invalidates enough low-scoring tags to restore the target.
+  It ranks a token by the maximum key over valid query rows, breaking ties by slot ID.
+  When the entire offloaded region fits, FE keeps every valid tag.
+  FE never writes KV data or the active Copy-SFA plan.
+- The main stream runs LIH and Copy-SFA. FE starts after LIH. The next group's preparation can reuse the token-to-slot scratch after the previous selector has consumed it.
+  The next LIH must wait for both its plan and the previous FE before reusing the shared score buffer.
+  FE reuses its own group's empty ID buffer as scratch.
+
+## Reproduce on an idle A5
+
+Use a dedicated checkout in a CANN environment with `torch_npu` and the CANN `cann_ops_transformer` QLIv2 API.
+Run the build once from the repository root. The script installs the three operators and their small Torch binding under `build/demand`.
+Use a fresh profile directory per command.
+
+```bash
+export ASCEND_RT_VISIBLE_DEVICES=0
+bash benchmarks/hisparse_demand/build.sh
+bench=benchmarks/hisparse_demand/run.sh
+bash "$bench" --bs 6 --q 4 --lengths 65536 --edges --miss 400 --iters 21 --output /tmp/slots-edges
+for n in 65536 131072; do
+    bash "$bench" --bs $(seq 1 32) --q 1 2 3 4 --lengths "$n" --miss 176 --iters 21 --output "/tmp/slots-$n"
+done
+bash "$bench" --selector-only --bs 6 --q 4 --lengths 65536 --miss 0 1 176 400 1024 1536 1537 2048 --iters 101 --output /tmp/slots-lookup
+bash "$bench" --bs 1 6 --q 4 --lengths 1048576 --edges --miss 176 --iters 15 --output /tmp/slots-long
+bash "$bench" --bs 6 --q 1 4 --lengths 65536 --reserve 0 --edges --miss 176 --iters 15 --output /tmp/slots-spill
+```
+
+The test builds H32 inputs and seeds physical tags from the CANN result to control the union Miss count **per request**.
+Hot capacity is `(Q + 1) * 2048` per request. Each case checks TopK membership, sorted Miss prefixes, unique destinations, hit protection, slot remapping and FE tag updates.
+The seed must fit the selected capacity. The benchmark holds all cases in an invocation on device. Split large sweeps by length.
+
+The default loop interleaves CANN QLIv2, input reset, Prepare, LIH and FE on one stream.
+`--selector-only` prepares a fixed cache before timing and alternates only CANN QLIv2 and LIH.
+`RESULT` lines contain medians in microseconds from `kernel_details.csv`. The delta is median LIH minus median QLIv2.
+These single-operator timings do not measure end-to-end latency or stream overlap.

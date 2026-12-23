@@ -24,8 +24,8 @@ class EvictionStream:
     """Share scratch across sequential selectors, retaining each group's maps.
 
     QLIH and all Copy-SFA consumers execute on the model stream. FE reads
-    QLIH's entire copy-list storage (including the hot-key suffix) on its
-    own stream. The next selector must join FE before reusing scores, even
+    the copy plan and scores on its own stream. A5 updates only the
+    physical host tags. The next selector must join FE before reusing scores, even
     if it belongs to a different group. Each graph closes its own fork.
     """
 

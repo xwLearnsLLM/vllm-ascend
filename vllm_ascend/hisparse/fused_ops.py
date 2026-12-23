@@ -25,11 +25,11 @@ as arguments: the hot budget is the number of leading non-null
 ``hot_block_table`` entries times ``kv_block_size``, an offloaded block is a null
 ``resident_block_table`` entry, and both tables share Core's null marker. The
 plan shows LIM at most 255 hot columns per request, the
-budget range the kernel takes (see plan_for_batch). A5 PreparePlan inverts
+budget range the kernel takes (see plan_for_batch). A5 PrepareSlots inverts
 Core's physical host tags into temporary int16 slots and lists empty slots
 for LIH. FE commits only the tags. A3 retains the persistent int32 forward
-pool and first-fill history. Two zero flags keep the ordinary A5 selector
-and Copy-SFA ABI unchanged. The valid row count bounds
+pool and first-fill history. Only the shared Copy-SFA interface takes a
+zero first-fill flag on ordinary A5 decode. The valid row count bounds
 the real requests; graph padding appends the rest. ``dst_slot = -1`` means "no
 hot slot" (null).
 
