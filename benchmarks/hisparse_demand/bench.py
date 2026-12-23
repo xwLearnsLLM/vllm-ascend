@@ -244,19 +244,29 @@ class Case:
             np.testing.assert_array_equal(after[i], final)
         return counts.tolist()
 
-    def run(self, iters):
+    def run(self, iters, selector_only):
         for _ in range(iters):
             self.cann()
-            self.tags.copy_(self.initial)
-            self.prepare()
+            if not selector_only:
+                self.tags.copy_(self.initial)
+                self.prepare()
             self.hit()
-            self.fe()
+            if not selector_only:
+                self.fe()
 
 
-def profile(cases, output, iters):
+def profile(cases, output, iters, selector_only):
+    if selector_only:
+        # LIH never updates the cache. Each case can reuse its own prepared
+        # slots and miss set unchanged across all subsequent samples.
+        for c in cases:
+            c.tags.copy_(c.initial)
+            c.prepare()
+        torch.npu.synchronize()
+
     def run(n):
         for c in cases:
-            c.run(n)
+            c.run(n, selector_only)
         torch.npu.synchronize()
 
     run(4)
@@ -276,18 +286,21 @@ def profile(cases, output, iters):
     paths = list(output.rglob("kernel_details.csv"))
     assert len(paths) == 1, paths
     ops = {
-        "cann": "quantlightningindexer",
         "lih": "lightningindexerhit",
+        "cann": "quantlightningindexer",
         "plan": "hisparseprepareslots",
         "fe": "hisparseevictslots",
     }
+    if selector_only:
+        ops = {k: ops[k] for k in ("lih", "cann")}
     samples = {k: [] for k in ops}
     with paths[0].open(encoding="utf-8-sig") as stream:
         for row in csv.DictReader(stream):
             name = row["Name"].lower().replace("_", "")
             if "metadata" in name:
                 continue
-            for k in ("lih", "cann", "plan", "fe"):
+            # The selector also contains the baseline's name.
+            for k in samples:
                 if ops[k] in name:
                     samples[k].append((float(row["Start Time(us)"]), float(row["Duration(us)"])))
                     break
@@ -307,7 +320,8 @@ def main():
     parser.add_argument("--bs", nargs="+", type=int, default=[6])
     parser.add_argument("--q", nargs="+", type=int, default=[4])
     parser.add_argument("--lengths", nargs="+", type=int, default=[65536])
-    parser.add_argument("--miss", type=int, default=400)
+    parser.add_argument("--miss", type=int, nargs="+", default=[400])
+    parser.add_argument("--selector-only", action="store_true", help="Profile QLIv2 and LIH on fixed prepared inputs")
     parser.add_argument("--reserve", type=int, default=1536)
     parser.add_argument("--iters", type=int, default=31)
     parser.add_argument("--edges", action="store_true")
@@ -322,20 +336,25 @@ def main():
                 c = Case(b, q, length, args.reserve, 2026 + b + q)
                 print("case", length, q, b)
                 if args.edges:
-                    print("cold", c.check())
-                    print("reuse", c.check())
+                    cold = c.check()
+                    print("cold", cold)
+                    expected = 0 if max(cold) + args.reserve <= c.x.hot else None
+                    print("reuse", c.check(expected))
                     for m in (0, 1, min(args.reserve, K - 2), min(args.reserve + 1, K - 1)):
                         c.seed(m)
                         c.tags.copy_(c.initial)
                         c.check(m)
                         print("pass", m)
-                c.seed(args.miss)
-                c.tags.copy_(c.initial)
-                c.check(args.miss)
-                cases.append(c)
+                for i, miss in enumerate(args.miss):
+                    if i:
+                        c = Case(b, q, length, args.reserve, 2026 + b + q)
+                    c.seed(miss)
+                    c.tags.copy_(c.initial)
+                    c.check(miss)
+                    cases.append(c)
     print("PASS", len(cases))
     if args.iters:
-        profile(cases, args.output, args.iters)
+        profile(cases, args.output, args.iters, args.selector_only)
 
 
 if __name__ == "__main__":

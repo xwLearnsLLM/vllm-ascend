@@ -90,10 +90,9 @@ _SOURCE_TABLE, _RESIDENT_TABLE, _HOT_TABLE = range(3)
 # package path (the vendored OPP tree built together with the extension).
 _NATIVE_PACKAGE = "vllm_ascend.vllm_ascend_C"
 _NATIVE_NAMESPACE = "_C_ascend"
+# The per-device planner, selector and evictor are checked at bind time.
+# A5 needs only its own trio plus these shared Copy-SFA registrations.
 _REQUIRED_NATIVE_OPS = (
-    "hisparse_prepare_plan",
-    "hisparse_fused_quant_lightning_indexer_hit",
-    "hisparse_find_evict",
     "hisparse_fused_scatter_copy_quant_sparse_flash_attention",
     "hisparse_c8_host_view",
 )
@@ -1215,7 +1214,7 @@ class AscendHiSparseFusedOps:
                 )
             self._native = namespace
             logger.info_once(
-                "[hisparse] PreparePlan / QLIH / FE / Copy-SFA native kernels loaded from torch.ops.%s",
+                "[hisparse] Copy-SFA native kernels loaded from torch.ops.%s",
                 _NATIVE_NAMESPACE,
             )
         return self._native
