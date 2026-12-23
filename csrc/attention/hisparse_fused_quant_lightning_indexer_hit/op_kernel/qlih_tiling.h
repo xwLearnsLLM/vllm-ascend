@@ -26,5 +26,8 @@ struct QlihTilingData {
     uint32_t bitmapWords;
     uint32_t hasReverse;
     uint32_t poolEpochs;
+#ifndef VLLM_HISPARSE_QLIH_ARCH22
+    uint32_t demand;
+#endif
     uint32_t scoreRoutes;  // physical [B, R, S] pitch, independent of each request's Q
 };

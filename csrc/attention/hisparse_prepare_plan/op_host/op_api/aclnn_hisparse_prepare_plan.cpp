@@ -83,3 +83,63 @@ extern "C" aclnnStatus aclnnHisparsePreparePlan(
     L2_DFX_PHASE_2(aclnnHisparsePreparePlan);
     return CommonOpExecutorRun(workspace, workspaceSize, executor, stream);
 }
+
+// The demand path shares the registered AICPU kernel with the pool ABI.
+namespace l0op {
+static aclnnStatus HisparsePreparePlanDemand(
+        const aclTensor *starts, const aclTensor *requests, const aclTensor *lengths,
+        const aclTensor *states, const aclTensor *source, const aclTensor *resident, const aclTensor *hot,
+        const aclTensor *lastHot, const aclTensor *lastPages, const aclTensor *lastSeq,
+        const aclTensor *tables, const aclTensor *valid, const aclTensor *entries, const aclTensor *ends,
+        const aclTensor *seq, const aclTensor *first, const aclTensor *bulk, const aclTensor *tags,
+        const aclTensor *inverse, const aclTensor *slots, const aclTensor *empty, const aclTensor *meta,
+        int64_t pageStride, int64_t sourceWidth, int64_t sourceStride, int64_t residentWidth,
+        int64_t residentStride, int64_t hotWidth, int64_t hotStride,
+        aclOpExecutor *executor)
+{
+    static internal::AicpuTaskSpace space("HisparsePreparePlan");
+    return ADD_TO_LAUNCHER_LIST_AICPU(
+        HisparsePreparePlan, OP_ATTR_NAMES({"page_stride", "source_width", "source_stride", "resident_width", "resident_stride",
+                                     "hot_width", "hot_stride", "demand"}),
+        OP_INPUT(starts, requests, lengths, states, source, resident, hot, lastHot, lastPages, lastSeq, tags),
+        OP_OUTPUT(lastHot, lastPages, lastSeq, tables, valid, entries, ends, seq, first, bulk, tags, inverse, slots,
+        empty, meta),
+        OP_ATTR(pageStride, sourceWidth, sourceStride, residentWidth, residentStride, hotWidth, hotStride,
+        int64_t(1)));
+}
+}  // namespace l0op
+
+extern "C" __attribute__((visibility("default"))) aclnnStatus aclnnHisparsePreparePlanDemandGetWorkspaceSize(
+        const aclTensor *starts, const aclTensor *requests, const aclTensor *lengths,
+        const aclTensor *states, const aclTensor *source, const aclTensor *resident, const aclTensor *hot,
+        const aclTensor *lastHot, const aclTensor *lastPages, const aclTensor *lastSeq,
+        const aclTensor *tables, const aclTensor *valid, const aclTensor *entries, const aclTensor *ends,
+        const aclTensor *seq, const aclTensor *first, const aclTensor *bulk, const aclTensor *tags,
+        const aclTensor *inverse, const aclTensor *slots, const aclTensor *empty, const aclTensor *meta,
+        int64_t pageStride, int64_t sourceWidth, int64_t sourceStride, int64_t residentWidth,
+        int64_t residentStride, int64_t hotWidth, int64_t hotStride,
+        uint64_t *workspaceSize, aclOpExecutor **executor)
+{
+    if (!workspaceSize || !executor) return ACLNN_ERR_INNER_NULLPTR;
+    for (const aclTensor *t : {starts, requests, lengths, states, source, resident, hot, lastHot, lastPages, lastSeq, tables, valid,
+        entries, ends, seq, first, bulk, tags, inverse, slots, empty, meta}) {
+        if (!t) return ACLNN_ERR_INNER_NULLPTR;
+        t->SetOriginalShape(t->GetViewShape());
+    }
+    auto exec = CREATE_EXECUTOR();
+    if (!exec.get()) return ACLNN_ERR_INNER_CREATE_EXECUTOR;
+    auto rc = l0op::HisparsePreparePlanDemand(
+        starts, requests, lengths, states, source, resident, hot, lastHot, lastPages, lastSeq, tables, valid,
+        entries, ends, seq, first, bulk, tags, inverse, slots, empty, meta, pageStride, sourceWidth,
+        sourceStride, residentWidth, residentStride, hotWidth, hotStride, exec.get());
+    if (rc != ACLNN_SUCCESS) return rc;
+    *workspaceSize = exec->GetWorkspaceSize();
+    exec.ReleaseTo(executor);
+    return ACLNN_SUCCESS;
+}
+
+extern "C" __attribute__((visibility("default"))) aclnnStatus aclnnHisparsePreparePlanDemand(
+    void *workspace, uint64_t workspaceSize, aclOpExecutor *executor, aclrtStream stream)
+{
+    return CommonOpExecutorRun(workspace, workspaceSize, executor, stream);
+}

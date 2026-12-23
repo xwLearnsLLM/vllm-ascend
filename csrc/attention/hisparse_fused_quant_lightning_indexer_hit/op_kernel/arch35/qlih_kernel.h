@@ -3,7 +3,7 @@
 #include "qli_v2_score_cube.h"
 #include "qli_v2_score_vector.h"
 #include "qli_v2_ld.h"
-#include "qlih_plan.h"
+#include "qlih_demand.h"
 #include "qlih_hot_keys.h"
 
 namespace qlih {
@@ -267,6 +267,8 @@ public:
                 int mode = !validBatch || (!ok && b < active && !unbound) ? -1 : 0;
                 if (b < active) ClearRange(b ? x.ends[b - 1] : 0, x.ends[b]);
                 asc_vf_call<Skip>(dim3(LANES), x.snap + b * SNAPSHOT_WIDTH, x.copyCounts + b, mode);
+            } else if (t.demand) {
+                AllocateDemand(req);
             } else if (IsResidentOnly(req)) {
                 asc_vf_call<PublishResidentPlan>(dim3(LANES), req.row, req.epoch, req.q, req.a, req.first,
                     t.bitmapWords,
@@ -383,7 +385,7 @@ private:
 
     __aicore__ inline bool PrepareEarly(Request &req, uint32_t active)
     {
-        if (lane >= active || !Read(req, lane) || req.q > SMALL_ROUTES ||
+        if (t.demand || lane >= active || !Read(req, lane) || req.q > SMALL_ROUTES ||
             req.first || !HasHotPrefix(req.b) || req.a > 32 * UNION_WORDS ||
             t.bitmapWords > 2 * CAP / WARP || !req.OwnsRow(x.rows, active)) return false;
         Configure(req, true);
@@ -514,7 +516,7 @@ private:
         // Reserve Plan owners when the actual merge work fits beside them.
         // This also overlaps metadata preparation for larger batches with
         // just a few split tiles, without sacrificing parallel reducers.
-        const bool reservePlan = groups * tile <= SMALL_ROUTES &&
+        const bool reservePlan = !t.demand && groups * tile <= SMALL_ROUTES &&
             active < aivs && schedule.mergeRows <= aivs - active &&
             (parallelWorkers <= aivs - active || parallelWorkers > aivs);
         const uint32_t firstMergeLane = reservePlan ? active : 0;
@@ -600,13 +602,14 @@ private:
     {
         auto &sink = vec.Sink();
         sink.resident = x.resident + uint64_t(r.b) * t.residentBlocks;
-        sink.pool = x.pool + uint64_t(r.row) * t.sourceCapacity;
+        sink.pool = x.pool + (t.demand ? uint64_t(r.b) * (t.sourceCapacity / 2)
+                                       : uint64_t(r.row) * t.sourceCapacity);
         sink.src = x.topSrc;
         sink.dst = x.topDst;
         sink.counts = x.topCounts;
         sink.start = r.begin;
         sink.protection = protection + uint64_t(r.b) * protectionStride;
-        sink.words = t.bitmapWords;
+        sink.words = t.demand ? 0 : t.bitmapWords;
         sink.kvBlock = t.kvBlockSize;
         sink.pages = (r.a + t.kvBlockSize - 1) / t.kvBlockSize;
         sink.nullBlock = t.nullBlock;
@@ -1000,7 +1003,7 @@ private:
             if (n) {
                 AscendC::DataCopyExtParams copy{1U, static_cast<uint32_t>(n * sizeof(int32_t)), 0U, 0U, 0U};
                 AscendC::DataCopyPad(GM<int32_t>((GM_ADDR)x.copySrc)[base], work[CAP / 2], copy);
-                AscendC::DataCopyPad(GM<int32_t>((GM_ADDR)x.copyDst)[base], work[CAP / 2 + CAP], copy);
+                AscendC::DataCopyPad(GM<int32_t>((GM_ADDR)x.copyDst)[base], work[t.demand ? CANDIDATES : CAP / 2 + CAP], copy);
             }
         }
         if (mode >= MODE_FILL) {
@@ -1012,10 +1015,12 @@ private:
                                     work[STAGED_DST + route * TOPK], copy);
             }
         }
-        AscendC::DataCopyExtParams bitmapCopy{
-            1U, static_cast<uint32_t>(t.bitmapWords * sizeof(int32_t)), 0U, 0U, 0U};
-        AscendC::DataCopyPad(GM<int32_t>((GM_ADDR)x.bits)[uint64_t(r.row) * t.bitmapWords],
-                            work[PROTECTED], bitmapCopy);
+        if (!t.demand) {
+            AscendC::DataCopyExtParams bitmapCopy{
+                1U, static_cast<uint32_t>(t.bitmapWords * sizeof(int32_t)), 0U, 0U, 0U};
+            AscendC::DataCopyPad(GM<int32_t>((GM_ADDR)x.bits)[uint64_t(r.row) * t.bitmapWords],
+                                work[PROTECTED], bitmapCopy);
+        }
         SyncLocalPipe<AscendC::HardEvent::MTE3_V>(AscendC::HardEvent::MTE3_V);
     }
 
@@ -1050,6 +1055,20 @@ private:
         AscendC::DataCopyPad(GM<int32_t>((GM_ADDR)x.bits)[uint64_t(r.row) * t.bitmapWords],
                             work[PROTECTED], bitmapCopy);
         SyncLocalPipe<AscendC::HardEvent::MTE3_V>(AscendC::HardEvent::MTE3_V);
+    }
+
+    __aicore__ inline void AllocateDemand(const Request &r)
+    {
+        auto work = arena.ReinterpretCast<int32_t>();
+        StageNarrow(r, work);
+        SyncLocalPipe<AscendC::HardEvent::MTE2_V>(AscendC::HardEvent::MTE2_V);
+        const uint64_t b = r.b, depth = t.bitmapWords * 32;
+        asc_vf_call<DemandPlan>(dim3(LANES), (__ubuf__ int *)work.GetPhyAddr(),
+            x.state + b * STATE_WIDTH, x.slots + b * depth, x.topDst + uint64_t(r.begin) * TOPK,
+            x.snap + b * SNAPSHOT_WIDTH, x.copyCounts + b, int(r.row), int(r.q), int(r.a),
+            int(r.WrittenMask(tile)), int(depth));
+        VectorPipeBarrier();
+        PublishNarrow(r, work);
     }
 
     __aicore__ inline void Allocate(const Request &r)

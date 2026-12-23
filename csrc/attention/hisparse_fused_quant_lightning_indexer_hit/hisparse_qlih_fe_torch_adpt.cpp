@@ -22,7 +22,7 @@ inline void check_state(const c10::Device& device, int64_t batch, int64_t pool,
                         int64_t capacity, const at::Tensor& snapshot,
                         const at::Tensor& score_keys, const at::Tensor& used_slot_bitmap,
                         const at::Tensor& row_state, const at::Tensor& evict_slots,
-                        const at::Tensor& evict_counts) {
+                        const at::Tensor& evict_counts, bool demand = false) {
   TORCH_CHECK(device.is_privateuseone() || device.is_meta(),
               "QLIH and FE require NPU or Meta tensors.");
   TORCH_CHECK(batch > 0 && batch <= INT32_MAX / qlih::MAX_ROUTES &&
@@ -40,7 +40,7 @@ inline void check_state(const c10::Device& device, int64_t batch, int64_t pool,
   check_tensor(score_keys, device, {batch, score_keys.size(1), capacity},
                "score_keys", at::ScalarType::UInt16);
   check_tensor(row_state, device, {pool, 4}, "row_state");
-  check_tensor(evict_slots, device, {pool, 1024}, "evict_slots");
+  check_tensor(evict_slots, device, {pool, demand ? used_slot_bitmap.size(1) * 32 : 1024}, "evict_slots");
   check_tensor(evict_counts, device, {pool}, "evict_counts");
 }
 
@@ -67,13 +67,17 @@ void hit(const at::Tensor& index_weights, const at::Tensor& query_dequant_scale,
       topk_dst_slots, topk_miss_counts, miss_src_ids, miss_dst_slots, miss_counts);
   const auto device = query.device();
   const auto batch = index_block_table.size(0);
+  const bool demand = cache_slots_pool.scalar_type() == at::kShort;
+  TORCH_CHECK(!demand || (batch == cache_slots_pool.size(0) && !slot_src_pool && req_epochs.numel() >= batch &&
+                          score_keys.dim() == 3 && score_keys.size(1) == qlih::SMALL_ROUTES),
+              "A5 demand fill expects batch-local slots, four score rows, and no reverse pool.");
   check_state(device, batch, cache_slots_pool.size(0), cache_slots_pool.size(1),
-              snapshot, score_keys, used_slot_bitmap, row_state, evict_slots, evict_counts);
+              snapshot, score_keys, used_slot_bitmap, row_state, evict_slots, evict_counts, demand);
   const int64_t score_routes = score_keys.size(1);
   TORCH_CHECK(query.size(0) <= batch * score_routes, "QLIH query count exceeds score_keys route capacity.");
   // vLLM passes a pool-indexed vector with one extra scratch row. The
   // standalone interface accepts a batch-indexed vector of exactly B entries.
-  const auto pool = cache_slots_pool.size(0);
+  const auto pool = demand ? req_epochs.numel() : cache_slots_pool.size(0);
   check_tensor(req_epochs, device, {pool > batch && req_epochs.numel() == pool ? pool : batch}, "req_epochs");
   if (slot_src_pool) {
     check_tensor(*slot_src_pool, device,
@@ -83,12 +87,14 @@ void hit(const at::Tensor& index_weights, const at::Tensor& query_dequant_scale,
     c10_npu::NPUGuard guard(device);
     // The fixed ACLNN signature uses the read-only [P,4] state as a marker
     // for legacy calls. Every actual reverse map has at least 32 columns.
+    // Preserve the existing ACL int32 ABI without a conversion kernel.
+    const auto forward = demand ? cache_slots_pool.view(at::kInt) : cache_slots_pool;
     const auto& reverse_input = slot_src_pool ? *slot_src_pool : row_state;
     auto keepalive = std::make_tuple(
         index_weights, query_dequant_scale, query, index_key_dequant_scale,
         index_key_cache, index_block_table, resident_block_table, hot_block_table,
         actual_seq_lengths_query, actual_seq_lengths_key, num_valid_rows, is_first_fill,
-        req_pool_entries, cache_slots_pool, req_epochs, row_state, evict_slots,
+        req_pool_entries, forward, req_epochs, row_state, evict_slots,
         evict_counts, used_slot_bitmap, reverse_input, score_keys, snapshot, topk_src_ids,
         topk_dst_slots, topk_miss_counts, miss_src_ids, miss_dst_slots, miss_counts);
     // Previous usage is read before overwriting the same bitmap. No other
@@ -98,7 +104,7 @@ void hit(const at::Tensor& index_weights, const at::Tensor& query_dequant_scale,
         index_weights, query_dequant_scale, query, index_key_dequant_scale,
         index_key_cache, index_block_table, resident_block_table, hot_block_table,
         actual_seq_lengths_query, actual_seq_lengths_key, num_valid_rows, is_first_fill,
-        req_pool_entries, cache_slots_pool, req_epochs, row_state, evict_slots,
+        req_pool_entries, forward, req_epochs, row_state, evict_slots,
         evict_counts, used_slot_bitmap, reverse_input, kv_block_size, resident_hot_block_null_value,
         strides.key, strides.scale, strides.weight, score_routes,
         used_slot_bitmap, score_keys, snapshot, topk_src_ids, topk_dst_slots,
@@ -137,6 +143,30 @@ void find_evict(const at::Tensor& snapshot, const at::Tensor& score_keys,
   }
 }
 
+template <bool Meta>
+void commit(const at::Tensor& snapshot, const at::Tensor& scores, const at::Tensor& src,
+            const at::Tensor& dst, const at::Tensor& counts, const at::Tensor& source,
+            const at::Tensor& inverse, at::Tensor tags, at::Tensor empty, int64_t reserve) {
+  const auto device = snapshot.device();
+  const auto batch = snapshot.size(0);
+  TORCH_CHECK(batch > 0 && reserve >= 0 && reserve <= 32640 && tags.dim() == 2 &&
+              tags.size(0) >= batch && tags.size(1) <= qlih::MAX_PLAN, "Invalid FE batch, tags or reserve");
+  check_tensor(snapshot, device, {batch, 8}, "snapshot");
+  check_tensor(scores, device, {batch, 4, scores.size(2)}, "scores", at::ScalarType::UInt16);
+  check_tensor(src, device, {batch, qlih::MAX_PLAN}, "miss_src_ids");
+  check_tensor(dst, device, {batch, qlih::MAX_PLAN}, "miss_dst_slots");
+  check_tensor(counts, device, {batch}, "miss_counts");
+  check_tensor(source, device, {batch, source.size(1)}, "source");
+  check_tensor(inverse, device, {batch, inverse.size(1)}, "inverse");
+  check_tensor(tags, device, {tags.size(0), tags.size(1)}, "tags");
+  check_tensor(empty, device, {batch, tags.size(1)}, "empty");
+  if constexpr (!Meta) {
+    c10_npu::NPUGuard guard(device);
+    auto keepalive = std::make_tuple(snapshot, scores, src, dst, counts, source, inverse, tags, empty);
+    static const vllm_ascend::hisparse::OrderedOp launch("aclnnHisparseFindEvictDemand");
+    launch(keepalive, snapshot, scores, src, dst, counts, source, inverse, tags, empty, reserve);
+  }
+}
 }  // namespace hisparse_split
 
 TORCH_LIBRARY_FRAGMENT(_C_ascend, ops) {
@@ -158,14 +188,18 @@ TORCH_LIBRARY_FRAGMENT(_C_ascend, ops) {
       " Tensor miss_src_ids, Tensor miss_dst_slots, Tensor miss_counts,"
       " Tensor(a!) cache_slots_pool, Tensor(b!) slot_src_pool, Tensor(c!) row_state,"
       " Tensor(d!) evict_slots, Tensor(e!) evict_counts) -> ()");
+  ops.def("hisparse_find_evict.demand(Tensor snapshot, Tensor scores, Tensor src, Tensor dst,"
+          " Tensor counts, Tensor source, Tensor inverse, Tensor(a!) tags, Tensor(b!) empty, int reserve) -> ()");
 }
 
 TORCH_LIBRARY_IMPL(_C_ascend, PrivateUse1, ops) {
   ops.impl("hisparse_fused_quant_lightning_indexer_hit", &hisparse_split::hit<false>);
   ops.impl("hisparse_find_evict", &hisparse_split::find_evict<false>);
+  ops.impl("hisparse_find_evict.demand", &hisparse_split::commit<false>);
 }
 
 TORCH_LIBRARY_IMPL(_C_ascend, Meta, ops) {
   ops.impl("hisparse_fused_quant_lightning_indexer_hit", &hisparse_split::hit<true>);
   ops.impl("hisparse_find_evict", &hisparse_split::find_evict<true>);
+  ops.impl("hisparse_find_evict.demand", &hisparse_split::commit<true>);
 }

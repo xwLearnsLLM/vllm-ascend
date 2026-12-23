@@ -64,17 +64,28 @@ bool ReadShapes(gert::TilingContext *context, QlihTilingData &data)
         return false;
 
     const int64_t s = columns * BLOCK_SIZE;
+#ifdef VLLM_HISPARSE_QLIH_ARCH22
+    constexpr bool demand = false;
+#else
+    // A5 supplies two signed 16-bit entries per ACL int32 word.
+    const bool demand = shape(FORWARD).GetDim(1) == s / 2;
+    data.demand = demand;
+#endif
+    if (demand && (p != b || shape(EPOCHS).GetDimNum() != 1 ||
+        shape(EPOCHS).GetDim(0) < b || shape(EPOCHS).GetDim(0) > maxIndex)) return false;
+    const int64_t poolRows = demand ? shape(EPOCHS).GetDim(0) : p;
     if (!Matches(shape(WEIGHTS), {t, h}) || !Matches(shape(QUERY_SCALE), {t, h}) ||
         !Matches(shape(QUERY), {t, h, HEAD_DIM}) || !Matches(shape(KEY_SCALE), {n, BLOCK_SIZE, 1}) ||
         !Matches(shape(KEY), {n, BLOCK_SIZE, 1, HEAD_DIM}) || !Matches(shape(RESIDENT_TABLE), {b, resident}) ||
         !Matches(shape(HOT_TABLE), {b, hot}) || !Matches(shape(VALID_ROWS), {1}) ||
-        !Matches(shape(FORWARD), {p, s}) || !Matches(shape(ROW_STATE), {p, STATE_WIDTH}) ||
-        !Matches(shape(EVICT_SLOTS), {p, CANDIDATE_COUNT}) || !Matches(shape(EVICT_COUNTS), {p}) ||
+        !Matches(shape(FORWARD), {p, demand ? s / 2 : s}) || !Matches(shape(ROW_STATE), {p, STATE_WIDTH}) ||
+        !Matches(shape(EVICT_SLOTS), {p, demand ? words * 32 : CANDIDATE_COUNT}) || !Matches(shape(EVICT_COUNTS), {p}) ||
         !Matches(shape(USED_BITMAP), {p, words})) return false;
     // Absent reverse maps reuse the [P,4] row state. A real row is at least 32 slots.
     const bool hasReverse = Matches(shape(SLOT_SRC_POOL), {p, words * 32});
     if (!hasReverse && !Matches(shape(SLOT_SRC_POOL), {p, STATE_WIDTH})) return false;
-    data.poolEpochs = p > b && Matches(shape(EPOCHS), {p});
+    if (demand && hasReverse) return false;
+    data.poolEpochs = poolRows > b && Matches(shape(EPOCHS), {poolRows});
     if (!data.poolEpochs && !Matches(shape(EPOCHS), {b})) return false;
     for (size_t i : {QUERY_ENDS, KEY_LENGTHS, FIRST_FILL, POOL_ROWS}) {
         if (!Matches(shape(i), {b})) return false;
@@ -89,7 +100,7 @@ bool ReadShapes(gert::TilingContext *context, QlihTilingData &data)
     const auto *attrs = context->GetAttrs();
     if (!attrs) return false;
     const auto *routes = attrs->GetAttrPointer<int64_t>(SCORE_ROUTES);
-    if (!routes || *routes < SMALL_ROUTES || *routes > MAX_ROUTES || t > b * *routes) return false;
+    if (!routes || (demand && *routes != SMALL_ROUTES) || *routes < SMALL_ROUTES || *routes > MAX_ROUTES || t > b * *routes) return false;
     data.scoreRoutes = static_cast<uint32_t>(*routes);
     if (!output(BITMAP_OUT, {p, words}) || !output(SCORE_KEYS, {b, *routes, s}) ||
         !output(SNAPSHOT, {b, SNAPSHOT_WIDTH}) || !output(TOPK_SRC, {t, 1, TOPK}) ||
@@ -98,7 +109,7 @@ bool ReadShapes(gert::TilingContext *context, QlihTilingData &data)
         !output(MISS_COUNTS, {b})) return false;
     data.batchSize = static_cast<uint32_t>(b);
     data.totalQueryRows = static_cast<uint32_t>(t);
-    data.poolSize = static_cast<uint32_t>(p);
+    data.poolSize = static_cast<uint32_t>(poolRows);
     data.sourceCapacity = static_cast<uint32_t>(s);
     data.indexHeads = static_cast<uint32_t>(h);
     data.maxBlockNumPerBatch = static_cast<uint32_t>(columns);

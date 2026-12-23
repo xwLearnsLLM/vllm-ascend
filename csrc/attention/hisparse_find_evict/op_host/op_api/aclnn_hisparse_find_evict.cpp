@@ -74,3 +74,47 @@ extern "C" aclnnStatus aclnnHisparseFindEvict(
     L2_DFX_PHASE_2(aclnnHisparseFindEvict);
     return CommonOpExecutorRun(workspace, workspaceSize, executor, stream);
 }
+
+// The demand path shares the registered AICPU kernel with the pool ABI.
+namespace l0op {
+static aclnnStatus HisparseFindEvictDemand(
+        const aclTensor *snapshot, const aclTensor *scores, const aclTensor *src, const aclTensor *dst,
+        const aclTensor *counts, const aclTensor *source, const aclTensor *inverse, const aclTensor *tags,
+        const aclTensor *empty, int64_t reserve,
+        aclOpExecutor *executor)
+{
+    static internal::AicpuTaskSpace space("HisparseFindEvict");
+    return ADD_TO_LAUNCHER_LIST_AICPU(
+        HisparseFindEvict, OP_ATTR_NAMES({"reserve"}),
+        OP_INPUT(snapshot, scores, src, dst, counts, source, inverse, tags),
+        OP_OUTPUT(tags, empty),
+        OP_ATTR(reserve));
+}
+}  // namespace l0op
+
+extern "C" __attribute__((visibility("default"))) aclnnStatus aclnnHisparseFindEvictDemandGetWorkspaceSize(
+        const aclTensor *snapshot, const aclTensor *scores, const aclTensor *src, const aclTensor *dst,
+        const aclTensor *counts, const aclTensor *source, const aclTensor *inverse, const aclTensor *tags,
+        const aclTensor *empty, int64_t reserve,
+        uint64_t *workspaceSize, aclOpExecutor **executor)
+{
+    if (!workspaceSize || !executor) return ACLNN_ERR_INNER_NULLPTR;
+    for (const aclTensor *t : {snapshot, scores, src, dst, counts, source, inverse, tags, empty}) {
+        if (!t) return ACLNN_ERR_INNER_NULLPTR;
+        t->SetOriginalShape(t->GetViewShape());
+    }
+    auto exec = CREATE_EXECUTOR();
+    if (!exec.get()) return ACLNN_ERR_INNER_CREATE_EXECUTOR;
+    auto rc = l0op::HisparseFindEvictDemand(
+        snapshot, scores, src, dst, counts, source, inverse, tags, empty, reserve, exec.get());
+    if (rc != ACLNN_SUCCESS) return rc;
+    *workspaceSize = exec->GetWorkspaceSize();
+    exec.ReleaseTo(executor);
+    return ACLNN_SUCCESS;
+}
+
+extern "C" __attribute__((visibility("default"))) aclnnStatus aclnnHisparseFindEvictDemand(
+    void *workspace, uint64_t workspaceSize, aclOpExecutor *executor, aclrtStream stream)
+{
+    return CommonOpExecutorRun(workspace, workspaceSize, executor, stream);
+}
