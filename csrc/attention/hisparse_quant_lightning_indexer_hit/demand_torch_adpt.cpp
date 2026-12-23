@@ -56,9 +56,10 @@ void prepare(const Tensor& starts, const Tensor& requests, const Tensor& lengths
     auto keep = std::make_tuple(starts, requests, lengths, states, src, res, hot_ids, last_hot, last_pages,
                                 last_seq, tables, valid, ends, tags, inverse, slots, empty, meta);
     static const OrderedOp launch("aclnnHisparsePrepareSlots");
+    const int64_t sw = source.size(1), ss = source.stride(0), rw = resident.size(1), rs = resident.stride(0);
+    const int64_t hw = hot.size(1), hs = hot.stride(0);
     launch(keep, starts, requests, lengths, states, src, res, hot_ids, last_hot, last_pages, last_seq,
-           tables, valid, ends, tags, inverse, slots, empty, meta, page_stride, source.size(1), source.stride(0),
-           resident.size(1), resident.stride(0), hot.size(1), hot.stride(0));
+           tables, valid, ends, tags, inverse, slots, empty, meta, page_stride, sw, ss, rw, rs, hw, hs);
   }
 }
 
@@ -99,8 +100,9 @@ void hit(const Tensor& weights, const Tensor& qs, const Tensor& query, const Ten
     auto keep = std::make_tuple(weights, qs, query, ks, key, table, ends, lengths, valid, slots, empty, meta,
                                 scores, top_src, top_dst, top_counts, src, dst, counts);
     static const OrderedOp launch("aclnnHisparseQuantLightningIndexerHit");
+    const int64_t key_stride = key.stride(0), scale_stride = ks.stride(0), weight_stride = weights.stride(0);
     launch(keep, weights, qs, query, ks, key, table, ends, lengths, valid, slots, empty, meta,
-           key.stride(0), ks.stride(0), weights.stride(0), scores, top_src, top_dst, top_counts, src, dst, counts);
+           key_stride, scale_stride, weight_stride, scores, top_src, top_dst, top_counts, src, dst, counts);
   }
 }
 
