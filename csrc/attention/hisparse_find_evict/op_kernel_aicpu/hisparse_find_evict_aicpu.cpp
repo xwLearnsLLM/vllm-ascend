@@ -41,8 +41,10 @@ bool LoadBatch(CpuKernelContext &ctx, fe::Batch &batch)
     if (pitch <= 0 || pitch > (1 << 21) || depth <= 0 || depth > fe::kPlan || depth % 32 != 0) {
         return false;
     }
+    const int64_t scoreRoutes = inputs[1]->NumElements() / (rows * pitch);
+    if (scoreRoutes < fe::kSmallRoutes || scoreRoutes > fe::kRoutes) return false;
     const int64_t sizes[] = {
-        rows * fe::kSnapshotWidth, rows * fe::kRoutes * pitch, poolRows * (depth / 32),
+        rows * fe::kSnapshotWidth, rows * scoreRoutes * pitch, poolRows * (depth / 32),
         rows * fe::kPlan, rows * fe::kPlan, rows, poolRows * pitch, poolRows * depth,
         poolRows * fe::kStateWidth, poolRows * fe::kCandidates, poolRows};
     for (uint32_t i = 0; i < 11; ++i) {
@@ -55,7 +57,7 @@ bool LoadBatch(CpuKernelContext &ctx, fe::Batch &batch)
     batch = {static_cast<int>(rows), static_cast<int>(poolRows), static_cast<int>(pitch),
              static_cast<int>(depth), ints(0),
              static_cast<const uint16_t *>(inputs[1]->GetData()), ints(2), ints(3), ints(4),
-             ints(5), ints(6), ints(7), ints(8), ints(9), ints(10)};
+             ints(5), ints(6), ints(7), ints(8), ints(9), ints(10), static_cast<int>(scoreRoutes)};
     return true;
 }
 

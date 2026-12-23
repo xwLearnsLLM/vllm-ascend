@@ -14,7 +14,8 @@ from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 if TYPE_CHECKING:
     from vllm_ascend.hisparse.fused_ops import AscendHiSparseFusedOps
 
-_MAX_ROUTES = 4
+_DEFAULT_ROUTES = 4
+_MAX_ROUTES = 14
 _MAX_SLOTS = 32768
 _CANDIDATES = 1024
 
@@ -29,8 +30,16 @@ class EvictionStream:
     """
 
     def __init__(
-        self, device: torch.device, max_reqs: int, request_state_indices: torch.Tensor, index_dtype: torch.dtype
+        self,
+        device: torch.device,
+        max_reqs: int,
+        request_state_indices: torch.Tensor,
+        index_dtype: torch.dtype,
+        score_routes: int = _DEFAULT_ROUTES,
     ) -> None:
+        if not _DEFAULT_ROUTES <= score_routes <= _MAX_ROUTES:
+            raise ValueError(f"QLIH score_routes must be in [{_DEFAULT_ROUTES}, {_MAX_ROUTES}]")
+        self.score_routes = score_routes
         self.index_dtype = index_dtype
         self.request_state_indices = request_state_indices
         self.stream = torch.npu.Stream()
@@ -58,7 +67,7 @@ class EvictionStream:
     def score_buffer(self, width: int) -> torch.Tensor:
         if width not in self.scores:
             self.scores[width] = torch.empty(
-                (self.max_reqs, _MAX_ROUTES, width), device=self.device, dtype=torch.uint16
+                (self.max_reqs, self.score_routes, width), device=self.device, dtype=torch.uint16
             )
         return self.scores[width]
 
@@ -88,8 +97,8 @@ class QlihFeGroup:
     def select(self, native: Any, args: dict[str, Any]) -> None:
         worker = self.worker
         batch = args["req_pool_entries"].numel()
-        if args["query"].shape[0] > _MAX_ROUTES * batch:
-            raise ValueError("HiSparse QLIH supports at most four query tokens per request")
+        if args["query"].shape[0] > worker.score_routes * batch:
+            raise ValueError(f"QLIH query count exceeds the score buffer capacity ({worker.score_routes} routes)")
         worker.join()
         pool = args["cache_slots_pool"]
         scores = worker.score_buffer(pool.shape[1])[:batch]

@@ -988,12 +988,11 @@ class AscendHiSparseFusedOps:
         # The indexer may still hold the query scale in another dtype (deferred cast).
         query_scale = query_scale.view(-1, n_head)[:tokens].to(scale_dtype).contiguous()
         index_table = indexer_metadata.block_table[: plan.num_decodes].contiguous()
-        # A5 LIM takes a uint32 row stride, so the BF16 slice after the
-        # projected key can be read in place. A3 requires packed weights.
+        # QLIH takes a uint32 row stride on A3 and A5, so a row-strided
+        # BF16 slice after the projected key can be read in place.
         index_weights = weights[:tokens]
         if not (
-            index_cache.dtype == torch.float8_e4m3fn
-            and index_weights.stride(1) == 1
+            index_weights.stride(1) == 1
             and n_head <= index_weights.stride(0) <= 0xFFFFFFFF
         ):
             index_weights = index_weights.contiguous()

@@ -2,18 +2,62 @@
 #pragma once
 
 #include <cstdint>
+#include "qli_v2_contract.h"
 
 // The source-sorted miss prefix of each route is produced by the INT8 LD
 // epilogue. One AIV owns the merge and slot allocation for a request. Only
 // FE may commit the resulting plan to the forward / reverse maps.
 namespace qlih22 {
-constexpr int kTop = 2048;
-constexpr int kRoutes = 4;
+constexpr int kTop = qlih::TOPK;
+constexpr int kRoutes = qlih::SMALL_ROUTES;
+constexpr int kWideRoutes = qlih::MAX_ROUTES;
 constexpr int kUnion = kRoutes * kTop;
-constexpr int kPlan = 32768;
+constexpr int kPlan = qlih::PLAN_CAPACITY;
 constexpr int kWords = kPlan / 32;
-constexpr int kCandidates = 1024;
+constexpr int kCandidates = qlih::CANDIDATE_COUNT;
 enum Mode { Skip = 0, Clear = 1, Fill = 2, Append = 3, Rebuild = 4, Steady = 5 };
+
+// Packed (source, route) keys make the winner deterministic. Only update
+// the four ancestors of a consumed leaf. Reuse each consumed word for its
+// rank so that all fourteen input rows fit in the original planner UB.
+struct WideMerge {
+    static constexpr int routeBits = 4;
+    static constexpr int leaves = 1 << routeBits;
+    static_assert(kWideRoutes <= leaves);
+    int tree[2 * leaves], pos[leaves], end[leaves];
+
+    __aicore__ inline void Update(int node)
+    {
+        int a = tree[2 * node], b = tree[2 * node + 1];
+        tree[node] = a < b ? a : b;
+    }
+
+    __aicore__ inline bool Init(__ubuf__ const int *src, const int *lengths, int q, int a)
+    {
+        for (int r = 0; r < leaves; ++r) {
+            pos[r] = r * kTop;
+            end[r] = pos[r] + (r < q ? lengths[r] : 0);
+            int x = pos[r] == end[r] ? a : src[pos[r]];
+            if (x < 0 || (pos[r] != end[r] && x >= a)) return false;
+            tree[leaves + r] = (x << routeBits) | r;
+        }
+        for (int i = leaves - 1; i; --i) Update(i);
+        return true;
+    }
+
+    __aicore__ inline int Head() const { return tree[1] >> routeBits; }
+
+    __aicore__ inline bool Consume(__ubuf__ int *src, int rank, int a)
+    {
+        int r = tree[1] & (leaves - 1), x = Head();
+        src[pos[r]++] = rank;
+        int next = pos[r] == end[r] ? a : src[pos[r]];
+        if (next <= x || (pos[r] != end[r] && next >= a)) return false;
+        tree[leaves + r] = (next << routeBits) | r;
+        for (int i = (leaves + r) / 2; i; i >>= 1) Update(i);
+        return true;
+    }
+};
 
 struct Merge {
     __ubuf__ int32_t *sources;    // [Q, K], only the miss prefix is read
@@ -23,7 +67,7 @@ struct Merge {
     __ubuf__ uint32_t *used;
     __ubuf__ const uint32_t *previous;
     __ubuf__ const int32_t *candidates;
-    int lengths[kRoutes];
+    int lengths[kWideRoutes];
     int routes, capacity, candidateCount, cursor;
 
     __aicore__ inline bool Test(__ubuf__ const uint32_t *set, int slot) const
@@ -162,7 +206,7 @@ struct Merge {
         // First scan slots unused in both steps, then slots used only in
         // the previous step. Never evict a current hit or reuse a target.
         for (int phase = 0; phase < 2 && got < n; ++phase) {
-            if (routes == kRoutes) {
+            if (routes >= kRoutes) {
                 got = ScanWords(cursor, capacity, phase != 0, got, n);
                 got = ScanWords(0, cursor, phase != 0, got, n);
                 continue;

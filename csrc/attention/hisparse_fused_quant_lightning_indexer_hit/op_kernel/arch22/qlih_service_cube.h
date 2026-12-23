@@ -29,6 +29,7 @@
 #include "lib/matmul_intf.h"
 #include "lib/matrix/matmul/tiling.h"
 #include "qlih_common.h"
+#include "qlih_constants.h"
 #include "qlih_workspace.h"
 
 namespace LIMtpC8Kernel {
@@ -80,7 +81,7 @@ public:
     // it before overwriting the same parity slot.
     static constexpr uint32_t MTE1_FIX_EVENT = EVENT_ID1;
 
-    static constexpr uint32_t MTE2_MTE1_EVENT = EVENT_ID2;
+    static constexpr uint32_t KEY_MTE2_MTE1_EVENT = EVENT_ID2;
     static constexpr uint32_t MTE1_M_EVENT = EVENT_ID2;
 
     static constexpr uint64_t D_BASIC_BLOCK = 128;
@@ -115,6 +116,12 @@ public:
     static constexpr uint64_t L0AB_BUFFER_OFFSET_S8_16K = 16 * 1024;
     static constexpr uint64_t L0AB_BUFFER_OFFSET_FP16_16K = 16 * 512;
     static constexpr uint64_t L0C_BUFFER_OFFSET = S1G_BASIC_BLOCK_L0 * S2_BASIC_BLOCK_L0;
+    // Four small-MTP routes with 64 heads need two 16 KiB Query tiles and
+    // 8 KiB of compact folded weights. L0B alone rotates through four slots.
+    static constexpr uint64_t RESIDENT_QUERY_TILES = 2;
+    static constexpr uint64_t RESIDENT_WEIGHT_BASE = RESIDENT_QUERY_TILES * L0AB_BUFFER_OFFSET_S8_16K;
+    static_assert(RESIDENT_WEIGHT_BASE + RESIDENT_QUERY_TILES * S1G_BASIC_BLOCK_L0 *
+                  BLOCK_CUBE * sizeof(half) <= L0AB_BUF_NUM * L0AB_BUFFER_OFFSET_S8_16K);
 
 protected:
     __aicore__ inline void ProcessQk(uint64_t s1gL1Offset, uint64_t s1gL0RealSize, uint64_t s2L1Offset,
@@ -127,15 +134,16 @@ protected:
     __aicore__ inline void FixpResToGm(uint64_t s1L0RealCount, uint64_t s2L0RealSize, uint64_t s1GmOffset,
                                        uint64_t s2GmOffset, const LIMtpC8Common::RunInfo &runInfo,
                                        uint64_t rowIdx = 0);
-    __aicore__ inline void ComuteL0c(uint64_t s1gL0RealSize, uint64_t s2L0RealSize);
-    __aicore__ inline void ComputeWs(uint64_t s2L0RealSize, uint64_t s1IdxInTile);
+    __aicore__ inline void ComuteL0c(uint64_t s1gL0RealSize, uint64_t s2L0RealSize, uint64_t aOffset);
+    __aicore__ inline void ComputeWs(uint64_t s2L0RealSize, uint64_t s1IdxInTile, uint64_t aOffset);
     __aicore__ inline void LoadKeyToL0b(uint64_t s2L1Offset, uint64_t s2L0RealSize);
-    __aicore__ inline void LoadQueryToL0a(uint64_t s1gL1Offset, uint64_t s1gL0RealSize, uint64_t actMBaseSize);
+    __aicore__ inline void LoadQueryToL0a(uint64_t s1gL1Offset, uint64_t s1gL0RealSize, uint64_t actMBaseSize,
+                                        uint64_t aOffset);
     __aicore__ inline void LoadSToL0b(uint64_t s2L0RealSize, uint64_t sL1BufIdx, uint64_t s1gOffset);
-    __aicore__ inline void LoadWeightToL0a(uint64_t s1gWeightOffset);
+    __aicore__ inline void LoadWeightToL0a(uint64_t s1gWeightOffset, uint64_t aOffset);
     __aicore__ inline void QueryNd2Nz(const LIMtpC8Common::RunInfo &runInfo);
     __aicore__ inline void WeightDmaCopy(const LIMtpC8Common::RunInfo &runInfo);
-    __aicore__ inline void KeyNd2NzForPA(uint64_t s2L1RealSize, uint64_t s2GmOffset,
+    __aicore__ inline void KeyNd2NzForPA(uint64_t s2L1RealSize, uint64_t s2GmOffset, uint32_t slot,
                                          const LIMtpC8Common::RunInfo &runInfo);
     GlobalTensor<int32_t> blkTableGm_;
     GlobalTensor<K_T> keyGm_;
@@ -164,6 +172,9 @@ protected:
     uint64_t l0BufIdx_ = 0;
     uint64_t l0cBufIdx_ = 0;
     uint64_t sL1BufIdx_ = 0;
+    // Valid only for the current S1 group, including all its S2 chunks.
+    uint32_t loadedQueryTiles_ = 0;
+    uint32_t loadedWeightRows_ = 0;
 
     ConstInfo constInfo_;
 };
@@ -228,6 +239,10 @@ __aicore__ inline void LIMatmulMtpC8<LIT>::ComputeMm1(const LIMtpC8Common::RunIn
     uint64_t s1L0LoopCnt = LIMtpC8Common::CeilDiv(static_cast<uint64_t>(runInfo.actMBaseSize), s1gL0TileSize);
 
     if (runInfo.isFirstS2InnerLoop) {
+        // The preceding group's final FixpResToGm has waited for M_FIX,
+        // so none of its Mmad operations still reads the resident L0A operands.
+        loadedQueryTiles_ = 0;
+        loadedWeightRows_ = 0;
         WaitFlag<HardEvent::MTE1_MTE2>(QUERY_MTE1_MTE2_EVENT);
         // In-order MTE2 pipe: the first even tile's MTE2_MTE1 pair below also
         // covers these query/weight loads (same pattern as QLI arch22).
@@ -240,22 +255,27 @@ __aicore__ inline void LIMatmulMtpC8<LIT>::ComputeMm1(const LIMtpC8Common::RunIn
     uint64_t prevS2L0RealSize = 0;
     uint64_t prevS1gL1Offset = 0;
     uint64_t prevS1gL0RealSize = 0;
+    const uint64_t l1Tiles = LIMtpC8Common::CeilDiv(s2ProcessSize, S2_BASIC_BLOCK);
+    const uint64_t lookahead = runInfo.actS1Size <= qlih::SMALL_ROUTES ? KEY_BUF_NUM : 1U;
+    const uint64_t firstKeySlot = keyL1BufIdx_;
+    uint64_t prefetched = 0;
     for (uint64_t tileIdx = 0; tileIdx < tileCnt; ++tileIdx) {
         uint64_t s2L1Offset = tileIdx % 2 * S2_BASIC_BLOCK_L0;
-        uint64_t s2L1RealSize = 0;
         if (tileIdx % 2 == 0) {
-            uint64_t l1TileStart = tileIdx * S2_BASIC_BLOCK_L0;
-            s2L1RealSize = l1TileStart + S2_BASIC_BLOCK > s2ProcessSize ? s2ProcessSize - l1TileStart
-                                                                        : S2_BASIC_BLOCK;
-            WaitFlag<HardEvent::MTE1_MTE2>(KEY_MTE1_MTE2_EVENT + keyL1BufIdx_ % KEY_BUF_NUM);
-            KeyNd2NzForPA(s2L1RealSize, s2GmBaseOffset + l1TileStart, runInfo);
-            SetFlag<HardEvent::MTE2_MTE1>(MTE2_MTE1_EVENT);
-        } else {
-            uint64_t l1TileStart = (tileIdx - 1) * S2_BASIC_BLOCK_L0;
-            s2L1RealSize = l1TileStart + S2_BASIC_BLOCK > s2ProcessSize ? s2ProcessSize - l1TileStart
-                                                                        : S2_BASIC_BLOCK;
+            // Fill the rolling L1 window ahead of the consumer. Each slot
+            // has its own ready/free event, and the consumer still uses
+            // keyL1BufIdx_ in logical order.
+            const uint64_t current = tileIdx / 2U;
+            const uint64_t limit = Min(l1Tiles, current + lookahead);
+            for (; prefetched < limit; ++prefetched) {
+                const uint32_t slot = (firstKeySlot + prefetched) % KEY_BUF_NUM;
+                const uint64_t start = prefetched * S2_BASIC_BLOCK;
+                const uint64_t count = Min(S2_BASIC_BLOCK, s2ProcessSize - start);
+                WaitFlag<HardEvent::MTE1_MTE2>(KEY_MTE1_MTE2_EVENT + slot);
+                KeyNd2NzForPA(count, s2GmBaseOffset + start, slot, runInfo);
+                SetFlag<HardEvent::MTE2_MTE1>(KEY_MTE2_MTE1_EVENT + slot);
+            }
         }
-        (void)s2L1RealSize;
         uint64_t s2L0RealSize = tileIdx * S2_BASIC_BLOCK_L0 + S2_BASIC_BLOCK_L0 > s2ProcessSize
                                     ? s2ProcessSize - tileIdx * S2_BASIC_BLOCK_L0
                                     : S2_BASIC_BLOCK_L0;
@@ -303,19 +323,29 @@ __aicore__ inline void LIMatmulMtpC8<LIT>::ProcessQk(uint64_t s1gL1Offset, uint6
                                                      uint64_t s2L1Offset, uint64_t s2L0RealSize, bool syncKeyMte2,
                                                      const LIMtpC8Common::RunInfo &runInfo)
 {
-    (void)runInfo;
     WaitFlag<HardEvent::M_MTE1>(M_MTE1_EVENT + l0BufIdx_ % L0AB_BUF_NUM);
     if (syncKeyMte2) {
         // One Set/Wait pair per L1 tile; also covers the segment-start
         // query/weight MTE2 via pipe order.
-        WaitFlag<HardEvent::MTE2_MTE1>(MTE2_MTE1_EVENT);
+        WaitFlag<HardEvent::MTE2_MTE1>(KEY_MTE2_MTE1_EVENT + keyL1BufIdx_ % KEY_BUF_NUM);
     }
-    LoadQueryToL0a(s1gL1Offset, s1gL0RealSize, runInfo.actMBaseSize);
+    uint64_t aOffset = (l0BufIdx_ % L0AB_BUF_NUM) * L0AB_BUFFER_OFFSET_S8_16K;
+    if (runInfo.actS1Size <= qlih::SMALL_ROUTES) {
+        const uint32_t tile = s1gL1Offset / S1G_BASIC_BLOCK_L0;
+        aOffset = tile * L0AB_BUFFER_OFFSET_S8_16K;
+        const uint32_t bit = 1U << tile;
+        if ((loadedQueryTiles_ & bit) == 0) {
+            LoadQueryToL0a(s1gL1Offset, s1gL0RealSize, runInfo.actMBaseSize, aOffset);
+            loadedQueryTiles_ |= bit;
+        }
+    } else {
+        LoadQueryToL0a(s1gL1Offset, s1gL0RealSize, runInfo.actMBaseSize, aOffset);
+    }
     LoadKeyToL0b(s2L1Offset, s2L0RealSize);
     SetFlag<HardEvent::MTE1_M>(MTE1_M_EVENT);
     WaitFlag<HardEvent::MTE1_M>(MTE1_M_EVENT);
     WaitFlag<HardEvent::FIX_M>(FIX_M_EVENT + l0cBufIdx_ % L0_BUF_NUM);
-    ComuteL0c(s1gL0RealSize, s2L0RealSize);
+    ComuteL0c(s1gL0RealSize, s2L0RealSize, aOffset);
     SetFlag<HardEvent::M_MTE1>(M_MTE1_EVENT + l0BufIdx_ % L0AB_BUF_NUM);
     FixpSToL1(s1gL0RealSize, s2L0RealSize);
     SetFlag<HardEvent::FIX_M>(FIX_M_EVENT + l0cBufIdx_ % L0_BUF_NUM);
@@ -335,8 +365,19 @@ __aicore__ inline void LIMatmulMtpC8<LIT>::ProcessWs(uint64_t s2GmOffset, uint64
     for (uint64_t s1gOffset = 0; s1gOffset < s1gL0RealSize; s1gOffset += gSize) {
         WaitFlag<HardEvent::M_MTE1>(M_MTE1_EVENT + l0BufIdx_ % L0AB_BUF_NUM);
         LoadSToL0b(s2L0RealSize, sL1BufIdx, s1gOffset);
-        LoadWeightToL0a(s1gL1Offset + s1gOffset);
-        ComputeWs(s2L0RealSize, s1gOffset / gSize);
+        const uint64_t weightOffset = s1gL1Offset + s1gOffset;
+        uint64_t aOffset = (l0BufIdx_ % L0AB_BUF_NUM) * L0AB_BUFFER_OFFSET_S8_16K;
+        if (runInfo.actS1Size <= qlih::SMALL_ROUTES) {
+            aOffset = RESIDENT_WEIGHT_BASE + weightOffset * BLOCK_CUBE * sizeof(half);
+            const uint32_t bit = 1U << (weightOffset / gSize);
+            if ((loadedWeightRows_ & bit) == 0) {
+                LoadWeightToL0a(weightOffset, aOffset);
+                loadedWeightRows_ |= bit;
+            }
+        } else {
+            LoadWeightToL0a(weightOffset, aOffset);
+        }
+        ComputeWs(s2L0RealSize, s1gOffset / gSize, aOffset);
         SetFlag<HardEvent::M_MTE1>(M_MTE1_EVENT + l0BufIdx_ % L0AB_BUF_NUM);
         l0BufIdx_++;
     }
@@ -359,7 +400,7 @@ __aicore__ inline void LIMatmulMtpC8<LIT>::ProcessWs(uint64_t s2GmOffset, uint64
 }
 
 template <typename LIT>
-__aicore__ inline void LIMatmulMtpC8<LIT>::KeyNd2NzForPA(uint64_t s2L1RealSize, uint64_t s2GmOffset,
+__aicore__ inline void LIMatmulMtpC8<LIT>::KeyNd2NzForPA(uint64_t s2L1RealSize, uint64_t s2GmOffset, uint32_t slot,
                                                          const LIMtpC8Common::RunInfo &runInfo)
 {
     uint64_t s2L1Offset = 0;
@@ -389,7 +430,7 @@ __aicore__ inline void LIMatmulMtpC8<LIT>::KeyNd2NzForPA(uint64_t s2L1RealSize, 
         nd2nzPara.dstNzNStride = 1;
         nd2nzPara.srcNdMatrixStride = 0;
         nd2nzPara.dstNzMatrixStride = 0;
-        DataCopy(keyL1_[(keyL1BufIdx_ % KEY_BUF_NUM) * KEY_BUFFER_OFFSET +
+        DataCopy(keyL1_[slot * KEY_BUFFER_OFFSET +
                         (s2L1Offset >= S2_BASIC_BLOCK_L0 ?
                              S2_BASIC_BLOCK_L0 * D_BASIC_BLOCK_L0 + (s2L1Offset - S2_BASIC_BLOCK_L0) * S8_BLOCK_CUBE :
                              s2L1Offset * S8_BLOCK_CUBE)],
@@ -432,7 +473,7 @@ __aicore__ inline void LIMatmulMtpC8<LIT>::WeightDmaCopy(const LIMtpC8Common::Ru
 
 template <typename LIT>
 __aicore__ inline void LIMatmulMtpC8<LIT>::LoadQueryToL0a(uint64_t s1gL1Offset, uint64_t s1gL0RealSize,
-                                                          uint64_t actMBaseSize)
+                                                          uint64_t actMBaseSize, uint64_t aOffset)
 {
     LoadData3DParamsV2<Q_T> loadData3DParams;
     loadData3DParams.l1H = CeilDiv(actMBaseSize, static_cast<uint64_t>(BLOCK_CUBE));
@@ -460,7 +501,7 @@ __aicore__ inline void LIMatmulMtpC8<LIT>::LoadQueryToL0a(uint64_t s1gL1Offset, 
     loadData3DParams.fMatrixCtrl = 0;
 
     LoadData<Q_T, LOAD3DV2_CONFIG>(
-        l0a_[(l0BufIdx_ % L0AB_BUF_NUM) * L0AB_BUFFER_OFFSET_S8_16K],
+        l0a_[aOffset / sizeof(Q_T)],
         queryL1_, loadData3DParams);
 }
 
@@ -519,7 +560,7 @@ __aicore__ inline void LIMatmulMtpC8<LIT>::LoadSToL0b(uint64_t s2L0RealSize, uin
 // (Brcb'd by the vector side, transposed here into NZ fractals). Mirrors QLI
 // arch22 LoadWeightToL0a; the source block index is the global s1g row.
 template <typename LIT>
-__aicore__ inline void LIMatmulMtpC8<LIT>::LoadWeightToL0a(uint64_t s1gWeightOffset)
+__aicore__ inline void LIMatmulMtpC8<LIT>::LoadWeightToL0a(uint64_t s1gWeightOffset, uint64_t aOffset)
 {
     LoadData2DParams loadData2DParams;
     loadData2DParams.startIndex = 0;
@@ -527,12 +568,13 @@ __aicore__ inline void LIMatmulMtpC8<LIT>::LoadWeightToL0a(uint64_t s1gWeightOff
     loadData2DParams.srcStride = 1;
     loadData2DParams.dstGap = 0;
     loadData2DParams.ifTranspose = true;
-    LoadData(l0a_.template ReinterpretCast<half>()[(l0BufIdx_ % L0AB_BUF_NUM) * L0AB_BUFFER_OFFSET_FP16_16K],
+    LoadData(l0a_.template ReinterpretCast<half>()[aOffset / sizeof(half)],
              weightL1_[s1gWeightOffset * BLOCK_CUBE], loadData2DParams);
 }
 
 template <typename LIT>
-__aicore__ inline void LIMatmulMtpC8<LIT>::ComuteL0c(uint64_t s1gL0RealSize, uint64_t s2L0RealSize)
+__aicore__ inline void LIMatmulMtpC8<LIT>::ComuteL0c(uint64_t s1gL0RealSize, uint64_t s2L0RealSize,
+                                                      uint64_t aOffset)
 {
     MmadParams mmadParams;
     mmadParams.m = CeilAlign(s1gL0RealSize, static_cast<uint64_t>(BLOCK_CUBE));
@@ -543,7 +585,7 @@ __aicore__ inline void LIMatmulMtpC8<LIT>::ComuteL0c(uint64_t s1gL0RealSize, uin
     // No unitFlag: the int8 unit-flag accumulate path produced 4x k-dim
     // over-accumulation on A3; the reference quant kernel uses plain Mmad.
     Mmad(cL0_[(l0cBufIdx_ % L0_BUF_NUM) * L0C_BUFFER_OFFSET],
-         l0a_[(l0BufIdx_ % L0AB_BUF_NUM) * L0AB_BUFFER_OFFSET_S8_16K],
+         l0a_[aOffset / sizeof(Q_T)],
          l0b_[(l0BufIdx_ % L0AB_BUF_NUM) * L0AB_BUFFER_OFFSET_S8_16K], mmadParams);
     if ((mmadParams.m / 16) * (mmadParams.n / 16) < 10) {
         PipeBarrier<PIPE_M>();
@@ -557,7 +599,8 @@ __aicore__ inline void LIMatmulMtpC8<LIT>::ComuteL0c(uint64_t s1gL0RealSize, uin
 // Only m row 0 carries the reduced score (all rows are identical by
 // construction of the broadcast A operand).
 template <typename LIT>
-__aicore__ inline void LIMatmulMtpC8<LIT>::ComputeWs(uint64_t s2L0RealSize, uint64_t s1IdxInTile)
+__aicore__ inline void LIMatmulMtpC8<LIT>::ComputeWs(uint64_t s2L0RealSize, uint64_t s1IdxInTile,
+                                                      uint64_t aOffset)
 {
     SetFlag<HardEvent::MTE1_M>(MTE1_M_EVENT);
     WaitFlag<HardEvent::MTE1_M>(MTE1_M_EVENT);
@@ -569,7 +612,7 @@ __aicore__ inline void LIMatmulMtpC8<LIT>::ComputeWs(uint64_t s2L0RealSize, uint
     mmadParams.cmatrixSource = false;
     Mmad(cL0_.template ReinterpretCast<float>()[(l0cBufIdx_ % L0_BUF_NUM) * L0C_BUFFER_OFFSET +
                                                 s1IdxInTile * constInfo_.gSize * S2_BASIC_BLOCK_L0],
-         l0a_.template ReinterpretCast<half>()[(l0BufIdx_ % L0AB_BUF_NUM) * L0AB_BUFFER_OFFSET_FP16_16K],
+         l0a_.template ReinterpretCast<half>()[aOffset / sizeof(half)],
          l0b_.template ReinterpretCast<half>()[(l0BufIdx_ % L0AB_BUF_NUM) * L0AB_BUFFER_OFFSET_FP16_16K],
          mmadParams);
 }
@@ -632,7 +675,7 @@ __aicore__ inline void LIMatmulMtpC8<LIT>::FixpResToGm(uint64_t s1L0RealCount, u
             static_cast<uint64_t>(BLOCK_CUBE),
         constInfo_.s2BaseSize);
     AscendC::DataCopy(
-        mm1ResGm_[(runInfo.loop % 2) * constInfo_.s1BaseSize * constInfo_.s2BaseSize +
+        mm1ResGm_[(runInfo.loop % constInfo_.scoreBufferCount) * constInfo_.s1BaseSize * constInfo_.s2BaseSize +
                   s1GmOffset * constInfo_.s2BaseSize + s2GmOffset],
         cL0_.template ReinterpretCast<float>()[(l0cBufIdx_ % L0_BUF_NUM) * L0C_BUFFER_OFFSET +
                                                rowIdx * constInfo_.gSize * S2_BASIC_BLOCK_L0],

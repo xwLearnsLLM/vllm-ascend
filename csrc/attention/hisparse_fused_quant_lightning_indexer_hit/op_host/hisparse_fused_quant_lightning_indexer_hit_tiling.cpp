@@ -68,12 +68,12 @@ bool ReadShapes(gert::TilingContext *context, QlihTilingData &data)
         !Matches(shape(QUERY), {t, h, HEAD_DIM}) || !Matches(shape(KEY_SCALE), {n, BLOCK_SIZE, 1}) ||
         !Matches(shape(KEY), {n, BLOCK_SIZE, 1, HEAD_DIM}) || !Matches(shape(RESIDENT_TABLE), {b, resident}) ||
         !Matches(shape(HOT_TABLE), {b, hot}) || !Matches(shape(VALID_ROWS), {1}) ||
-        !Matches(shape(FORWARD), {p, s}) || !Matches(shape(ROW_STATE), {p, 4}) ||
-        !Matches(shape(EVICT_SLOTS), {p, 1024}) || !Matches(shape(EVICT_COUNTS), {p}) ||
+        !Matches(shape(FORWARD), {p, s}) || !Matches(shape(ROW_STATE), {p, STATE_WIDTH}) ||
+        !Matches(shape(EVICT_SLOTS), {p, CANDIDATE_COUNT}) || !Matches(shape(EVICT_COUNTS), {p}) ||
         !Matches(shape(USED_BITMAP), {p, words})) return false;
     // Absent reverse maps reuse the [P,4] row state. A real row is at least 32 slots.
     const bool hasReverse = Matches(shape(SLOT_SRC_POOL), {p, words * 32});
-    if (!hasReverse && !Matches(shape(SLOT_SRC_POOL), {p, 4})) return false;
+    if (!hasReverse && !Matches(shape(SLOT_SRC_POOL), {p, STATE_WIDTH})) return false;
     data.poolEpochs = p > b && Matches(shape(EPOCHS), {p});
     if (!data.poolEpochs && !Matches(shape(EPOCHS), {b})) return false;
     for (size_t i : {QUERY_ENDS, KEY_LENGTHS, FIRST_FILL, POOL_ROWS}) {
@@ -86,8 +86,13 @@ bool ReadShapes(gert::TilingContext *context, QlihTilingData &data)
         return desc && out && desc->GetDataType() == (i == SCORE_KEYS ? ge::DT_UINT16 : ge::DT_INT32) &&
                Matches(out->GetStorageShape(), dims);
     };
-    if (!output(BITMAP_OUT, {p, words}) || !output(SCORE_KEYS, {b, MAX_ROUTES, s}) ||
-        !output(SNAPSHOT, {b, 8}) || !output(TOPK_SRC, {t, 1, TOPK}) ||
+    const auto *attrs = context->GetAttrs();
+    if (!attrs) return false;
+    const auto *routes = attrs->GetAttrPointer<int64_t>(SCORE_ROUTES);
+    if (!routes || *routes < SMALL_ROUTES || *routes > MAX_ROUTES || t > b * *routes) return false;
+    data.scoreRoutes = static_cast<uint32_t>(*routes);
+    if (!output(BITMAP_OUT, {p, words}) || !output(SCORE_KEYS, {b, *routes, s}) ||
+        !output(SNAPSHOT, {b, SNAPSHOT_WIDTH}) || !output(TOPK_SRC, {t, 1, TOPK}) ||
         !output(TOPK_DST, {t, 1, TOPK}) || !output(TOPK_COUNTS, {t}) ||
         !output(MISS_SRC, {b, MAX_PLAN}) || !output(MISS_DST, {b, MAX_PLAN}) ||
         !output(MISS_COUNTS, {b})) return false;
@@ -127,11 +132,6 @@ bool ReadAttrs(gert::TilingContext *context, QlihTilingData &data)
     data.keyStride = static_cast<uint32_t>(*key);
     data.scaleStride = static_cast<uint32_t>(*scale);
     data.weightStride = static_cast<uint32_t>(*weight);
-#ifdef VLLM_HISPARSE_QLIH_ARCH22
-    if (data.sourceCapacity > 32ULL * ARCH22_PAGE_WORDS * data.kvBlockSize) return false;
-    // The arch22 TopK implementation reads packed [T,H] weights.
-    if (data.totalQueryRows > 1 && data.weightStride != data.indexHeads) return false;
-#endif
     return true;
 }
 
@@ -141,7 +141,8 @@ uint64_t Arch22WorkspaceBytes(const QlihTilingData &data)
 {
     const uint64_t rows = data.totalQueryRows;
     const uint64_t batch = data.batchSize;
-    const uint64_t counts = MtpC8Workspace::RouteCountOffset(data.usedCoreNum, data.indexHeads, batch);
+    const uint64_t counts = MtpC8Workspace::RouteCountOffset(data.usedCoreNum, data.indexHeads,
+                                                            batch, data.scoreRoutes);
     return counts + MtpC8Workspace::RouteCountBytes(rows) +
         MtpC8Workspace::METADATA_FIELDS * MtpC8Workspace::MetadataStride(batch) * sizeof(int32_t) +
         batch * MtpC8Workspace::OffloadBitmapStride(data.sourceCapacity, data.kvBlockSize) * sizeof(uint32_t);
@@ -173,9 +174,13 @@ ge::graphStatus TileHit(gert::TilingContext *context)
     const uint32_t cores = std::min<uint32_t>(platform.GetCoreNumAic(), platform.GetCoreNumAiv() / 2U);
     if (cores == 0U) return ge::GRAPH_FAILED;
     data->usedCoreNum = cores;
-    // Only split TopK fragments use private GM. Full scores are caller-owned.
+    // Only split TopK fragments use private GM. A flattened schedule may
+    // cross request boundaries, so reserve one slot for each fragment.
+    const uint32_t slots = cores <= A5_GLOBAL_MAX_CORES
+        ? A5_GLOBAL_SLOT_MULTIPLIER * cores : cores;
     workspace[0] = platform.GetLibApiWorkSpaceSize() +
-        static_cast<uint64_t>(cores) * MAX_ROUTES * TOPK * (sizeof(uint16_t) + sizeof(uint32_t));
+        static_cast<uint64_t>(slots) * SMALL_ROUTES * TOPK *
+        (sizeof(uint16_t) + sizeof(uint32_t));
     context->SetBlockDim(platform.CalcTschBlockDim(cores * 2U, cores, cores * 2U));
     context->SetScheduleMode(1);
     // 256 KiB UB minus 32 KiB SIMT DCache and 8 KiB runtime storage.

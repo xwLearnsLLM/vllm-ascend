@@ -4,7 +4,7 @@
 #define VLLM_HISPARSE_QLIH_QLI_V2_SCORE_VF_H
 
 #include "kernel_operator.h"
-#include "qli_v2_contract.h"
+#include "../qli_v2_contract.h"
 
 namespace qlih {
 
@@ -108,13 +108,13 @@ __simd_callee__ inline void StoreWeightedRow(
     AscendC::MicroAPI::StoreAlign<uint16_t>(output, sortable, all16);
 }
 
-// Each AIV owns at most two causal rows. MTP3/H32 consumes both in one
-// head traversal, reusing the broadcast lane and the two key-scale vectors.
+// Each AIV owns at most two causal rows. Two rows share one head traversal;
+// a single row accumulates even and odd heads independently.
 template <bool TwoRows>
-__simd_vf__ inline void WeightedScoreSequentialHeads(
+__simd_vf__ inline void WeightedScoreHeads(
     __ubuf__ uint16_t *output, __ubuf__ float *qk,
     uint32_t secondBankStride, __ubuf__ float *weights,
-    uint32_t heads, __ubuf__ float *keyScale, uint32_t rowPitch)
+    uint32_t heads, __ubuf__ float *keyScale, uint32_t outputPitch)
 {
     auto all32 = AscendC::MicroAPI::CreateMask<float, AscendC::MicroAPI::MaskPattern::ALL>();
     auto all16 = AscendC::MicroAPI::CreateMask<uint16_t, AscendC::MicroAPI::MaskPattern::ALL>();
@@ -123,15 +123,13 @@ __simd_vf__ inline void WeightedScoreSequentialHeads(
     AscendC::MicroAPI::LoadAlign<float>(weights0, weights);
     AscendC::MicroAPI::Duplicate(left0, 0.0F, all32);
     AscendC::MicroAPI::Duplicate(right0, 0.0F, all32);
+    AscendC::MicroAPI::Duplicate(left1, 0.0F, all32);
+    AscendC::MicroAPI::Duplicate(right1, 0.0F, all32);
     if constexpr (TwoRows) {
-        AscendC::MicroAPI::Duplicate(left1, 0.0F, all32);
-        AscendC::MicroAPI::Duplicate(right1, 0.0F, all32);
-    }
-    for (uint16_t head = 0; head < static_cast<uint16_t>(heads); ++head) {
-        AscendC::MicroAPI::RegTensor<uint32_t> lane;
-        AscendC::MicroAPI::Duplicate(lane, static_cast<uint32_t>(head));
-        auto headQk = qk + head * VECTOR_U16_LANES;
-        if constexpr (TwoRows) {
+        for (uint16_t head = 0; head < static_cast<uint16_t>(heads); ++head) {
+            AscendC::MicroAPI::RegTensor<uint32_t> lane;
+            AscendC::MicroAPI::Duplicate(lane, static_cast<uint32_t>(head));
+            auto headQk = qk + head * VECTOR_U16_LANES;
             using namespace AscendC::MicroAPI;
             auto second = headQk + heads * VECTOR_U16_LANES;
             RegTensor<float> a, b, c, d, w0, w1;
@@ -149,9 +147,21 @@ __simd_vf__ inline void WeightedScoreSequentialHeads(
             MulAddDst(right0, b, w0, all32);
             MulAddDst(left1, c, w1, all32);
             MulAddDst(right1, d, w1, all32);
-        } else {
-            AccumulateHead(left0, right0, weights0, lane, headQk, secondBankStride, all32);
         }
+    } else {
+        // Match LIM's single-row C8 unroll2: independent even/odd
+        // accumulators shorten the dependent multiply-add chain.
+        for (uint16_t head = 0; head < static_cast<uint16_t>(heads); head += 2U) {
+            AscendC::MicroAPI::RegTensor<uint32_t> lane;
+            AscendC::MicroAPI::Duplicate(lane, static_cast<uint32_t>(head));
+            auto headQk = qk + head * VECTOR_U16_LANES;
+            AccumulateHead(left0, right0, weights0, lane, headQk, secondBankStride, all32);
+            AscendC::MicroAPI::Duplicate(lane, static_cast<uint32_t>(head + 1U));
+            AccumulateHead(left1, right1, weights0, lane, headQk + VECTOR_U16_LANES,
+                secondBankStride, all32);
+        }
+        AscendC::MicroAPI::Add(left0, left0, left1, all32);
+        AscendC::MicroAPI::Add(right0, right0, right1, all32);
     }
     AscendC::MicroAPI::RegTensor<float> leftScale, rightScale;
     AscendC::MicroAPI::LoadAlign<float>(leftScale, keyScale);
@@ -160,7 +170,7 @@ __simd_vf__ inline void WeightedScoreSequentialHeads(
     InitBf16SortConstants(constants, all16);
     StoreWeightedRow(output, left0, right0, leftScale, rightScale, constants, all32, all16);
     if constexpr (TwoRows) {
-        StoreWeightedRow(output + rowPitch, left1, right1,
+        StoreWeightedRow(output + outputPitch, left1, right1,
             leftScale, rightScale, constants, all32, all16);
     }
 }

@@ -179,7 +179,8 @@ __aicore__ inline void LIMtpC8Preload<LIT>::InitTilingData(const QlihTilingData 
     constInfo.batchSize = tilingData->batchSize;
     constInfo.qHeadNum = constInfo.gSize = tilingData->indexHeads;
     constInfo.kSeqSize = tilingData->sourceCapacity;
-    constInfo.qSeqSize = QlihArch22Config::MAX_ROUTES;
+    constInfo.qSeqSize = tilingData->scoreRoutes;
+    constInfo.scoreBufferCount = MtpC8Workspace::ScoreBufferCount(tilingData->scoreRoutes);
     constInfo.attenMaskFlag = false;
     constInfo.kCacheBlockSize = QlihArch22Config::CACHE_BLOCK_SIZE;
     constInfo.keyBlockStride = tilingData->keyStride;
@@ -452,8 +453,9 @@ __aicore__ inline void LIMtpC8Preload<LIT>::Init(__gm__ uint8_t *query, __gm__ u
     // vec1ResGm(存LD中间结果)|vec1ParamGm(存LD参数)
     uint64_t offset = 0;
 
-    // mm1开DoubleBuffer: 两段mma后已是[s1,s2] fp32最终分, 每核 s1BaseSize 行
-    uint64_t singleCoreMm1ResSize = WS_DOUBLE * constInfo.s1BaseSize * constInfo.s2BaseSize * sizeof(MM1_OUT_T);
+    // Score ring capacity is shared with the host workspace calculation.
+    uint64_t singleCoreMm1ResSize = constInfo.scoreBufferCount *
+        constInfo.s1BaseSize * constInfo.s2BaseSize * sizeof(MM1_OUT_T);
     mm1ResGm.SetGlobalBuffer((__gm__ MM1_OUT_T *)(workspace + offset + aiCoreIdx * singleCoreMm1ResSize));
     offset += GetBlockNum() * singleCoreMm1ResSize;
 
@@ -671,8 +673,9 @@ __aicore__ inline void LIMtpC8Preload<LIT>::ProcessMain()
 
     if ASCEND_IS_AIV {
         vectorService.AllocEventID();
-        CrossCoreSetFlag<LIMtpC8Common::ConstInfo::FIA_SYNC_MODE2, PIPE_MTE2>(constInfo.syncV1C1);
-        CrossCoreSetFlag<LIMtpC8Common::ConstInfo::FIA_SYNC_MODE2, PIPE_MTE2>(constInfo.syncV1C1);
+        for (uint32_t slot = 0; slot < constInfo.scoreBufferCount; ++slot) {
+            CrossCoreSetFlag<LIMtpC8Common::ConstInfo::FIA_SYNC_MODE2, PIPE_MTE2>(constInfo.syncV1C1);
+        }
     } else {
         matmulService.AllocEventID();
         // 预置两份 ws 释放信号, 使第一个 gS1 块的 vec0 折叠无需等待 (c8 同款)
@@ -712,8 +715,9 @@ __aicore__ inline void LIMtpC8Preload<LIT>::ProcessMain()
         CrossCoreWaitFlag(constInfo.syncC1V0);
     } else {
         matmulService.FreeEventID();
-        CrossCoreWaitFlag(constInfo.syncV1C1);
-        CrossCoreWaitFlag(constInfo.syncV1C1);
+        for (uint32_t slot = 0; slot < constInfo.scoreBufferCount; ++slot) {
+            CrossCoreWaitFlag(constInfo.syncV1C1);
+        }
     }
 }
 

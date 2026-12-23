@@ -12,7 +12,7 @@ constexpr uint32_t TOPK = qlih::TOPK;
 constexpr uint32_t CACHE_BLOCK_SIZE = qlih::BLOCK_SIZE;
 constexpr uint32_t MIN_CONTIGUOUS_KV_BLOCK_SIZE = 64U;
 constexpr uint32_t MAX_ROUTES = qlih::MAX_ROUTES;
-constexpr uint32_t MAX_CACHE_TOKENS = 32640U;
+constexpr uint32_t MAX_CACHE_TOKENS = qlih::MAX_HOT_TOKENS;
 
 constexpr int32_t REQUEST_STATE_NON_OFFLOAD = -3;
 constexpr int32_t REQUEST_STATE_FIRST_DECODE = -2;

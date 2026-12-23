@@ -918,8 +918,9 @@ def test_mtp3_reuse_masks_stale_rows_when_draft_bucket_is_larger():
         assert compact[1, 0] == 19
 
 
-@pytest.mark.parametrize("dtype,step", [(torch.float8_e4m3fn, 1), (torch.float8_e4m3fn, 2), (torch.int8, 1)])
-def test_lim_preserves_row_strided_weight_view_only_on_a5(dtype, step):
+@pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.int8])
+@pytest.mark.parametrize("step", [1, 2])
+def test_lim_preserves_row_strided_weight_view(dtype, step):
     ops = _make_ops()
     cache, leader = _make_handles()
     stub = ops._native = _KernelStub()
@@ -927,7 +928,7 @@ def test_lim_preserves_row_strided_weight_view_only_on_a5(dtype, step):
     _call_lim(ops, cache, leader, weights=weights, key_dtype=dtype)
     actual = stub.lim["index_weights"]
     torch.testing.assert_close(actual, weights)
-    if dtype == torch.float8_e4m3fn and step == 1:
+    if step == 1:
         assert actual.data_ptr() == weights.data_ptr() and actual.stride() == weights.stride()
     else:
         assert actual.is_contiguous()

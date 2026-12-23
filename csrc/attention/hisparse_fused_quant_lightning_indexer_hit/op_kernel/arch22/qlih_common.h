@@ -111,6 +111,7 @@ struct ConstInfo {
     uint32_t mBaseSize = 1ULL;
     uint32_t s1BaseSize = 1ULL;
     uint32_t s2BaseSize = 1ULL;
+    uint32_t scoreBufferCount = 2U;
 
     uint64_t batchSize = 0ULL;
     uint64_t gSize = 0ULL;

@@ -146,6 +146,7 @@ private:
     uint32_t maxBlockNumPerBatch_ = 0;
     uint32_t blockSize_ = 0;
     uint32_t scaleBlockStride_ = 0;
+    uint32_t weightStride_ = 0;
 
     // para for LD
     uint32_t mrgListNum_ = 4;
@@ -156,6 +157,7 @@ private:
 
     struct LIMtpC8Common::ConstInfo constInfo_;
     uint32_t cacheSlotsSize_ = 0;
+    uint32_t scoreRoutes_ = 0;
     uint32_t batchSize_ = 0;
     static constexpr uint32_t BITMAP_WINDOW_WORDS = MtpC8Workspace::OFFLOAD_BITMAP_WINDOW_WORDS;
     uint32_t bitmapStride_ = 0;
@@ -277,6 +279,7 @@ __aicore__ inline void LIVectorMtpC8<LIT>::InitParams(const struct LIMtpC8Common
                           ? 1U
                           : BASE_TOPK / static_cast<uint32_t>(s2BaseSize_);
     cacheSlotsSize_ = tilingData->sourceCapacity;
+    scoreRoutes_ = tilingData->scoreRoutes;
     bitmapStride_ = MtpC8Workspace::OffloadBitmapStride(cacheSlotsSize_, tilingData->kvBlockSize);
     kvBlockShift_ = 63U - AscendC::ScalarCountLeadingZero(static_cast<uint64_t>(tilingData->kvBlockSize));
 
@@ -287,6 +290,7 @@ __aicore__ inline void LIVectorMtpC8<LIT>::InitParams(const struct LIMtpC8Common
     maxBlockNumPerBatch_ = constInfo.maxBlockNumPerBatch;
     blockSize_ = constInfo.kCacheBlockSize;
     scaleBlockStride_ = tilingData->scaleStride;
+    weightStride_ = tilingData->weightStride;
 
     blockId_ = GetBlockIdx();
 }
@@ -939,7 +943,18 @@ __aicore__ inline void LIVectorMtpC8<LIT>::ProcessVec0(const LIMtpC8Common::RunI
     AscendC::DataCopyPadExtParams<half> padParams{false, 0, 0, 0};
     AscendC::DataCopyPadExtParams<bfloat16_t> padTParams{false, 0, 0, 0};
     AscendC::DataCopyPad(scaleHalfUb, queryScaleGm_[foldGmOffset], copyInParams, padParams);
-    AscendC::DataCopyPad(weightBf16Ub, weightsGm[foldGmOffset], copyInParams, padTParams);
+    if (weightStride_ == constInfo_.qHeadNum) {
+        AscendC::DataCopyPad(weightBf16Ub, weightsGm[foldGmOffset], copyInParams, padTParams);
+    } else {
+        const uint32_t heads = constInfo_.qHeadNum;
+        const uint64_t firstRow = foldGmOffset / heads;
+        const uint32_t rows = foldNum / heads;
+        AscendC::DataCopyExtParams rowCopy{1, heads * static_cast<uint32_t>(sizeof(bfloat16_t)), 0, 0, 0};
+        for (uint32_t r = 0; r < rows; ++r) {
+            AscendC::DataCopyPad(weightBf16Ub[r * heads], weightsGm[(firstRow + r) * weightStride_],
+                                 rowCopy, padTParams);
+        }
+    }
     SetWaitFlag<HardEvent::MTE2_V>(HardEvent::MTE2_V);
 
     AscendC::Cast(scaleFloatUb, scaleHalfUb, RoundMode::CAST_NONE, foldNum);
@@ -1010,6 +1025,75 @@ __aicore__ inline void PublishQlihScoreKeys(const GlobalTensor<uint16_t> &dst,
     SetWaitFlag<HardEvent::MTE3_V>(HardEvent::MTE3_V);
 }
 
+// Keep every candidate that can match the current local Kth score. Work on
+// the exact sort keys and packed payloads (including long-source tags).
+// The original score row and payload remain available for the dense path.
+__aicore__ inline bool MergeFilteredLocalTopk(LocalTensor<float> top,
+    LocalTensor<float> scores, LocalTensor<uint32_t> payload,
+    LocalTensor<float> sorted, LocalTensor<float> work, uint32_t count)
+{
+    constexpr uint32_t compareTile = 512U;
+    constexpr uint32_t candidateLimit = BASE_TOPK / 2U;
+    constexpr uint32_t alignment = 32U / sizeof(float);
+    if (count != BASE_TOPK) return false;
+    SetWaitFlag<HardEvent::V_S>(HardEvent::V_S);
+    const float threshold = top.GetValue(2U * (BASE_TOPK - 1U));
+    if (!(threshold > -__builtin_inff())) return false;
+
+    auto values = work;
+    auto indices = work[BASE_TOPK].ReinterpretCast<uint32_t>();
+    auto mask = work[2U * BASE_TOPK].ReinterpretCast<uint8_t>();
+    GatherMaskParams params;
+    params.repeatTimes = 1;
+    params.src0BlockStride = 1;
+    params.src0RepeatStride = 8;
+    params.src1RepeatStride = 1;
+    uint32_t stored = 0;
+    for (uint32_t offset = 0; offset < count; offset += compareTile) {
+        // Invert LT to retain equal scores as well as unordered values,
+        // so the existing Sort/MrgSort tie ordering remains authoritative.
+        const uint32_t n = Min(compareTile, count - offset);
+        CompareScalar(mask, scores[offset], threshold, CMPMODE::LT, n);
+        PipeBarrier<PIPE_V>();
+        Not(mask.ReinterpretCast<uint16_t>(), mask.ReinterpretCast<uint16_t>(), n / 16U);
+        PipeBarrier<PIPE_V>();
+        uint64_t selected = 0;
+        GatherMask(values[stored], scores[offset], mask.ReinterpretCast<uint32_t>(), true, n, params, selected);
+        PipeBarrier<PIPE_V>();
+        const uint32_t valid = static_cast<uint32_t>(selected);
+        const uint32_t aligned = LIMtpC8Common::Align(valid, alignment);
+        if (stored + aligned > candidateLimit || (!offset && valid == n)) return false;
+        if (!valid) continue;
+        GatherMask(indices[stored], payload[offset], mask.ReinterpretCast<uint32_t>(), true, n, params, selected);
+        PipeBarrier<PIPE_V>();
+        if (valid != aligned) {
+            SetWaitFlag<HardEvent::V_S>(HardEvent::V_S);
+            for (uint32_t i = valid; i < aligned; ++i) {
+                values.SetValue(stored + i, -__builtin_inff());
+                indices.SetValue(stored + i, UINT32_MAX);
+            }
+            SetWaitFlag<HardEvent::S_V>(HardEvent::S_V);
+        }
+        stored += aligned;
+    }
+    if (!stored) return true;
+
+    uint32_t sortCount = 128U;
+    while (sortCount < stored) sortCount *= 2U;
+    if (sortCount > stored) {
+        Duplicate(values[stored], -__builtin_inff(), sortCount - stored);
+        Duplicate(indices[stored], UINT32_MAX, sortCount - stored);
+        PipeBarrier<PIPE_V>();
+    }
+    // The mask is dead here; the entire second half of work is available
+    // to Sort. Afterward the merged output can reuse the whole workspace.
+    auto sortWork = work[2U * BASE_TOPK];
+    Sort<float, true>(sorted, values, indices, sortWork, sortCount / 32U);
+    PipeBarrier<PIPE_V>();
+    LIMtpC8ServiceVec::SparseTopK(top, sorted, work, BASE_TOPK, sortCount);
+    return true;
+}
+
 template <typename LIT>
 __aicore__ inline void LIVectorMtpC8<LIT>::ProcessVec(const LIMtpC8Common::RunInfo &info)
 {
@@ -1017,8 +1101,8 @@ __aicore__ inline void LIVectorMtpC8<LIT>::ProcessVec(const LIMtpC8Common::RunIn
     int32_t cuBaseS2Idx = info.s2Idx * s2BaseSize_;
 
     // C8 两段mma后 mm1Res 已是最终 fp32 分数行 [s1, s2], 每核 [s1BaseSize, s2BaseSize]
-    // 偶数循环 -> 0  奇数循环 -> s1BaseSize*s2BaseSize
-    int64_t mmGmOffset = (info.loop % 2) * (s1BaseSize_ * s2BaseSize_);
+    // Keep the Score ring independent of the folded-weight double buffer.
+    int64_t mmGmOffset = (info.loop % constInfo_.scoreBufferCount) * (s1BaseSize_ * s2BaseSize_);
 
     PipeBarrier<PIPE_V>();
     // cuS1BeginIdxPerAiv: 每个AIV的S1起始偏移
@@ -1028,6 +1112,15 @@ __aicore__ inline void LIVectorMtpC8<LIT>::ProcessVec(const LIMtpC8Common::RunIn
     // cuS1ProcNumPerAiv: 每个AIv的S1计算量
     int32_t cuS1ProcNumPerAiv = blockId_ % 2 == 0 ? CeilDiv(cuS1ProcNum, 2) : (cuS1ProcNum / 2);
     cuS1BeginIdxPerAiv += (blockId_ % 2) * CeilDiv(cuS1ProcNum, 2);
+
+    // ConsumeScores still performs both cross-core handshakes. An AIV with
+    // no TND rows need not read KeyScale, construct payloads or sort scores.
+    if constexpr (LAYOUT_T == LI_LAYOUT::TND) {
+        if (cuS1ProcNumPerAiv == 0) {
+            if (info.isLastS2InnerLoop) blockS2StartIdx_ = 0;
+            return;
+        }
+    }
 
     // 基本块基地址偏移奇数核加一个S1地址偏移
     mmGmOffset += (blockId_ % 2) * CeilDiv(cuS1ProcNum, 2) * s2BaseSize_;
@@ -1047,6 +1140,7 @@ __aicore__ inline void LIVectorMtpC8<LIT>::ProcessVec(const LIMtpC8Common::RunIn
                               : s2BaseSize_;
     LocalTensor<int32_t> payloadLocal = payloadBuf_.Get<int32_t>();
     const int32_t requestState = requestStateGm.GetValue(info.bIdx);
+    const bool resident = requestState == QlihArch22Config::REQUEST_STATE_NON_OFFLOAD;
     const bool contiguousCache = UsesContiguousCache(requestState);
     const bool packedSlots = contiguousCache || UsesMixedCache(requestState);
     const int32_t offloadStart = contiguousCache ? offloadStartsGm.GetValue(info.bIdx) : 0;
@@ -1082,7 +1176,11 @@ __aicore__ inline void LIVectorMtpC8<LIT>::ProcessVec(const LIMtpC8Common::RunIn
             int32_t cuS2LenVecAlign = CeilDiv(cuS2Len, s2BaseSize_) * s2BaseSize_;
             const uint32_t scoreBufferIndex =
                 static_cast<uint32_t>(innerS1Idx) & 1U;
-            LocalTensor<float> reduceOutInner =
+            // A small-MTP route can publish its raw score before modifying the
+            // TopK input. Wide requests retain their existing scratch layout.
+            const bool inPlace = resident || info.actS1Size <= qlih::SMALL_ROUTES;
+            LocalTensor<float> sortScoreUb = reduceOutBuff;
+            LocalTensor<float> reduceOutInner = inPlace ? sortScoreUb :
                 reduceOutBuff[s2BaseSize_ * (2U + scoreBufferIndex)];
             PipeBarrier<PIPE_V>();
             // C8: cube 已完成反量化+头归约, mm1ResGm 存本 chunk 的最终 fp32 分数行
@@ -1100,15 +1198,34 @@ __aicore__ inline void LIVectorMtpC8<LIT>::ProcessVec(const LIMtpC8Common::RunIn
 
             bool isS2End = cuBaseS2Idx + s2BaseSize_ >= cuRealAcSeq;
 
-            // Materialize the TopK input before publishing the immutable raw
-            // score.  The following sort uses this disjoint first block while
-            // MTE3 drains one of the two raw-score blocks.
-            LocalTensor<float> sortScoreUb = reduceOutBuff;
-            PipeBarrier<PIPE_V>();
-            Duplicate(sortScoreUb.template ReinterpretCast<int32_t>(), LIMtpC8ServiceVec::NEG_INF, cuS2LenVecAlign);
-            PipeBarrier<PIPE_V>();
-            Adds(sortScoreUb, reduceOutInner, 0.0f, cuS2Len);
-            PipeBarrier<PIPE_V>();
+            LocalTensor<float> tmpSortBuf = outQueue_.AllocTensor<float>();
+            // Publish the raw score before normalization, padding or source
+            // tagging. PublishQlihScoreKeys waits for its DMA before returning.
+            if (inPlace && !resident && static_cast<uint32_t>(cuS1Idx) < scoreRoutes_) {
+                const uint64_t row = static_cast<uint64_t>(info.bIdx) * scoreRoutes_ + cuS1Idx;
+                PublishQlihScoreKeys(scoreKeysGm_[row * cacheSlotsSize_ + cuBaseS2Idx],
+                                     reduceOutInner, tmpSortBuf, static_cast<uint32_t>(cuS2Len));
+            }
+            if (inPlace) {
+                // Match the previous offload Adds(x, 0) even for signed zero.
+                if (!resident) {
+                    Adds(sortScoreUb, sortScoreUb, 0.0f, cuS2Len);
+                    PipeBarrier<PIPE_V>();
+                }
+                // Only causal padding needs initialization; the valid prefix
+                // was already produced in place by Mul.
+                if (cuS2Len < cuS2LenVecAlign) {
+                    FillTopkSuffix(sortScoreUb.template ReinterpretCast<int32_t>(), cuS2Len,
+                                   LIMtpC8ServiceVec::NEG_INF);
+                }
+            } else {
+                // Keep the raw score separate from the packed TopK input for FE.
+                Duplicate(sortScoreUb.template ReinterpretCast<int32_t>(), LIMtpC8ServiceVec::NEG_INF,
+                          cuS2LenVecAlign);
+                PipeBarrier<PIPE_V>();
+                Adds(sortScoreUb, reduceOutInner, 0.0f, cuS2Len);
+                PipeBarrier<PIPE_V>();
+            }
             // Standard (-3) payloads keep the complete source ID directly.
             // Tagging their float score would overwrite its low bits and can
             // perturb the order of otherwise-close TopK scores.  Packed
@@ -1117,20 +1234,22 @@ __aicore__ inline void LIVectorMtpC8<LIT>::ProcessVec(const LIMtpC8Common::RunIn
                 TagLongIndex(sortScoreUb, cuBaseS2Idx, cuS2Len);
             }
 
-            LocalTensor<float> tmpSortBuf = outQueue_.AllocTensor<float>();
-            // FE indexes [batch, 4, sourceCapacity], even for ragged TND
-            // rows and initial fill. Copy before Sort borrows tmpSortBuf.
-            constexpr uint32_t SCORE_ROUTES = 4U;
-            if (static_cast<uint32_t>(cuS1Idx) < SCORE_ROUTES) {
-                const uint64_t row = static_cast<uint64_t>(info.bIdx) * SCORE_ROUTES + cuS1Idx;
+            if (!inPlace && static_cast<uint32_t>(cuS1Idx) < scoreRoutes_) {
+                const uint64_t row = static_cast<uint64_t>(info.bIdx) * scoreRoutes_ + cuS1Idx;
                 PublishQlihScoreKeys(scoreKeysGm_[row * cacheSlotsSize_ + cuBaseS2Idx],
                                      reduceOutInner, tmpSortBuf, static_cast<uint32_t>(cuS2Len));
             }
-            if (info.actS1Size > 4) {
+            const bool filtered = info.actS1Size <= qlih::SMALL_ROUTES &&
+                sortCacheDepth_ == 1 && info.s2Idx > blockS2StartIdx_ &&
+                MergeFilteredLocalTopk(globalTopkUb_[innerS1Idx * BASE_TOPK * 2],
+                    sortScoreUb, payloadLocal.template ReinterpretCast<uint32_t>(),
+                    SortedBasicBlock_[innerS1Idx * BASE_TOPK * 2], tmpSortBuf,
+                    static_cast<uint32_t>(cuS2LenVecAlign));
+            if (!filtered && info.actS1Size > 4) {
                 // info.actS1Size > 4 则单个vector核内处理的 s1>2，缓存方案无法处理
                 // The in-place SortAll overload consumes [score, source-id].
                 // Q<=4 passes payloadLocal to Sort directly; materialize the
-                // same source IDs in the second half for the Q=5..7 path.
+                // same source IDs in the second half for the wide path.
                 DataCopy(
                     reduceOutBuff[cuS2LenVecAlign]
                         .template ReinterpretCast<int32_t>(),
@@ -1142,7 +1261,7 @@ __aicore__ inline void LIVectorMtpC8<LIT>::ProcessVec(const LIMtpC8Common::RunIn
                 LIMtpC8ServiceVec::MergeSortExistingFirst(
                     globalTopkUb_[innerS1Idx * BASE_TOPK * 2], BASE_TOPK, reduceOutBuff,
                     cuS2LenVecAlign, tmpSortBuf);
-            } else {
+            } else if (!filtered) {
                 int64_t globalTopkUbCacheIdx = (info.s2Idx - blockS2StartIdx_) % sortCacheDepth_;
                 Sort<float, true>(
                     SortedBasicBlock_[innerS1Idx * BASE_TOPK * 2 + globalTopkUbCacheIdx * s2BaseSize_ * 2],

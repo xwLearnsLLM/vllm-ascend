@@ -19,9 +19,13 @@ ge::graphStatus InferHitShape(gert::InferShapeContext *context)
     }
     const int64_t b = table->GetDim(0);
     const int64_t t = query->GetDim(0);
+    const auto *attrs = context->GetAttrs();
+    if (!attrs) return ge::GRAPH_FAILED;
+    const auto *routes = attrs->GetAttrPointer<int64_t>(SCORE_ROUTES);
+    if (!routes || *routes < SMALL_ROUTES || *routes > MAX_ROUTES) return ge::GRAPH_FAILED;
     *context->GetOutputShape(BITMAP_OUT) = *bitmap;
-    *context->GetOutputShape(SCORE_KEYS) = gert::Shape({b, MAX_ROUTES, pool->GetDim(1)});
-    *context->GetOutputShape(SNAPSHOT) = gert::Shape({b, 8});
+    *context->GetOutputShape(SCORE_KEYS) = gert::Shape({b, *routes, pool->GetDim(1)});
+    *context->GetOutputShape(SNAPSHOT) = gert::Shape({b, SNAPSHOT_WIDTH});
     *context->GetOutputShape(TOPK_SRC) = gert::Shape({t, 1, TOPK});
     *context->GetOutputShape(TOPK_DST) = gert::Shape({t, 1, TOPK});
     *context->GetOutputShape(TOPK_COUNTS) = gert::Shape({t});

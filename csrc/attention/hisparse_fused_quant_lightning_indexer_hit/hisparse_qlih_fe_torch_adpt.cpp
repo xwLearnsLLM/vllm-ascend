@@ -34,7 +34,10 @@ inline void check_state(const c10::Device& device, int64_t batch, int64_t pool,
               "used_slot_bitmap must have between 1 and 1024 words per row.");
   check_tensor(used_slot_bitmap, device, {pool, used_slot_bitmap.size(1)}, "used_slot_bitmap");
   check_tensor(snapshot, device, {batch, 8}, "snapshot");
-  check_tensor(score_keys, device, {batch, qlih::MAX_ROUTES, capacity},
+  TORCH_CHECK(score_keys.dim() == 3 && score_keys.size(1) >= qlih::SMALL_ROUTES &&
+                  score_keys.size(1) <= qlih::MAX_ROUTES,
+              "score_keys must have shape [B, R, S] with 4 <= R <= 14.");
+  check_tensor(score_keys, device, {batch, score_keys.size(1), capacity},
                "score_keys", at::ScalarType::UInt16);
   check_tensor(row_state, device, {pool, 4}, "row_state");
   check_tensor(evict_slots, device, {pool, 1024}, "evict_slots");
@@ -64,13 +67,10 @@ void hit(const at::Tensor& index_weights, const at::Tensor& query_dequant_scale,
       topk_dst_slots, topk_miss_counts, miss_src_ids, miss_dst_slots, miss_counts);
   const auto device = query.device();
   const auto batch = index_block_table.size(0);
-#ifndef VLLM_HISPARSE_QLIH_ARCH35
-  TORCH_CHECK(cache_slots_pool.size(1) <= 32LL * qlih::ARCH22_PAGE_WORDS * kv_block_size,
-              "A3 QLIH supports at most 65536 logical KV pages per request.");
-#endif
   check_state(device, batch, cache_slots_pool.size(0), cache_slots_pool.size(1),
               snapshot, score_keys, used_slot_bitmap, row_state, evict_slots, evict_counts);
-  TORCH_CHECK(query.size(0) <= batch * qlih::MAX_ROUTES, "QLIH supports up to four queries per row.");
+  const int64_t score_routes = score_keys.size(1);
+  TORCH_CHECK(query.size(0) <= batch * score_routes, "QLIH query count exceeds score_keys route capacity.");
   // vLLM passes a pool-indexed vector with one extra scratch row. The
   // standalone interface accepts a batch-indexed vector of exactly B entries.
   const auto pool = cache_slots_pool.size(0);
@@ -100,7 +100,7 @@ void hit(const at::Tensor& index_weights, const at::Tensor& query_dequant_scale,
         actual_seq_lengths_query, actual_seq_lengths_key, num_valid_rows, is_first_fill,
         req_pool_entries, cache_slots_pool, req_epochs, row_state, evict_slots,
         evict_counts, used_slot_bitmap, reverse_input, kv_block_size, resident_hot_block_null_value,
-        strides.key, strides.scale, strides.weight,
+        strides.key, strides.scale, strides.weight, score_routes,
         used_slot_bitmap, score_keys, snapshot, topk_src_ids, topk_dst_slots,
         topk_miss_counts, miss_src_ids, miss_dst_slots, miss_counts);
   }

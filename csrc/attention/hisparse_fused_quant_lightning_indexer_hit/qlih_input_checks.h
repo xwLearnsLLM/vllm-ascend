@@ -67,11 +67,12 @@ inline IndexStrides CheckInputs(
   const IndexStrides strides{index_key_cache.stride(0), index_key_dequant_scale.stride(0),
                              index_weights.stride(0)};
 #else
-  TORCH_CHECK(index_weights.is_contiguous(), "A3 index_weights must be contiguous.");
+  TORCH_CHECK(index_weights.stride(1) == 1 && index_weights.stride(0) >= heads,
+              "A3 index_weights may only be strided on the T axis.");
   // A3 accepts singleton views with arbitrary unused outer strides.
   const bool single_block = index_key_cache.size(0) == 1;
   const IndexStrides strides{single_block ? BLOCK_SIZE * HEAD_DIM : index_key_cache.stride(0),
-                             single_block ? BLOCK_SIZE : index_key_dequant_scale.stride(0), heads};
+                             single_block ? BLOCK_SIZE : index_key_dequant_scale.stride(0), index_weights.stride(0)};
 #endif
   constexpr auto kMaxStride = std::numeric_limits<uint32_t>::max();
   TORCH_CHECK(strides.key >= BLOCK_SIZE * HEAD_DIM && strides.key <= kMaxStride &&

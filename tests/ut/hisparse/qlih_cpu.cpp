@@ -9,7 +9,7 @@
 #define __aicore__
 #define __gm__
 #include "hisparse_fused_quant_lightning_indexer_hit/op_kernel/arch22/qlih_workspace.h"
-#include "hisparse_fused_quant_lightning_indexer_hit/op_kernel/qlih_schedule.h"
+#include "hisparse_fused_quant_lightning_indexer_hit/op_kernel/arch35/qlih_schedule.h"
 #define __ubuf__
 #include "hisparse_fused_quant_lightning_indexer_hit/op_kernel/qlih_arch22_plan.h"
 #undef __ubuf__
@@ -47,14 +47,29 @@ static void TestArch22Merge() {
 int main() {
   TestArch22Merge();
   // DMA updates to the final count must never share a line with scalar length reads.
-  for (uint64_t rows : {1, 2, 3, 4, 5, 24}) {
+  for (uint32_t scoreRoutes : {4U, 5U, 14U}) {
     using namespace MtpC8Workspace;
-    const auto counts = RouteCountOffset(24, 32, 1);
-    const auto last = counts + rows * ROUTE_COUNT_STRIDE * sizeof(int32_t) - 1;
-    const auto lengths = counts + RouteCountBytes(rows);
-    assert(last / 128 < lengths / 128);
+    assert(ScoreBufferCount(scoreRoutes) == (scoreRoutes == 4 ? 4U : 2U));
+    const auto counts = RouteCountOffset(24, 32, 1, scoreRoutes);
+    for (uint64_t rows : {1, 2, 3, 4, 5, 24}) {
+      const auto last = counts + rows * ROUTE_COUNT_STRIDE * sizeof(int32_t) - 1;
+      const auto lengths = counts + RouteCountBytes(rows);
+      assert(last / 128 < lengths / 128);
+    }
   }
   namespace fe = hisparse::fe;
+  // Wide masks use bit 4 for route 5, and causally invisible scores
+  // must not make a slot eligible for eviction.
+  const int wideSnapshot[] = {fe::kSteady, 0, 1, 14, 20, 4096, (1 << 14) - 1, 20};
+  const fe::Snapshot wide(wideSnapshot);
+  assert(wide.HasAllScores() && !wide.UseHotKeys());
+  std::vector<uint16_t> wideScores(14 * 32, 100);
+  wideScores[12 * 32] = 7;
+  wideScores[19] = 1;
+  wideScores[13 * 32 + 19] = 50;
+  assert(fe::ReadScore<14>(wideScores.data(), 32, 20, 0) == 7);
+  assert(fe::ReadScore<14>(wideScores.data(), 32, 20, 19) == 50);
+
   QlihTilingData t{};
   t.poolSize = 4;
   t.poolEpochs = 1;

@@ -18,6 +18,7 @@ MISS_CAPACITY = 32768
 INVALID_SLOT = -(1 << 31)
 PACKED_SOURCE_CAPACITY = 1 << 17
 MAX_ROUTES = 4
+HOT_KEY_FLAG = 1 << 4
 
 
 @pytest.fixture(scope="module")
@@ -143,7 +144,10 @@ def _selector(case, cache):
     from vllm_ascend.hisparse.qlih_fe import EvictionStream, QlihFeGroup
 
     dtype = torch.float8_e4m3fn if case["fp8"] else torch.int8
-    worker = EvictionStream(cache.device, cache.size(0) - 1, case["metadata"][2], dtype)
+    worker = EvictionStream(
+        cache.device, cache.size(0) - 1, case["metadata"][2], dtype,
+        score_routes=max(MAX_ROUTES, max(case["q_values"])),
+    )
     worker.epochs[:-1].fill_(1)
     selector = QlihFeGroup(worker, max(BLOCK, max(case["cache_tokens"])))
     # Seed the same identity mapping as cache_seed for synthetic steady rows.
@@ -585,12 +589,16 @@ ROUTE_STATE_CASES = [
     for routes in range(1, MAX_ROUTES + 1)
     for heads in (32, 64)
     for state, label in ((-3, "resident"), (-2, "first-fill"), (-1, "steady"))
+] + [
+    pytest.param(5, 32, -1, id="q5-h32-steady"),
+    pytest.param(14, 64, -1, id="q14-h64-steady"),
 ]
 
 
 @pytest.mark.parametrize(("routes", "heads", "state"), ROUTE_STATE_CASES)
 def test_qlih_route_state_matrix(npu, routes, heads, state):
-    assert_correctness(build_device_case(npu, heads, [routes], [state]))
+    length = 32768 if routes > MAX_ROUTES else 8192
+    assert_correctness(build_device_case(npu, heads, [routes], [state], length))
 
 
 @pytest.mark.parametrize(
@@ -688,8 +696,7 @@ def test_qlih_graph_replay_ignores_inactive_rows(npu, heads):
         _, _, key, key_scale, weights = _quantized_inputs(case)
         case["key_override"] = pad_index_storage(key, 96, 0x7E if case["fp8"] else 127)
         case["key_scale_override"] = pad_index_storage(key_scale, 9, 4)
-        if case["fp8"]:
-            case["weights_override"] = pad_index_storage(weights, 8, 4)
+        case["weights_override"] = pad_index_storage(weights, 8, 4)
     cache = case["cache_seed"].clone()
     outputs = make_outputs(case)
     expected_cache, expected, _ = assert_correctness(case)
@@ -921,7 +928,11 @@ def test_a3_qlih_fe_mtp3_graph_reorder(npu, routes, offload, pad):
                 mode = 4 if first else 5  # REBUILD, STEADY
                 q = routes[b]
                 actual = group.data["actual_key"][b]
-                assert group.snapshot[b].tolist() == [mode, row, row + 1, q, actual, budget, (1 << q) - 1, length]
+                # Steady A3 publishes preaggregated Hot keys for this fixture.
+                flags = (1 << q) - 1
+                if not first:
+                    flags |= HOT_KEY_FLAG
+                assert group.snapshot[b].tolist() == [mode, row, row + 1, q, actual, budget, flags, length]
                 offloaded_keys = keys[b, :q, :length]
                 assert (offloaded_keys != 0xFFFF).all()
                 assert (offloaded_keys.amin(dim=1) < offloaded_keys.amax(dim=1)).all()

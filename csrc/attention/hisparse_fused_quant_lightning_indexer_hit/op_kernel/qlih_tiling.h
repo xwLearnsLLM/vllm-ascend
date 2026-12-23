@@ -2,8 +2,8 @@
 #include <cstdint>
 
 namespace qlih {
-// One bit per logical KV page in the arch22 fill planner's UB.
-constexpr uint32_t ARCH22_PAGE_WORDS = 2048;
+// Cold fill streams one window of the logical KV page bitmap at a time.
+constexpr uint32_t ARCH22_PAGE_WINDOW_WORDS = 2048;
 } // namespace qlih
 
 // Shared layout for the host tiler and AI Core kernel.
@@ -26,4 +26,5 @@ struct QlihTilingData {
     uint32_t bitmapWords;
     uint32_t hasReverse;
     uint32_t poolEpochs;
+    uint32_t scoreRoutes;  // physical [B, R, S] pitch, independent of each request's Q
 };

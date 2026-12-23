@@ -2,6 +2,7 @@
 #define VLLM_QLIH_ARCH22_WORKSPACE_H
 
 #include <cstdint>
+#include "../qli_v2_contract.h"
 
 // 本头同时被 host 侧 (tiling.cpp) 包含以共享 S2_BASE_SIZE 等布局常量——
 // s2 chunk 粒度必须 kernel/host 单一来源, 双份定义曾靠注释同步(易漂移)。
@@ -20,6 +21,12 @@ namespace MtpC8Workspace {
 constexpr uint64_t S2_BASE_SIZE = 2048U;
 constexpr uint64_t S1_BASE_SIZE = 4U;
 constexpr uint64_t DOUBLE_BUFFER = 2U;
+// Larger Score ring, independently of the two folded-weight workspaces.
+constexpr uint32_t SMALL_SCORE_BUFFER_COUNT = 4U;
+__aicore__ inline uint32_t ScoreBufferCount(uint32_t scoreRoutes)
+{
+    return scoreRoutes <= qlih::SMALL_ROUTES ? SMALL_SCORE_BUFFER_COUNT : DOUBLE_BUFFER;
+}
 constexpr uint64_t LD_HEAD_TAIL = 2U;
 constexpr uint64_t VALUE_AND_INDEX = 2U;
 constexpr uint64_t TOPK = 2048U;
@@ -50,23 +57,23 @@ __aicore__ inline uint64_t WeightBufferOffset(uint32_t firstTile, uint64_t headN
     return (firstTile % DOUBLE_BUFFER) * WeightBufferElements(headNum);
 }
 
-__aicore__ inline uint64_t LiWorkspaceBytes(uint64_t blockNum, uint64_t headNum)
+__aicore__ inline uint64_t LiWorkspaceBytes(uint64_t blockNum, uint64_t headNum, uint32_t scoreRoutes)
 {
-    uint64_t bytes = blockNum * DOUBLE_BUFFER * S1_BASE_SIZE * S2_BASE_SIZE * sizeof(float);
+    uint64_t bytes = blockNum * ScoreBufferCount(scoreRoutes) * S1_BASE_SIZE * S2_BASE_SIZE * sizeof(float);
     bytes += blockNum * DOUBLE_BUFFER * WeightBufferElements(headNum) * sizeof(uint16_t);
     bytes += blockNum * S1_BASE_SIZE * LD_HEAD_TAIL * VALUE_AND_INDEX * TOPK * sizeof(float);
     bytes += blockNum * S1_BASE_SIZE * LD_HEAD_TAIL * LD_PARAM_NUM * sizeof(int64_t);
     return bytes;
 }
 
-__aicore__ inline uint64_t HitMapOffset(uint64_t blockNum, uint64_t headNum)
+__aicore__ inline uint64_t HitMapOffset(uint64_t blockNum, uint64_t headNum, uint32_t scoreRoutes)
 {
-    return LiWorkspaceBytes(blockNum, headNum);
+    return LiWorkspaceBytes(blockNum, headNum, scoreRoutes);
 }
 
-__aicore__ inline uint64_t RouteCountOffset(uint64_t blockNum, uint64_t headNum, uint64_t batch)
+__aicore__ inline uint64_t RouteCountOffset(uint64_t blockNum, uint64_t headNum, uint64_t batch, uint32_t scoreRoutes)
 {
-    return HitMapOffset(blockNum, headNum) + batch * HIT_MAP_WORDS * sizeof(int32_t);
+    return HitMapOffset(blockNum, headNum, scoreRoutes) + batch * HIT_MAP_WORDS * sizeof(int32_t);
 }
 
 // Scalar loads of offload lengths can cache the last route count before

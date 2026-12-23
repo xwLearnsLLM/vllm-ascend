@@ -11,15 +11,18 @@
 
 namespace hisparse::fe {
 
+constexpr int kTopK = 2048;
 constexpr int kPlan = 32768;
 constexpr int kCandidates = 1024;
 constexpr int kWindow = 4096;
 constexpr int kSamples = 256;
-constexpr int kRoutes = 4;
-constexpr int kHotKeyFlag = 1 << 4;
+constexpr int kSmallRoutes = 4;
+constexpr int kRoutes = 14;
+constexpr int kHotKeyFlag = 1 << kSmallRoutes;
 constexpr int kHotKeyOffset = 24576;  // int32 words in a request's destination plan
 constexpr int kHotKeyLimit = 16384;   // uint16 keys, indexed by local slot
-static_assert(kHotKeyOffset >= kRoutes * 2048);
+static_assert(kHotKeyOffset >= kSmallRoutes * kTopK);
+static_assert(kPlan >= kRoutes * kTopK);
 static_assert((kPlan - kHotKeyOffset) * sizeof(int32_t) == kHotKeyLimit * sizeof(uint16_t));
 constexpr int kSnapshotWidth = 8;
 constexpr int kStateWidth = 4;
@@ -46,6 +49,7 @@ struct Batch {
     int32_t *state;
     int32_t *candidates;
     int32_t *candidateCounts;
+    int scoreRoutes = kSmallRoutes;
 };
 
 struct Snapshot {
@@ -56,10 +60,15 @@ struct Snapshot {
     {}
 
     bool Reset() const { return mode == kClear || mode == kFill || mode == kRebuild; }
-    bool HasAllScores() const { return (mask & ~kHotKeyFlag) == (1 << q) - 1; }
+    // Bit 4 is a suffix flag only on the original 1..4 route path. Wide
+    // plans need that bit for route 5 and can use all 32768 destinations.
+    bool HasAllScores() const
+    {
+        return (q <= kSmallRoutes ? mask & ~kHotKeyFlag : mask) == (1 << q) - 1;
+    }
     bool UseHotKeys() const
     {
-        return mode == kSteady && capacity <= kHotKeyLimit &&
+        return q <= kSmallRoutes && mode == kSteady && capacity <= kHotKeyLimit &&
                (mask & kHotKeyFlag) && HasAllScores();
     }
 };
@@ -158,7 +167,8 @@ inline bool ValidReplacements(const Snapshot &s, const Row &r)
 
 inline bool ValidPlan(const Snapshot &s, const Row &r, const Batch &batch)
 {
-    if (s.epoch < 0 || s.q < 1 || s.q > kRoutes || s.length < s.q || s.length > batch.pitch ||
+    if (s.epoch < 0 || s.q < 1 || s.q > kRoutes || s.q > batch.scoreRoutes ||
+        s.length < s.q || s.length > batch.pitch ||
         s.capacity < 0 || s.capacity > batch.depth || s.offloaded < 0 || s.offloaded > s.length ||
         r.count < 0 || r.count > s.capacity) {
         return false;
@@ -181,7 +191,7 @@ inline bool ValidPlan(const Snapshot &s, const Row &r, const Batch &batch)
             return s.offloaded >= s.capacity && ValidFill(s, r);
         case kSteady:
             // Check sparse mappings only after the read-only window scan.
-            return s.offloaded >= s.capacity && r.state[2] == s.capacity && r.count <= s.q * 2048;
+            return s.offloaded >= s.capacity && r.state[2] == s.capacity && r.count <= s.q * kTopK;
         default:
             return false;
     }
@@ -253,7 +263,7 @@ template<int Q>
 inline uint16_t ReadScore(const uint16_t *scores, int pitch, int length, int src)
 {
     // Last route sees every source in [0, A). Earlier routes must not use
-    // scores left in the causal tail or an inactive fourth route.
+    // scores left in the causal tail or an inactive route.
     if constexpr (Q == 1) {
         return scores[src];
     }
@@ -263,8 +273,16 @@ inline uint16_t ReadScore(const uint16_t *scores, int pitch, int length, int src
             return first;
         } else if constexpr (Q == 3) {
             return std::min(first, scores[2 * pitch + src]);
-        } else {
+        } else if constexpr (Q == 4) {
             return std::min(first, std::min(scores[2 * pitch + src], scores[3 * pitch + src]));
+        } else {
+            // Independent partial minima avoid a 14-deep dependency chain.
+            uint16_t even = scores[2 * pitch + src], odd = scores[3 * pitch + src];
+            for (int lane = 4; lane < Q; lane += 2) {
+                even = std::min(even, scores[lane * pitch + src]);
+                if (lane + 1 < Q) odd = std::min(odd, scores[(lane + 1) * pitch + src]);
+            }
+            return std::min(first, std::min(even, odd));
         }
     }
     uint16_t key = scores[(Q - 1) * pitch + src];
@@ -385,12 +403,23 @@ inline int Select(const Snapshot &s, const Row &r, Window &window, const Batch &
         // are protected, so the selected slots still refer to the same sources.
         return FilterHot(window, reinterpret_cast<const uint16_t *>(r.dst + kHotKeyOffset), out);
     }
-    const auto *scores = batch.scores + b * kRoutes * batch.pitch;
+    const auto *scores = batch.scores + b * batch.scoreRoutes * batch.pitch;
     switch (s.q) {
         case 1: return Filter<1>(window, r, scores, batch, s.length, out);
         case 2: return Filter<2>(window, r, scores, batch, s.length, out);
         case 3: return Filter<3>(window, r, scores, batch, s.length, out);
-        default: return Filter<4>(window, r, scores, batch, s.length, out);
+        case 4: return Filter<4>(window, r, scores, batch, s.length, out);
+        case 5: return Filter<5>(window, r, scores, batch, s.length, out);
+        case 6: return Filter<6>(window, r, scores, batch, s.length, out);
+        case 7: return Filter<7>(window, r, scores, batch, s.length, out);
+        case 8: return Filter<8>(window, r, scores, batch, s.length, out);
+        case 9: return Filter<9>(window, r, scores, batch, s.length, out);
+        case 10: return Filter<10>(window, r, scores, batch, s.length, out);
+        case 11: return Filter<11>(window, r, scores, batch, s.length, out);
+        case 12: return Filter<12>(window, r, scores, batch, s.length, out);
+        case 13: return Filter<13>(window, r, scores, batch, s.length, out);
+        case 14: return Filter<14>(window, r, scores, batch, s.length, out);
+        default: return 0;
     }
 }
 

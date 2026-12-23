@@ -4,7 +4,7 @@
 #define VLLM_HISPARSE_QLIH_QLI_V2_TOPK_VF_H
 
 #include "kernel_operator.h"
-#include "qli_v2_contract.h"
+#include "../qli_v2_contract.h"
 #include "qli_v2_sync.h"
 
 namespace qlih {

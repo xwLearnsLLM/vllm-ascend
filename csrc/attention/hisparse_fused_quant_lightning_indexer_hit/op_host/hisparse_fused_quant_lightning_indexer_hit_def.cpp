@@ -9,9 +9,10 @@ public:
     {
         const std::vector<ge::Format> denseFormat = {ge::FORMAT_ND};
         const std::vector<ge::DataType> ints = {ge::DT_INT32};
-#ifdef VLLM_HISPARSE_QLIH_ARCH22
+        // Both kernels address the original weight rows using weight_stride.
         this->Input("index_weights").ParamType(REQUIRED)
-            .DataType({ge::DT_BF16}).Format(denseFormat).AutoContiguous();
+            .DataType({ge::DT_BF16}).Format(denseFormat).IgnoreContiguous();
+#ifdef VLLM_HISPARSE_QLIH_ARCH22
         this->Input("query_dequant_scale").ParamType(REQUIRED).DataType({ge::DT_FLOAT16}).Format(denseFormat);
         this->Input("query").ParamType(REQUIRED).DataType({ge::DT_INT8}).Format(denseFormat);
         this->Input("index_key_dequant_scale").ParamType(REQUIRED)
@@ -19,8 +20,6 @@ public:
         this->Input("index_key_cache").ParamType(REQUIRED)
             .DataType({ge::DT_INT8}).Format(denseFormat).IgnoreContiguous();
 #else
-        this->Input("index_weights").ParamType(REQUIRED)
-            .DataType({ge::DT_BF16}).Format(denseFormat).IgnoreContiguous();
         this->Input("query_dequant_scale").ParamType(REQUIRED).DataType({ge::DT_FLOAT}).Format(denseFormat);
         this->Input("query").ParamType(REQUIRED).DataType({ge::DT_FLOAT8_E4M3FN}).Format(denseFormat);
         this->Input("index_key_dequant_scale").ParamType(REQUIRED)
@@ -48,6 +47,7 @@ public:
         this->Attr("key_stride").AttrType(REQUIRED).Int();
         this->Attr("scale_stride").AttrType(REQUIRED).Int();
         this->Attr("weight_stride").AttrType(REQUIRED).Int();
+        this->Attr("score_routes").AttrType(REQUIRED).Int();
         this->Output("used_slot_bitmap_out").ParamType(REQUIRED).DataType(ints).Format(denseFormat);
         this->Output("score_keys").ParamType(REQUIRED).DataType({ge::DT_UINT16}).Format(denseFormat);
         this->Output("snapshot").ParamType(REQUIRED).DataType(ints).Format(denseFormat);

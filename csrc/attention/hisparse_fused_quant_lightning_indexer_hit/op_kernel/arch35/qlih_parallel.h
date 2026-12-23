@@ -1,5 +1,5 @@
 #pragma once
-#include "qli_v2_contract.h"
+#include "../qli_v2_contract.h"
 #ifndef QLIH_HOST_TEST
 #include "qli_v2_sync.h"
 #include "simt_api/device_atomic_functions.h"
@@ -9,8 +9,8 @@ namespace qlih {
 constexpr int LANES = 512;
 constexpr int WARP = 32;
 constexpr int WARPS = LANES / WARP;
-constexpr int CAP = TOPK * MAX_ROUTES;
-constexpr int PLAN = 32768;
+constexpr int CAP = TOPK * SMALL_ROUTES;
+constexpr int PLAN = PLAN_CAPACITY;
 constexpr int BIT_WORDS = PLAN / 32;
 constexpr int EMPTY = -2147483647 - 1;
 

@@ -6,7 +6,7 @@
 #include <cstdint>
 
 #include "kernel_operator.h"
-#include "qli_v2_contract.h"
+#include "../qli_v2_contract.h"
 #include "simt_api/asc_simt.h"
 #include "simt_api/device_functions.h"
 #include "simt_api/device_sync_functions.h"
