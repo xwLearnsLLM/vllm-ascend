@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-#include <optional>
 #include "../../aclnn_torch_adapter/hisparse_op_api.h"
 #include <torch_npu/csrc/core/npu/NPUGuard.h>
 
@@ -20,10 +19,7 @@ void prepare_plan(const at::Tensor& starts, const at::Tensor& requests, const at
                   const at::Tensor& states, const at::Tensor& source, const at::Tensor& resident,
                   const at::Tensor& hot, at::Tensor last_hot, at::Tensor last_pages, at::Tensor last_seq,
                   at::Tensor tables, at::Tensor valid, at::Tensor entries, at::Tensor ends,
-                  at::Tensor seq, at::Tensor first, at::Tensor bulk, int64_t page_stride,
-                  const std::optional<at::Tensor>& tags, const std::optional<at::Tensor>& inverse,
-                  const std::optional<at::Tensor>& slots, const std::optional<at::Tensor>& empty,
-                  const std::optional<at::Tensor>& state) {
+                  at::Tensor seq, at::Tensor first, at::Tensor bulk, int64_t page_stride) {
   const int64_t rows = lengths.numel();
   const int64_t capacity = states.numel();
   TORCH_CHECK(rows > 0 && capacity >= rows && capacity <= INT32_MAX && page_stride > 0 &&
@@ -52,28 +48,6 @@ void prepare_plan(const at::Tensor& starts, const at::Tensor& requests, const at
     TORCH_CHECK(t.device() == device && t.scalar_type() == at::kInt && t.is_contiguous(),
                 "HiSparse plan requires contiguous int32 buffers on one device");
   }
-  if (tags || inverse || slots || empty || state) {
-    TORCH_CHECK(tags && inverse && slots && empty && state, "Missing demand-fill plan buffers");
-    TORCH_CHECK(tags->dim() == 2 && tags->size(0) == capacity && inverse->dim() == 2 &&
-                inverse->size(0) == rows && slots->dim() == 2 && slots->size(0) == rows &&
-                slots->size(1) % 128 == 0 && empty->dim() == 2 && empty->size(0) == rows &&
-                empty->size(1) == tags->size(1) && state->dim() == 2 &&
-                state->size(0) == rows && state->size(1) == 4, "Invalid demand-fill batch or depth");
-    for (auto* t : {&*tags, &*inverse, &*slots, &*empty, &*state}) {
-      TORCH_CHECK(t->device() == device && t->is_contiguous() &&
-                  t->scalar_type() == (t == &*slots ? at::kShort : at::kInt),
-                  "Invalid demand-fill scratch dtype or device");
-      keepalive.push_back(*t);
-    }
-    if constexpr (!meta) {
-      c10_npu::NPUGuard guard(device);
-      static const vllm_ascend::hisparse::OrderedOp launch("aclnnHisparsePreparePlanDemand");
-      launch(keepalive, starts, requests, lengths, states, src, res, hot_ids, last_hot,
-             last_pages, last_seq, tables, valid, entries, ends, seq, first, bulk, *tags,
-             *inverse, *slots, *empty, *state, page_stride, sw, ss, rw, rs, hw, hs);
-    }
-    return;
-  }
   if constexpr (!meta) {
     c10_npu::NPUGuard guard(device);
     static const vllm_ascend::hisparse::OrderedOp launch("aclnnHisparsePreparePlan");
@@ -88,9 +62,7 @@ TORCH_LIBRARY_FRAGMENT(_C_ascend, ops) {
   ops.def("hisparse_prepare_plan(Tensor starts, Tensor requests, Tensor lengths, Tensor states,"
           " Tensor source, Tensor resident, Tensor hot, Tensor(a!) last_hot, Tensor(b!) last_pages,"
           " Tensor(c!) last_seq, Tensor(d!) tables, Tensor(e!) valid, Tensor(f!) entries,"
-          " Tensor(g!) ends, Tensor(h!) seq, Tensor(i!) first, Tensor(j!) bulk, int page_stride,"
-          " Tensor(k!)? tags=None, Tensor(l!)? inverse=None, Tensor(m!)? slots=None,"
-          " Tensor(n!)? empty=None, Tensor(o!)? state=None) -> ()");
+          " Tensor(g!) ends, Tensor(h!) seq, Tensor(i!) first, Tensor(j!) bulk, int page_stride) -> ()");
 }
 
 TORCH_LIBRARY_IMPL(_C_ascend, PrivateUse1, ops) {

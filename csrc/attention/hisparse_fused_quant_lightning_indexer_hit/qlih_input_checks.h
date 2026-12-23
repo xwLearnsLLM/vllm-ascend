@@ -130,18 +130,12 @@ inline IndexStrides CheckInputs(
               "query and query_dequant_scale must be contiguous.");
   for (const auto* tensor : {&index_block_table, &resident_block_table, &hot_block_table,
                              &actual_seq_lengths_query, &actual_seq_lengths_key,
-                             &num_valid_rows, &is_first_fill, &req_pool_entries,
+                             &num_valid_rows, &is_first_fill, &req_pool_entries, &cache_slots_pool,
                              &topk_src_ids, &topk_dst_slots, &topk_miss_counts,
                              &miss_src_ids, &miss_dst_slots, &miss_counts}) {
     TORCH_CHECK(tensor->device() == device && tensor->scalar_type() == at::kInt && tensor->is_contiguous(),
                 "metadata and outputs must be contiguous int32 on the query device.");
   }
-  TORCH_CHECK(cache_slots_pool.device() == device && cache_slots_pool.is_contiguous(),
-              "cache_slots_pool must be contiguous on the query device.");
-#ifdef VLLM_HISPARSE_QLIH_ARCH35
-  if (cache_slots_pool.scalar_type() == at::kShort) return strides;
-#endif
-  TORCH_CHECK(cache_slots_pool.scalar_type() == at::kInt, "Expected int32 cache_slots_pool");
   return strides;
 }
 }  // namespace qlih

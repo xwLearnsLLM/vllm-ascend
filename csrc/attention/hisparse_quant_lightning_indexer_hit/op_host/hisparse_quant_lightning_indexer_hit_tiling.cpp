@@ -1,0 +1,126 @@
+/** Copyright (c) 2026 Huawei Technologies Co., Ltd. */
+#include <algorithm>
+#include <initializer_list>
+#include <limits>
+
+#include "lih_shapes.h"
+#include "register/op_impl_registry.h"
+#include "tiling/platform/platform_ascendc.h"
+namespace optiling {
+namespace {
+using namespace qlih;
+using namespace qlih::demand;
+
+bool Matches(const gert::Shape &shape, std::initializer_list<int64_t> dims)
+{
+    if (shape.GetDimNum() != dims.size()) return false;
+    size_t index = 0;
+    for (int64_t d : dims) {
+        if (shape.GetDim(index++) != d) return false;
+    }
+    return true;
+}
+
+bool ReadShapes(gert::TilingContext *context, LihTilingData &data)
+{
+    constexpr ge::DataType quantTypes[] = {ge::DT_BF16, ge::DT_FLOAT, ge::DT_FLOAT8_E4M3FN,
+                                          ge::DT_FLOAT, ge::DT_FLOAT8_E4M3FN};
+    for (size_t i = 0; i < INPUT_COUNT; ++i) {
+        const auto *desc = context->GetInputDesc(i);
+        if (!desc || !context->GetInputShape(i) ||
+            desc->GetDataType() != (i < INDEX_TABLE ? quantTypes[i] : (i == SLOTS ? ge::DT_INT16 : ge::DT_INT32)))
+            return false;
+    }
+    const auto shape = [context](size_t i) -> const gert::Shape & {
+        return context->GetInputShape(i)->GetStorageShape();
+    };
+    if (shape(QUERY).GetDimNum() != 3 || shape(KEY).GetDimNum() != 4 ||
+        shape(INDEX_TABLE).GetDimNum() != 2 || shape(SLOTS).GetDimNum() != 2 ||
+        shape(EMPTY_SLOTS).GetDimNum() != 2) return false;
+    const int64_t b = shape(INDEX_TABLE).GetDim(0), columns = shape(INDEX_TABLE).GetDim(1);
+    const int64_t t = shape(QUERY).GetDim(0), h = shape(QUERY).GetDim(1), n = shape(KEY).GetDim(0);
+    const int64_t depth = shape(EMPTY_SLOTS).GetDim(1), pitch = shape(SLOTS).GetDim(1);
+    if (b < 1 || b > INT32_MAX / 4 || t < 1 || t > 4 * b || (h != 32 && h != 64) ||
+        columns < 1 || columns > (1 << 21) / BLOCK_SIZE || pitch < 128 || pitch > (1 << 21) ||
+        pitch % 128 || n < 1 || n > INT32_MAX || depth < 128 || depth > PLAN_CAPACITY || depth % 128)
+        return false;
+    const int64_t s = columns * BLOCK_SIZE;
+    if (!Matches(shape(WEIGHTS), {t, h}) || !Matches(shape(QUERY_SCALE), {t, h}) ||
+        !Matches(shape(QUERY), {t, h, HEAD_DIM}) || !Matches(shape(KEY_SCALE), {n, BLOCK_SIZE, 1}) ||
+        !Matches(shape(KEY), {n, BLOCK_SIZE, 1, HEAD_DIM}) || !Matches(shape(VALID_ROWS), {1}) ||
+        !Matches(shape(QUERY_ENDS), {b}) || !Matches(shape(KEY_LENGTHS), {b}) ||
+        !Matches(shape(SLOTS), {b, pitch}) || !Matches(shape(EMPTY_SLOTS), {b, depth}) ||
+        !Matches(shape(META), {b, 6})) return false;
+    const auto output = [context](Output i, std::initializer_list<int64_t> dims) {
+        const auto *desc = context->GetOutputDesc(i);
+        const auto *out = context->GetOutputShape(i);
+        return desc && out && desc->GetDataType() == (i == SCORE_KEYS ? ge::DT_UINT16 : ge::DT_INT32) &&
+               Matches(out->GetStorageShape(), dims);
+    };
+    if (!output(SCORE_KEYS, {b, SMALL_ROUTES, s}) || !output(TOPK_SRC, {t, 1, TOPK}) ||
+        !output(TOPK_DST, {t, 1, TOPK}) || !output(TOPK_COUNTS, {t}) ||
+        !output(MISS_SRC, {b, PLAN_CAPACITY}) || !output(MISS_DST, {b, PLAN_CAPACITY}) ||
+        !output(MISS_COUNTS, {b})) return false;
+    data.batchSize = static_cast<uint32_t>(b);
+    data.totalQueryRows = static_cast<uint32_t>(t);
+    data.sourceCapacity = static_cast<uint32_t>(s);
+    data.indexHeads = static_cast<uint32_t>(h);
+    data.maxBlockNumPerBatch = static_cast<uint32_t>(columns);
+    data.queryTileSize = h == 32 ? 4U : 2U;
+    data.depth = static_cast<uint32_t>(depth);
+    data.slotPitch = static_cast<uint32_t>(pitch);
+    return true;
+}
+
+bool ReadAttrs(gert::TilingContext *context, LihTilingData &data)
+{
+    const auto *attrs = context->GetAttrs();
+    if (attrs == nullptr) return false;
+    const auto *key = attrs->GetAttrPointer<int64_t>(0);
+    const auto *scale = attrs->GetAttrPointer<int64_t>(1);
+    const auto *weight = attrs->GetAttrPointer<int64_t>(2);
+    constexpr int64_t maxStride = std::numeric_limits<uint32_t>::max();
+    if (!key || !scale || !weight ||
+        *key < BLOCK_SIZE * HEAD_DIM || *key > maxStride || *scale < BLOCK_SIZE || *scale > maxStride ||
+        *weight < data.indexHeads || *weight > maxStride)
+        return false;
+    data.keyStride = static_cast<uint32_t>(*key);
+    data.scaleStride = static_cast<uint32_t>(*scale);
+    data.weightStride = static_cast<uint32_t>(*weight);
+    return true;
+}
+
+ge::graphStatus TileHit(gert::TilingContext *context)
+{
+    if (!context || !context->GetPlatformInfo()) return ge::GRAPH_FAILED;
+    auto *data = context->GetTilingData<LihTilingData>();
+    auto *workspace = context->GetWorkspaceSizes(1);
+    if (!data || !workspace || !ReadShapes(context, *data) || !ReadAttrs(context, *data))
+        return ge::GRAPH_FAILED;
+    platform_ascendc::PlatformAscendC platform(context->GetPlatformInfo());
+    const uint32_t cores = std::min<uint32_t>(platform.GetCoreNumAic(), platform.GetCoreNumAiv() / 2U);
+    if (cores == 0U) return ge::GRAPH_FAILED;
+    data->usedCoreNum = cores;
+    // Only split TopK fragments use private GM. A flattened schedule may
+    // cross request boundaries, so reserve one slot for each fragment.
+    const uint32_t slots = cores <= A5_GLOBAL_MAX_CORES
+        ? A5_GLOBAL_SLOT_MULTIPLIER * cores : cores;
+    workspace[0] = platform.GetLibApiWorkSpaceSize() +
+        static_cast<uint64_t>(slots) * SMALL_ROUTES * TOPK *
+        (sizeof(uint16_t) + sizeof(uint32_t));
+    context->SetBlockDim(platform.CalcTschBlockDim(cores * 2U, cores, cores * 2U));
+    context->SetScheduleMode(1);
+    // 256 KiB UB minus 32 KiB SIMT DCache and 8 KiB runtime storage.
+    if (context->SetLocalMemorySize(UB_BYTES) != ge::GRAPH_SUCCESS)
+        return ge::GRAPH_FAILED;
+    return ge::GRAPH_SUCCESS;
+}
+
+struct HitCompileInfo {};
+ge::graphStatus PrepareHit(gert::TilingParseContext *) { return ge::GRAPH_SUCCESS; }
+} // namespace
+
+IMPL_OP_OPTILING(HisparseQuantLightningIndexerHit)
+    .Tiling(TileHit)
+    .TilingParse<HitCompileInfo>(PrepareHit);
+} // namespace optiling

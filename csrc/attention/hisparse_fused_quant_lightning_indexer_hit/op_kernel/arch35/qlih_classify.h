@@ -36,7 +36,7 @@ struct HitSink {
         static_assert(begin + (ROW_DST + TOPK) * sizeof(int32_t) <= 196 * 1024);
         int prefixLimit = -1;
         bool cached = wide && cachedResident == resident && cachedPages == pages;
-        if (words && pages <= PAGE_LIMIT && (!cached || cachedPrefix < 0)) {
+        if (pages <= PAGE_LIMIT && (!cached || cachedPrefix < 0)) {
             AscendC::GlobalTensor<int32_t> blocks;
             blocks.SetGlobalBuffer(const_cast<__gm__ int *>(resident));
             AscendC::DataCopyExtParams copy{1U, static_cast<uint32_t>(pages * sizeof(int32_t)), 0U, 0U, 0U};
@@ -46,7 +46,7 @@ struct HitSink {
             SyncLocalPipe<AscendC::HardEvent::MTE2_V>(AscendC::HardEvent::MTE2_V);
         }
         bool residentOnly = false;
-        if (words && pages <= PAGE_LIMIT) {
+        if (pages <= PAGE_LIMIT) {
             if (wide) {
                 if (!cached) {
                     asc_vf_call<CheckWideLayout>(dim3(LANES), (__ubuf__ int *)work.GetPhyAddr(), pages, nullBlock);
@@ -101,7 +101,7 @@ struct HitSink {
         AscendC::DataCopy(targetOut, work[ROW_DST], TOPK);
         AscendC::DataCopyExtParams protectionCopy{
             1U, static_cast<uint32_t>((words + 1) * sizeof(int32_t)), 0U, 0U, 0U};
-        if (words) AscendC::DataCopyPad(protectionOut, work, protectionCopy);
+        AscendC::DataCopyPad(protectionOut, work, protectionCopy);
         // The next row's page table and sorting scratch reuse this arena.
         SyncLocalPipe<AscendC::HardEvent::MTE3_V>(AscendC::HardEvent::MTE3_V);
     }

@@ -104,31 +104,28 @@ class Case:
         self.tags = buf(b, h).fill_(-1)
         self.inverse = buf(b, b * x.blocks + 1)
         self.slots = buf(b, x.blocks * PAGE, dtype=torch.int16)
-        self.empty, self.meta = buf(b, h), buf(b, 4)
+        self.empty, self.meta = buf(b, h), buf(b, 6)
         tables = buf(3, b, x.blocks)
-        valid, entries, ends, seq, first, bulk = buf(1), buf(b), buf(b), buf(b), buf(b), buf(b)
-        self.first, self.bulk = first, bulk
+        valid, ends = buf(1), buf(b)
         self.history = buf(b + 1).fill_(-1)
         ns = torch.ops._C_ascend
         self.prepare = partial(
-            ns.hisparse_prepare_plan, x.starts, device(np.arange(b).repeat(q)), x.seq, x.states,
+            ns.hisparse_prepare_slots, x.starts, device(np.arange(b).repeat(q)), x.seq, x.states,
             x.host, x.resident, x.hot_table, buf(b + 1, h // PAGE), self.history,
-            buf(b + 1), tables, valid, entries, ends, seq, first, bulk, 1, self.tags, self.inverse,
-            self.slots, self.empty, self.meta,
+            buf(b + 1), tables, valid, ends, self.tags, self.inverse,
+            self.slots, self.empty, self.meta, 1,
         )
         self.src, self.dst, self.row_counts = buf(x.t, 1, K), buf(x.t, 1, K), buf(x.t)
         self.copy, self.victims, self.counts = buf(b, 32768), buf(b, 32768), buf(b)
-        self.snapshot = buf(b, 8)
         self.scores = buf(b, 4, x.blocks * PAGE, dtype=torch.uint16)
         self.hit = partial(
-            ns.hisparse_fused_quant_lightning_indexer_hit, x.w, x.qs, x.query, x.ks, x.key,
-            x.table, PAGE, 0, tables[1], tables[2], ends, seq, valid, first, entries,
-            self.slots, device([1] * b + [-1]), self.meta, self.empty, seq, buf(b, h // 32),
-            self.scores, self.snapshot, self.src, self.dst, self.row_counts, self.copy,
+            ns.hisparse_quant_lightning_indexer_hit, x.w, x.qs, x.query, x.ks, x.key,
+            x.table, ends, x.seq, valid, self.slots, self.empty, self.meta,
+            self.scores, self.src, self.dst, self.row_counts, self.copy,
             self.victims, self.counts,
         )
         self.fe = partial(
-            ns.hisparse_find_evict.demand, self.snapshot, self.scores, self.copy,
+            ns.hisparse_evict_slots, self.meta, self.scores, self.copy,
             self.victims, self.counts, tables[0], self.inverse, self.tags, self.empty, reserve,
         )
         self.prepare()  # initialize history and start with no valid slots
@@ -155,10 +152,10 @@ class Case:
         x = self.x
         initial = cpu(self.tags).copy()
         self.prepare()
-        assert not cpu(self.first).any() and not cpu(self.bulk).any()
         self.hit()
-        snap = cpu(self.snapshot)
-        assert (snap[:, 0] == 1).all(), snap
+        meta = cpu(self.meta)
+        np.testing.assert_array_equal(meta[:, 0], np.arange(x.b))
+        np.testing.assert_array_equal(meta[:, 2], (initial < 0).sum(axis=1))
         src, dst = cpu(self.src).reshape(x.t, K), cpu(self.dst).reshape(x.t, K)
         check_members(self.ref, src, "QLIH vs CANN")
         counts, row_counts = cpu(self.counts), cpu(self.row_counts)
@@ -229,7 +226,7 @@ def profile(cases, output, iters):
     paths = list(output.rglob("kernel_details.csv"))
     assert len(paths) == 1, paths
     ops = {"cann": "quantlightningindexer", "lih": "lightningindexerhit",
-           "plan": "hisparseprepareplan", "fe": "hisparsefindevict"}
+           "plan": "hisparseprepareslots", "fe": "hisparseevictslots"}
     samples = {k: [] for k in ops}
     with paths[0].open(encoding="utf-8-sig") as stream:
         for row in csv.DictReader(stream):

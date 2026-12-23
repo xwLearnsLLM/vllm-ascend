@@ -13,8 +13,8 @@ fi
 if [[ ${1:-} != host ]]; then
     (
         cd csrc
-        ops="hisparse_prepare_plan;hisparse_find_evict"
-        ops+=";hisparse_fused_quant_lightning_indexer_hit"
+        ops="hisparse_prepare_slots;hisparse_evict_slots"
+        ops+=";hisparse_quant_lightning_indexer_hit"
         bash build.sh --pkg --ops="$ops" --soc=ascend950 -j12
         shopt -s nullglob
         pkg=(build/cann-ops-transformer*.run)
@@ -36,14 +36,13 @@ npu = Path(importlib.util.find_spec("torch_npu").origin).parent
 cann = Path(os.environ["ASCEND_HOME_PATH"])
 src = Path("csrc").resolve()
 adapter = src / "aclnn_torch_adapter"
-hit = src / "attention" / "hisparse_fused_quant_lightning_indexer_hit"
+hit = src / "attention" / "hisparse_quant_lightning_indexer_hit"
 paths = [src, adapter, cann / "include", npu / "include", npu.parent, sysconfig.get_path("include")]
 os.environ["MAX_JOBS"] = "4"
 load(
     name="demand_bench",
     sources=[str(p) for p in [Path("benchmarks/hisparse_demand/bindings.cpp").resolve(),
-             hit / "hisparse_qlih_fe_torch_adpt.cpp",
-             src / "attention/hisparse_prepare_plan/hisparse_prepare_plan_torch_adpt.cpp",
+             hit / "demand_torch_adpt.cpp",
              adapter / "NPUBridge.cpp", adapter / "NPUStorageImpl.cpp"]],
     extra_cflags=["-O1", "-g0", "-DVLLM_HISPARSE_QLIH_ARCH35=1"],
     extra_include_paths=[str(p) for p in paths],

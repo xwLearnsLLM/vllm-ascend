@@ -95,13 +95,7 @@ __simt_vf__ __launch_bounds__(LANES) inline void Classify(
         const int id = ids[i];
         int slot = -1;
         const int page = kvBlock == 128 ? id >> 7 : id / kvBlock;
-        if (words == 0) {
-            // PreparePlan already folded resident, miss and hot into one lookup.
-            if (id >= 0) {
-                slot = L2Load(reinterpret_cast<__gm__ const int16_t *>(pool) + id);
-                if (slot == -2) slot = EMPTY;
-            }
-        } else if (id >= 0 && (prefixLimit >= 0 ? id < prefixLimit :
+        if (id >= 0 && (prefixLimit >= 0 ? id < prefixLimit :
             (pages <= PAGE_LIMIT ? work[PAGE_TABLE + page] : L2Load(resident + page)) == nullBlock)) {
             slot = first ? EMPTY : L2Load(pool + id);
             // -1 is reserved for resident and padding. Do not allow a bad

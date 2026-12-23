@@ -70,7 +70,8 @@ __aicore__ inline bool BuildScoreVectorLayout(
     return layout.end <= UB_BYTES && layout.resultBytes <= SINGLE_PASS_UB_START;
 }
 
-class QliV2ScoreVector {
+template<class SinkType>
+class QliV2ScoreVectorImpl {
 public:
     __aicore__ inline bool Init(
         const AscendC::LocalTensor<uint8_t> &arena,
@@ -116,7 +117,7 @@ public:
         return true;
     }
 
-    __aicore__ inline HitSink &Sink() { return topk_.sink; }
+    __aicore__ inline SinkType &Sink() { return topk_.sink; }
 
     __aicore__ inline void AllocEvents()
     {
@@ -472,7 +473,7 @@ private:
     AscendC::LocalTensor<float> keyScale_;
     AscendC::LocalTensor<float> queryScale_;
     AscendC::LocalTensor<uint16_t> output_;
-    QliV2TopK topk_;
+    QliV2TopKImpl<SinkType> topk_;
     event_t scoreReady_[SCORE_OUTPUT_SLOTS]{};
     event_t scoreFree_[SCORE_OUTPUT_SLOTS]{};
     uint32_t heads_ = 0U;
@@ -496,6 +497,7 @@ private:
     uint64_t scoreBase_ = 0U;
 };
 
+using QliV2ScoreVector = QliV2ScoreVectorImpl<HitSink>;
 } // namespace qlih
 
 #endif

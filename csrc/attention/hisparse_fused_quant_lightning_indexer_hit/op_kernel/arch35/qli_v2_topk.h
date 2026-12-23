@@ -48,7 +48,8 @@ __simd_vf__ inline void ClearLocalScoreTail(__ubuf__ uint16_t *block, uint32_t v
     }
 }
 
-class QliV2TopK {
+template<class SinkType>
+class QliV2TopKImpl {
 public:
     __aicore__ inline void Init(
         const AscendC::LocalTensor<uint8_t> &arena, const QliV2TopKOffsets &offsets)
@@ -67,7 +68,7 @@ public:
         tmpIndices_ = scratch_[TOPK_TMP_WORDS].template ReinterpretCast<uint16_t>();
     }
 
-    HitSink sink;
+    SinkType sink;
 
     __aicore__ inline void ProcessLocalRow(
         const AscendC::LocalTensor<uint16_t> &scores, uint32_t tokenStart, uint32_t length,
@@ -285,6 +286,7 @@ static_assert(TOPK_CHUNK_ELEMENTS == 16384);
 static_assert(TOPK_MERGE_SCORE_ELEMENTS == 18432);
 static_assert(TOPK_SCRATCH_WORD_COUNT * sizeof(uint32_t) == 48384);
 
+using QliV2TopK = QliV2TopKImpl<HitSink>;
 } // namespace qlih
 
 #endif

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 #include "hisparse_prepare_plan.h"
-#include <atomic>
 #include "cpu_context.h"
 #include "cpu_kernel.h"
 #include "cpu_kernel_utils.h"
@@ -72,33 +71,7 @@ public:
             data(in[0]), data(in[1]), data(in[2]), data(in[3]), source, resident, hot,
             data(out[0]), data(out[1]), data(out[2]), data(out[3]), data(out[4]),
             data(out[5]), data(out[6]), data(out[7]), data(out[8]), data(out[9])};
-        if (!attr("demand")) {
-            return hisparse_plan::Prepare(batch) ? KERNEL_STATUS_OK : KERNEL_STATUS_PARAM_INVALID;
-        }
-        auto *tags = ctx.Output(10), *inverse = ctx.Output(11), *slots = ctx.Output(12);
-        auto *empty = ctx.Output(13), *meta = ctx.Output(14);
-        if (!Valid(tags) || !Valid(inverse) || !Valid(empty) || !Valid(meta) || !slots ||
-            !slots->GetData() || !slots->GetTensorShape() || slots->GetDataType() != DT_INT16 ||
-            !Valid(ctx.Input(10)) || ctx.Input(10)->GetData() != tags->GetData()) return KERNEL_STATUS_PARAM_INVALID;
-        const int64_t depth = tags->NumElements() / capacity;
-        const int64_t pitch = slots->NumElements() / rows;
-        const int64_t pages = inverse->NumElements() / rows;
-        if (depth < 1 || depth > 32768 || pitch < 128 || pitch > (1 << 21) || pitch % 128 ||
-            pages <= 0 || pages > INT32_MAX / 128 || tags->NumElements() != capacity * depth ||
-            inverse->NumElements() != rows * pages || slots->NumElements() != rows * pitch ||
-            empty->NumElements() != rows * depth || meta->NumElements() != rows * 4 ||
-            !hisparse_plan::Prepare(batch, true)) return KERNEL_STATUS_PARAM_INVALID;
-        const hisparse_plan::Demand d{int(depth), int(pitch), int(pages), data(tags), data(inverse),
-            static_cast<int16_t *>(slots->GetData()), data(empty), data(meta)};
-        std::atomic<bool> ok{true};
-        auto shard = [&](int64_t begin, int64_t end) {
-            for (int64_t i = begin; i < end; ++i) {
-                if (!hisparse_plan::PrepareRow(batch, d, i)) ok.store(false, std::memory_order_relaxed);
-            }
-        };
-        if (rows == 1) shard(0, 1);
-        else if (CpuKernelUtils::ParallelFor(ctx, rows, 1, shard) != KERNEL_STATUS_OK) return KERNEL_STATUS_PARAM_INVALID;
-        return ok.load() ? KERNEL_STATUS_OK : KERNEL_STATUS_PARAM_INVALID;
+        return hisparse_plan::Prepare(batch) ? KERNEL_STATUS_OK : KERNEL_STATUS_PARAM_INVALID;
     }
 
 private:
