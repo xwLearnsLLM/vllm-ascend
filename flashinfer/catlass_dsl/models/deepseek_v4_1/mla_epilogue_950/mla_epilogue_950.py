@@ -1196,6 +1196,7 @@ def _project_intermediate(
         or (warm_medium and p.rows <= 144)
         or (p.row_pipeline_32 and p.x_wave)
         or p.group_prefix_32
+        or (p.rows == 256 and p.m == 256 and not p.large_m_prefix)
         else 2
     )
     input_pitch = K1 if p.local_x or p.group_major_x else p.groups * K1
@@ -1228,7 +1229,9 @@ def _project_intermediate(
         0,
         input_bands,
         preload,
-        stream_last_groups or (p.row_pipeline_32 and p.rows >= 512),
+        stream_last_groups
+        or (p.row_pipeline_32 and p.rows >= 384)
+        or (p.rows == 256 and p.m == 256 and not p.large_m_prefix),
         next_weights,
         local_input=p.local_x,
         preload_limit=preload_limit,
@@ -1297,7 +1300,13 @@ class MlaEpilogue:
         n1 = p.n1
         n2 = p.n2
         wide_rows = p.row_pipeline and not p.row_pipeline_32
-        warm_output = wide_rows or p.row_pipeline_32 or p.group_prefix_32 or (p.balance_first and 48 <= p.rows <= 144)
+        warm_output = (
+            wide_rows
+            or p.row_pipeline_32
+            or p.group_prefix_32
+            or (p.balance_first and 48 <= p.rows <= 144)
+            or (p.rows == 256 and p.m == 256 and not p.large_m_prefix)
+        )
         # Eight cores cover W2 columns for both slabs with one weight scan each.
         full_row_output = wide_rows and m >= 192
         row_y_parts = 2 if full_row_output else 1
@@ -1852,7 +1861,9 @@ class MlaEpilogue:
                 tla.cross_core_wait_flag(ready_y[0], tla.pipes.MTE2)
             for out_wave in tla.range_constexpr(p.m_tiles if p.row_pipeline else 1):
                 # Leave L2 capacity for X and Y when W2 streams the widest row tiles.
-                bypass_weights = p.large_m_prefix or (False) or (p.group_prefix_32 and p.rows > 240 and p.rows != 256)
+                bypass_weights = (
+                    p.large_m_prefix or (p.rows in (384, 512)) or (p.group_prefix_32 and p.rows > 240 and p.rows != 256)
+                )
                 ready_out = (
                     [ready_y[(out_wave * row_y_parts + part) % ring_y] for part in tla.range_constexpr(row_y_parts)]
                     if p.row_pipeline
@@ -2155,6 +2166,31 @@ def _tiles(t, groups, cores):
     short_bands = (1, 3, 4) if 1 < t <= 16 else ((2, 6) if 16 < t <= 32 else ())
     if group8_on_32 and t == 1:
         return Tiles(t, 1, 1, groups, 256, 160, 512, 256, 64, 1, 2, x_slabs=1, l1_slots2=4)
+    if group8_on_32 and t == 256:
+        return Tiles(
+            t,
+            256,
+            1,
+            groups,
+            256,
+            160,
+            256,
+            256,
+            128,
+            8,
+            2,
+            x_slabs=4,
+            resident_a_scales1=True,
+            resident_a_scales2=True,
+            l1_slots1=3,
+            l1_slots2=3,
+            row_pipeline=False,
+            group_prefix_32=False,
+            row_pipeline_32=False,
+            bypass_raw_x=True,
+            paired_quant=True,
+            group_major_x=True,
+        )
     if group8_on_32 and short_bands:
         m = (t + 15) // 16 * 16
         rope_rows, rope_heads = (1, 4) if m == 16 else (2, 3)
@@ -2310,7 +2346,7 @@ def _tiles(t, groups, cores):
     elif groups == 8 and cores == 32:
         # Keep one first-projection tile per Cube per row slab for long rows.
         n1 = 256
-    n2 = 256 if wide_rows else (192 if cores <= 28 else 160)
+    n2 = 256 if (wide_rows or (group8_on_32 and t >= 2048)) else (192 if cores <= 28 else 160)
     if early_w2:
         n2 = 208
     elif large_m_prefix and not balanced_large and 256 < t <= 288:
@@ -2576,6 +2612,49 @@ def run(x, woa, wob, descale_woa, descale_wob, rope_sin, rope_cos, out=None):
             raise ValueError("out requires a contiguous BF16 [T, 5120] tensor")
         return
     cores = _cores(x.device)
+    if out is not None and (
+        out.shape != (t, N2) or out.dtype != torch.bfloat16 or out.device != x.device or not out.is_contiguous()
+    ):
+        raise ValueError("out requires a contiguous BF16 [T, 5120] tensor")
+    if (cores == 28 and t > 512) or (cores == 32 and t > 2048):
+        step = 512 if cores == 28 else 2048
+        result = out if out is not None else torch.empty((t, N2), dtype=torch.bfloat16, device=x.device)
+        x_flat = x.view(t, width)
+        woa_t = _bind(woa.view(k2, K1), tla.arch.ColumnMajor, (K1, k2), FP8)
+        sa_t = _bind(descale_woa.view(k2, K1 // MX), dtype=E8)
+        wob_t = _bind(wob, tla.arch.ColumnMajor, (k2, N2), FP8)
+        sb_t = _bind(descale_wob.view(N2, k2 // MX), dtype=E8)
+        for start in range(0, t, step):
+            end = min(start + step, t)
+            chunk_t = end - start
+            p_c = _tiles(chunk_t, groups, cores)
+            padded_c = p_c.m * p_c.m_tiles
+            out_rows_c = padded_c if p_c.row_pipeline_32 else chunk_t
+            if out_rows_c == chunk_t:
+                chunk_out = result[start:end]
+            else:
+                chunk_out = torch.empty((out_rows_c, N2), dtype=torch.bfloat16, device=x.device)
+            aq, asc, yq, ysc, aq_tensor, asc_tensor, yq_tensor, ysc_tensor = _workspace(x.device, padded_c, width, k2)
+            chunk_tensors = (
+                _bind(x_flat[start:end]),
+                _bind(rope_sin[start:end]),
+                _bind(rope_cos[start:end]),
+                woa_t,
+                sa_t,
+                wob_t,
+                sb_t,
+                aq_tensor,
+                asc_tensor,
+                yq_tensor,
+                ysc_tensor,
+                _bind(chunk_out),
+            )
+            art = _artifact(x.device, cores, p_c, chunk_tensors)
+            if art is not None:
+                art(*chunk_tensors, block_num=cores)
+            if out_rows_c != chunk_t:
+                result[start:end].copy_(chunk_out[:chunk_t])
+        return result
     p = _tiles(t, groups, cores)
     padded = p.m * p.m_tiles
     # Use full height Fixpipe stores for the two-row-tile schedule on 32 cores.
@@ -2583,8 +2662,6 @@ def run(x, woa, wob, descale_woa, descale_wob, rope_sin, rope_cos, out=None):
     if out is None:
         result = torch.empty((out_rows, N2), dtype=torch.bfloat16, device=x.device)
     else:
-        if out.shape != (t, N2) or out.dtype != torch.bfloat16 or out.device != x.device or not out.is_contiguous():
-            raise ValueError("out requires a contiguous BF16 [T, 5120] tensor")
         result = out if out_rows == t else torch.empty((out_rows, N2), dtype=torch.bfloat16, device=x.device)
     aq, asc, yq, ysc, aq_tensor, asc_tensor, yq_tensor, ysc_tensor = _workspace(x.device, padded, width, k2)
     tensors = (
