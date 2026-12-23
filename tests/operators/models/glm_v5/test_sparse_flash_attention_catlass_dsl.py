@@ -102,20 +102,17 @@ def test_glm_v5_sfa_public_namespace():
     assert sparse_flash_attention is flashinfer.glm_v5.sparse_flash_attention
 
 
-def test_glm_v5_and_deepseek_sfa_are_independent():
+def test_glm_v5_sfa_registration_and_meta_outputs():
     import flashinfer
     from flashinfer.operators.catalog import definition
 
     glm_v5 = flashinfer.glm_v5.sparse_flash_attention
-    deepseek = flashinfer.deepseek.sparse_flash_attention
     assert glm_v5 is public_function(OP)
-    assert glm_v5 is not deepseek
     assert not hasattr(flashinfer, "sparse_flash_attention")
     for unused in ("pre_tokens", "next_tokens", "actual_seq_lengths_query"):
         assert unused not in signature(glm_v5).parameters
-        assert unused in signature(deepseek).parameters
 
-    # Call both Torch registrations in one process, including fake and out variants.
+    # Check the fake and out variants of the GLM registration.
     q = torch.empty((1, 8, 64, 512), dtype=torch.bfloat16, device="meta")
     k = q.new_empty((2, 128, 1, 512))
     ids = q.new_empty((1, 8, 1, 2048), dtype=torch.int32)
@@ -126,20 +123,16 @@ def test_glm_v5_and_deepseek_sfa_are_independent():
         key_rope=q.new_empty((2, 128, 1, 64)),
         layout_kv="PA_BSND",
     )
-    for name, fn, opts in (
-        (OP, glm_v5, options),
-        ("deepseek.sparse_flash_attention", deepseek, dict(options, return_softmax_lse=True)),
-    ):
-        inputs = (q, k, k, ids, 0.125)
-        expected = (1, 1, 8, 64) if opts.get("return_softmax_lse") else (0,)
-        outputs = fn(*inputs, **opts)
-        assert [tuple(x.shape) for x in outputs] == [tuple(q.shape), expected, expected]
-        returned = fn(*inputs, **opts, out=outputs)
-        assert all(a is b for a, b in zip(returned, outputs))
-        tensors, _, _ = definition(name).metadata(*inputs, **opts)
-        assert tensors[-1].shape == expected
+    inputs = (q, k, k, ids, 0.125)
+    expected = (0,)
+    outputs = glm_v5(*inputs, **options)
+    assert [tuple(x.shape) for x in outputs] == [tuple(q.shape), expected, expected]
+    returned = glm_v5(*inputs, **options, out=outputs)
+    assert all(a is b for a, b in zip(returned, outputs))
+    tensors, _, _ = definition(OP).metadata(*inputs, **options)
+    assert tensors[-1].shape == expected
     assert not hasattr(torch.ops.flashinfer, "sparse_flash_attention")
-    assert torch.ops.flashinfer.deepseek_sparse_flash_attention.default is not None
+    assert not hasattr(torch.ops.flashinfer, "deepseek_sparse_flash_attention")
     assert torch.ops.flashinfer.glm_v5_sparse_flash_attention.default is not None
 
 

@@ -16,7 +16,7 @@
 | kernel ID | `<backend>/<族>/<算子>/…` | `<backend>/<model>/<算子>/…` |
 | 算子页 | `docs/operators/<族>/<算子>.md` | `docs/operators/models/<model>/<算子>.md` |
 | 测试脚本 | `tests/operators/test_<算子>.py` | `tests/operators/models/<model>/test_<算子>.py` |
-| 参考实现 | `gemm.matmul` | `deepseek.sparse_flash_attention` |
+| 参考实现 | `gemm.matmul` | `deepseek_v4_1.mega_gate` |
 
 两种分类并存，目录层级即区分依据，框架不维护任何名单。
 
@@ -31,42 +31,40 @@
 
 ### 公共接口的命名空间约束
 
-两个模型可以各自提供一份同名算子，例如 `flashinfer.deepseek.sparse_flash_attention` 与 `flashinfer.kimi.sparse_flash_attention`，顶层命名空间无法同时容纳两者。因此 `install_exports` 在装配顶层时跳过归模型所有的记录，`flashinfer.sparse_flash_attention` 不存在。通用族算子的装配规则不变，仍同时注册到顶层与所属族模块。
+两个模型可以各自提供一份同名算子，例如 `flashinfer.glm_v5.lightning_indexer` 与 `flashinfer.longcat.lightning_indexer`，顶层命名空间无法同时容纳两者。因此 `install_exports` 在装配顶层时跳过归模型所有的记录，`flashinfer.lightning_indexer` 不存在。通用族算子的装配规则不变，仍同时注册到顶层与所属族模块。
 
 ## 参考实现
 
-下文以 `deepseek.sparse_flash_attention` 为例说明目录布局。
+下文以 `deepseek_v4_1.mega_gate` 为例说明目录布局。
 
 ```text
 flashinfer/operators/models/__init__.py                              # 一行 docstring
-flashinfer/operators/models/deepseek/__init__.py                     # 一行 docstring
-flashinfer/operators/models/deepseek/sparse_flash_attention/
+flashinfer/operators/models/deepseek_v4_1/__init__.py                     # 一行 docstring
+flashinfer/operators/models/deepseek_v4_1/mega_gate/
     operator.py                                                      # OperatorDefinition
     cases.py                                                         # golden / sample / 参数矩阵 / 容差
 flashinfer/ascendc/models/__init__.py
-flashinfer/ascendc/models/deepseek/__init__.py
-flashinfer/ascendc/models/deepseek/sparse_flash_attention/
+flashinfer/ascendc/models/deepseek_v4_1/__init__.py
+flashinfer/ascendc/models/deepseek_v4_1/mega_gate/
     implementation.py                                                # Support / BuildConfig / NativeBinding
-    runner.py                                                        # 准入与原生适配
-csrc/kernels/models/deepseek/sparse_flash_attention/
-    op_kernel/sparse_flash_attention.cpp                             # 具名设备入口
-    op_kernel/arch22/                                                # 实际提供的架构分支
+csrc/kernels/models/deepseek_v4_1/mega_gate/
+    op_kernel/fi_bf16_mega_gate.cpp                             # 具名设备入口
+    op_kernel/arch22/ 和 arch35/                                                # 实际提供的架构分支
     op_host/                                                         # OpDef、推形、tiling
-    CMakeLists.txt
-tests/operators/models/deepseek/test_sparse_flash_attention.py
-docs/operators/models/deepseek/sparse_flash_attention.md
+tests/operators/models/deepseek_v4_1/test_mega_gate.py
+docs/operators/models/deepseek_v4_1/mega_gate.md
 ```
 
-对应链接：[公共定义与样例](../../flashinfer/operators/models/deepseek/sparse_flash_attention/)、[Ascend C 声明与 runner](../../flashinfer/ascendc/models/deepseek/sparse_flash_attention/)、[设备源码](../../csrc/kernels/models/deepseek/sparse_flash_attention/)、[测试脚本](../../tests/operators/models/deepseek/test_sparse_flash_attention.py)、[算子页](../operators/models/deepseek/sparse_flash_attention.md)。
+对应链接：[公共定义与样例](../../flashinfer/operators/models/deepseek_v4_1/mega_gate/)、[Ascend C 声明](../../flashinfer/ascendc/models/deepseek_v4_1/mega_gate/)、[设备源码](../../csrc/kernels/models/deepseek_v4_1/mega_gate/)、[测试脚本](../../tests/operators/models/deepseek_v4_1/test_mega_gate.py)、[算子页](../operators/models/deepseek_v4_1/mega_gate.md)。
 
 ## 公共定义中的模型字段
 
 ```python
 OPERATOR = OperatorDefinition(
-    name="sparse_flash_attention",
-    domain="deepseek",
-    model="deepseek",
-    op="deepseek.sparse_flash_attention",
+    name="mega_gate",
+    domain="deepseek_v4_1",
+    model="deepseek_v4_1",
+    op="deepseek_v4_1.mega_gate",
     schema="(Tensor query, Tensor key, Tensor value, ...) -> (Tensor, Tensor, Tensor)",
     output_names=("attention_out", "softmax_max", "softmax_sum"),
     infer=infer,
@@ -144,7 +142,7 @@ DeepSeek SFA 目前仅声明了 Ascend C 一种实现，因此 cann、triton、c
 | 顶层命名空间 | 不注册 | `install_exports` 跳过归模型所有的记录 |
 | 打包 | 自动纳入 | `packages.find` 的隐式命名空间，新目录随 wheel 发布 |
 
-仓内不存在 `flashinfer/deepseek/` 目录，也无需为每个模型维护手写模块：`flashinfer.<model>` 在导入 `flashinfer` 时按 catalog 生成。
+仓内不存在 `flashinfer/deepseek_v4_1/` 目录，也无需为每个模型维护手写模块：`flashinfer.<model>` 在导入 `flashinfer` 时按 catalog 生成。
 
 ## 新增模型的完整流程
 

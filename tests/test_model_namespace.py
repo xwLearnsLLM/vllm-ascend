@@ -19,22 +19,22 @@ from flashinfer.operators.implementation import ImplementationDefinition, implem
 from flashinfer.runtime import Backend, SchemaError
 
 ROOT = Path(__file__).resolve().parents[1]
-MIGRATED = "deepseek.sparse_flash_attention"
+MIGRATED = "deepseek_v4_1.mega_gate"
 
 
 def test_the_catalog_carries_the_model_and_derives_its_module():
     (record,) = [r for r in entries() if r["op"] == MIGRATED]
-    assert record["model"] == "deepseek" and record["domain"] == record["model"]
+    assert record["model"] == "deepseek_v4_1" and record["domain"] == record["model"]
     assert record["module"] == module_path(record)
-    assert record["module"] == "flashinfer.operators.models.deepseek.sparse_flash_attention.operator"
-    assert "deepseek" in models()
+    assert record["module"] == "flashinfer.operators.models.deepseek_v4_1.mega_gate.operator"
+    assert "deepseek_v4_1" in models()
 
 
 def test_every_tree_carries_the_operator_under_the_model_directory():
     """Definition, backend and device sources agree on one relative path."""
     (operator,) = [o for _, o in discover(ROOT) if o.op == MIGRATED]
     relative = operator.relative_directory
-    assert relative == "models/deepseek/sparse_flash_attention"
+    assert relative == "models/deepseek_v4_1/mega_gate"
     assert (ROOT / "flashinfer/operators" / relative / "operator.py").is_file()
     assert (ROOT / "flashinfer/ascendc" / relative / "implementation.py").is_file()
     declarations = [d for _, _, d in discover_implementations(ROOT) if d.op == MIGRATED]
@@ -44,7 +44,7 @@ def test_every_tree_carries_the_operator_under_the_model_directory():
         # filesystem level and deliberately stays out of the identity. The
         # prefix is the declaration's own backend, so a second backend may
         # claim the same operator without this assertion being rewritten.
-        assert declaration.kernel_id.startswith(declaration.backend.value + "/deepseek/sparse_flash_attention/")
+        assert declaration.kernel_id.startswith(declaration.backend.value + "/deepseek_v4_1/mega_gate/")
     native_declarations = [d for d in declarations if d.backend is Backend.ASCENDC]
     assert native_declarations, "the migrated operator lost its Ascend C implementations"
     for declaration in native_declarations:
@@ -69,12 +69,12 @@ def test_a_model_operator_is_not_reachable_from_the_flat_namespace():
     """flashinfer.<op> would collide once two models ship the same operator."""
     import flashinfer
 
-    assert not hasattr(flashinfer, "sparse_flash_attention")
-    assert "deepseek" in flashinfer.__all__
-    assert "sparse_flash_attention" in flashinfer.deepseek.__all__
-    from flashinfer.deepseek import sparse_flash_attention
+    assert not hasattr(flashinfer, "mega_gate")
+    assert "deepseek_v4_1" in flashinfer.__all__
+    assert "mega_gate" in flashinfer.deepseek_v4_1.__all__
+    from flashinfer.deepseek_v4_1 import mega_gate
 
-    assert sparse_flash_attention is flashinfer.deepseek.sparse_flash_attention
+    assert mega_gate is flashinfer.deepseek_v4_1.mega_gate
 
 
 @pytest.mark.parametrize('name', ['pool_key_indexer', 'pool_key_indexer_metadata'])

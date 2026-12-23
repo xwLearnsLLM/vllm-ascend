@@ -27,7 +27,7 @@
 | `backend` | `None` | 指定后端，接受字符串或 `Backend` 枚举；不传按 [后端路由](../concepts/backend-routing.md) 选择 |
 | `kernel_id` | `None` | 指定具体 kernel，取值见该页 `实现` 表 |
 
-`glm_kda_pd_verify`、`mla_prolog_a3`、`mla_prolog_opt`、`single_prefill_catlass`、`matmul`、`matmul_bias_silu` 以及模型命名空间下的 `deepseek_v4_1.compressor`、`hy_v4.key_pool_norm` 使用手写入口，签名以所在页的 `函数原型` 为准。其中 `hy_v4.key_pool_norm` 支持 `backend` 和 `kernel_id`，由算子分配输出，不接受 `out`。
+`glm_kda_pd_verify`、`mla_prolog_opt`、`single_prefill_catlass`、`matmul`、`matmul_bias_silu` 以及模型命名空间下的 `deepseek_v4_1.compressor`、`hy_v4.key_pool_norm` 使用手写入口，签名以所在页的 `函数原型` 为准。其中 `hy_v4.key_pool_norm` 支持 `backend` 和 `kernel_id`，由算子分配输出，不接受 `out`。
 
 装配逻辑在 [`flashinfer/operators/runtime.py`](../../flashinfer/operators/runtime.py) 的 `public_function`。
 
@@ -49,12 +49,6 @@
 ## 模型
 
 归某个模型所有、而不是归通用族所有的算子。调用入口是 `flashinfer.<model>.<算子>`，源码在每一棵树的 `models/<model>/<算子>/` 下。两种分类的区别、交付件清单与新增模型的步骤见 [新增按模型划分的算子](../development/adding-a-model-operator.md)。
-
-### DeepSeek
-
-| 算子 | SoC | 说明 |
-| --- | --- | --- |
-| [`sparse_flash_attention`](models/deepseek/sparse_flash_attention.md) | A2、A3 | MLA 稀疏注意力，可选 RoPE 与分页 KV |
 
 ### DeepSeek V4.1 (`deepseek_v4_1`)
 
@@ -100,8 +94,7 @@
 
 | 算子 | SoC | 说明 |
 | --- | --- | --- |
-| [`mixed_quant_sparse_flash_mla`](models/deepseek_v41/mixed_quant_sparse_flash_mla.md) | A5 | DeepSeek V4.1 混合量化稀疏 MLA（528B FP8 + 288B FP4，CATLASS DSL） |
-| [`mla_prolog_a3`](models/deepseek_v41/mla_prolog_a3.md) | A3 | DS4.1 MLA prolog 融合，含 KV cache 原地更新 |
+| [`mixed_quant_sparse_flash_mla`](models/deepseek_v4_1/mixed_quant_sparse_flash_mla.md) | A5 | DeepSeek V4.1 混合量化稀疏 MLA（528B FP8 + 288B FP4，CATLASS DSL） |
 | [`mla_epilogue_950`](models/deepseek_v4_1/mla_epilogue_950.md) | A5 | DeepSeek V4.1 分组 attention 输出融合反 RoPE、MXFP8 量化与两级投影（CATLASS DSL） |
 | [`mla_prolog_950`](models/deepseek_v4_1/mla_prolog_950.md) | A5 | DS4.1 定制的 MXFP8 MLA 前处理，单 MIX kernel 完成 QA/KV 投影、RMSNorm、QR 动态量化、QB 投影、尾部 RoPE 与分页 KV cache 写回 |
 | [`compressor`](models/deepseek_v4_1/compressor.md) | A5 | KV 压缩器：逐通道 softmax 池化加整行 RMSNorm，含线性/环回 state cache 原地更新 |

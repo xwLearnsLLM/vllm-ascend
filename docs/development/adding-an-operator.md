@@ -81,7 +81,7 @@ CANN runner 调用已有原生 API；reference 按相同后端声明协议提供
 | 接口注册 | 同目录 [`runner.py`](../../flashinfer/tilelang/models/deepseek_v4_1/engram_gate_fwd/runner.py) | 必需：拒绝 JIT 被禁的场景、给出缺依赖时的明确报错、从设备属性取 vector core 数，并按全部特化参数缓存已编译 kernel |
 | 接口注册 | 逻辑 op 的 [`operator.py`](../../flashinfer/operators/models/deepseek_v4_1/engram_gate_fwd/operator.py) | 新语义才新增：`schema`、`output_names`、`tensor_shapes`、`infer` |
 | 测试脚本 | 逻辑 op 目录的 [`cases.py`](../../flashinfer/operators/models/deepseek_v4_1/engram_gate_fwd/cases.py) | 必需，与 Ascend C 同一份协议 |
-| 测试脚本 | [`tests/operators/models/deepseek/test_engram_gate_fwd.py`](../../tests/operators/models/deepseek/test_engram_gate_fwd.py) | 必需。不取 `aot_runtime`：该 fixture 会设 `FLASHINFER_NPU_JIT_DISABLE=1`，使调用时编译的后端不可用。用 `public_cases(OP, backend="tilelang")` 展开，并在调用上钉住 backend |
+| 测试脚本 | [`tests/operators/models/deepseek_v4_1/test_engram_gate_fwd.py`](../../tests/operators/models/deepseek_v4_1/test_engram_gate_fwd.py) | 必需。不取 `aot_runtime`：该 fixture 会设 `FLASHINFER_NPU_JIT_DISABLE=1`，使调用时编译的后端不可用。用 `public_cases(OP, backend="tilelang")` 展开，并在调用上钉住 backend |
 | 算子文档 | [`docs/operators/models/deepseek_v4_1/engram_gate_fwd.md`](../operators/models/deepseek_v4_1/engram_gate_fwd.md) | 必需：一算子一页 |
 | 算子文档 | [`docs/operators/README.md`](../operators/README.md) 与 [`docs/backends/overview.md`](../backends/overview.md) | 索引与逐 `op × backend × dtype × SoC` 各加一行 |
 

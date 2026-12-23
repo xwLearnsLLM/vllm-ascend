@@ -99,7 +99,7 @@ python -B tools/run_regression.py tests/operators/test_matmul.py
 
 产物与桥已存在时只需执行后半段。多个算子可共用一个产物目录与同一个桥：`build` 每增加一个算子即增加一行 `--kernel-id`，测试侧一并列出对应脚本。ID 与各自声明的 SoC 由 `python -m flashinfer list-kernels --all` 获取；跨芯片的 ID 不能混入同一次构建。
 
-`-k` 为子串匹配：`-k matmul` 会一并选中 `grouped_matmul_k_dim` 等名称，而它们不在该产物目录中，按脚本路径指定更准确。归模型所有的算子脚本位于 `tests/operators/models/<model>/`，用法相同，例如 `tests/operators/models/deepseek/test_sparse_flash_attention.py`。
+`-k` 为子串匹配：`-k matmul` 会一并选中 `grouped_matmul_k_dim` 等名称，而它们不在该产物目录中，按脚本路径指定更准确。归模型所有的算子脚本位于 `tests/operators/models/<model>/`，用法相同，例如 `tests/operators/models/deepseek_v4_1/test_mega_gate.py`。
 
 两处缓存路径含义不同：`--cache-dir` 是 `build` 命令自身的编译缓存，上表中的 `FLASHINFER_AOT_CACHE_DIR` 用于 pytest fixture 构建产物。构建命令本身见 [编译与交付](../docs/ascendc_aot.md)。
 
