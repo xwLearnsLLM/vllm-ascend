@@ -141,7 +141,10 @@ def _reserve_fused_ops(group: Any, runtime: HiSparseRuntime) -> None:
     # LIM sizes the pool by the index table's width; reserve it from the model
     # config here. A mismatch at the first LIM call reallocates, with a warning.
     config = get_current_vllm_config_or_none()
-    if config is not None:
+    from vllm_ascend.device.hardware_profile import get_current_hardware_profile
+
+    # A5 uses a batch-local int16 inverse shared by all index groups.
+    if config is not None and get_current_hardware_profile().hisparse_qlih_dtype == "int8":
         fused.reserve_pool(-(-config.model_config.max_model_len // LIM_CACHE_BLOCK_SIZE))
     group._ascend_profiled_fused = fused
 

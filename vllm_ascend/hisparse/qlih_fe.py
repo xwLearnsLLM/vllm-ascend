@@ -45,10 +45,12 @@ class EvictionStream:
         self.stream = torch.npu.Stream()
         self.device = device
         self.max_reqs = max_reqs
+        self.demand = False
         self.epochs = torch.zeros(max_reqs + 1, device=device, dtype=torch.int32)
         self.epochs[-1] = -1  # Unbound graph rows share this sink.
         self.generation = 0
         self.scores: dict[int, torch.Tensor] = {}
+        self.slot_buffers: dict[int, torch.Tensor] = {}
         self.snapshot = torch.empty((max_reqs, 8), device=device, dtype=torch.int32)
         self.pending: Any = None
 
@@ -61,6 +63,8 @@ class EvictionStream:
     def admit(self, rows: torch.Tensor) -> None:
         # Admissions run outside capture, after the previous graph has joined.
         # Keep IDs in pool order. QLIH gathers the generation by pool row.
+        if self.demand:
+            return
         self.generation = self.generation % 0x7FFFFFFF + 1
         self.epochs.index_fill_(0, rows, self.generation)
 
@@ -80,40 +84,90 @@ class EvictionStream:
 class QlihFeGroup:
     """State for one index group, including a separate group for MTP step 0."""
 
-    def __init__(self, worker: EvictionStream, hot_slots: int) -> None:
+    def __init__(
+        self,
+        worker: EvictionStream,
+        hot_slots: int,
+        *,
+        tags: torch.Tensor | None = None,
+        host_pages: int = 0,
+        reserve: int = 1536,
+    ) -> None:
         if not 0 < hot_slots <= _MAX_SLOTS or hot_slots % 32:
             raise ValueError(f"QLIH requires a multiple of 32 hot slots in [32, {_MAX_SLOTS}], got {hot_slots}")
         self.worker = worker
-        pool = worker.max_reqs + 1
+        self.demand = tags is not None
+        self.tags = tags
+        self.reserve = reserve
         device = worker.device
-        self.reverse = torch.full((pool, hot_slots), -1, dtype=torch.int32, device=device)
-        self.state = torch.zeros((pool, 4), dtype=torch.int32, device=device)
-        self.candidates = torch.empty((pool, _CANDIDATES), dtype=torch.int32, device=device)
-        self.counts = torch.zeros(pool, dtype=torch.int32, device=device)
-        self.bitmap = torch.zeros((pool, hot_slots // 32), dtype=torch.int32, device=device)
+        pool = worker.max_reqs if self.demand else worker.max_reqs + 1
+        if tags is not None:
+            if tags.shape != (pool, hot_slots) or tags.dtype != torch.int32 or host_pages <= 0:
+                raise ValueError("Invalid A5 HiSparse hot tags or host page count")
+            self.inverse = torch.empty((pool, host_pages), dtype=torch.int32, device=device)
+            self.empty = torch.empty((pool, hot_slots), dtype=torch.int32, device=device)
+            self.meta = torch.empty((pool, 6), dtype=torch.int32, device=device)
+        else:
+            self.reverse = torch.full((pool, hot_slots), -1, dtype=torch.int32, device=device)
+            self.state = torch.zeros((pool, 4), dtype=torch.int32, device=device)
+            self.candidates = torch.empty((pool, _CANDIDATES), dtype=torch.int32, device=device)
+            self.counts = torch.zeros(pool, dtype=torch.int32, device=device)
+            self.bitmap = torch.zeros((pool, hot_slots // 32), dtype=torch.int32, device=device)
         self.eager_events = (torch.npu.Event(), torch.npu.Event())
         self.capture_events: list[tuple[Any, Any]] = []
 
+    def plan_buffers(self, batch: int, width: int) -> tuple[torch.Tensor, ...]:
+        # Plan runs one group ahead, after the prior selector consumed slots.
+        # FE still owns its group's inverse and empty list, never the shared slots.
+        buffers = self.worker.slot_buffers
+        if width not in buffers:
+            buffers[width] = torch.empty((self.worker.max_reqs, width), device=self.worker.device, dtype=torch.int16)
+        self.slots = buffers[width][:batch]
+        assert self.tags is not None
+        return self.tags, self.inverse[:batch], self.slots, self.empty[:batch], self.meta[:batch]
+
     def select(self, native: Any, args: dict[str, Any]) -> None:
         worker = self.worker
-        batch = args["req_pool_entries"].numel()
+        batch = args["actual_seq_lengths_key"].numel()
         if args["query"].shape[0] > worker.score_routes * batch:
             raise ValueError(f"QLIH query count exceeds the score buffer capacity ({worker.score_routes} routes)")
         worker.join()
-        pool = args["cache_slots_pool"]
-        scores = worker.score_buffer(pool.shape[1])[:batch]
-        snap = worker.snapshot[:batch]
-        native.hisparse_fused_quant_lightning_indexer_hit(
-            **args,
-            req_epochs=worker.epochs,
-            row_state=self.state,
-            evict_slots=self.candidates,
-            evict_counts=self.counts,
-            used_slot_bitmap=self.bitmap,
-            slot_src_pool=self.reverse,
-            score_keys=scores,
-            snapshot=snap,
-        )
+        scores = worker.score_buffer(args["index_block_table"].shape[1] * 128)[:batch]
+        if self.demand:
+            native.hisparse_quant_lightning_indexer_hit(
+                args["index_weights"],
+                args["query_dequant_scale"],
+                args["query"],
+                args["index_key_dequant_scale"],
+                args["index_key_cache"],
+                args["index_block_table"],
+                args["actual_seq_lengths_query"],
+                args["actual_seq_lengths_key"],
+                args["num_valid_rows"],
+                self.slots,
+                self.empty[:batch],
+                self.meta[:batch],
+                scores,
+                args["topk_src_ids"],
+                args["topk_dst_slots"],
+                args["topk_miss_counts"],
+                args["miss_src_ids"],
+                args["miss_dst_slots"],
+                args["miss_counts"],
+            )
+        else:
+            snap = worker.snapshot[:batch]
+            native.hisparse_fused_quant_lightning_indexer_hit(
+                **args,
+                req_epochs=worker.epochs,
+                row_state=self.state,
+                evict_slots=self.candidates,
+                evict_counts=self.counts,
+                used_slot_bitmap=self.bitmap,
+                slot_src_pool=self.reverse,
+                score_keys=scores,
+                snapshot=snap,
+            )
         if torch.npu.is_current_stream_capturing():
             ready, done = torch.npu.Event(), torch.npu.Event()
             self.capture_events.append((ready, done))
@@ -123,6 +177,20 @@ class QlihFeGroup:
         with torch.npu.stream(worker.stream):
             worker.stream.wait_event(ready)
             try:
+                if self.demand:
+                    native.hisparse_evict_slots(
+                        self.meta[:batch],
+                        scores,
+                        args["miss_src_ids"],
+                        args["miss_dst_slots"],
+                        args["miss_counts"],
+                        args["source_table"],
+                        self.inverse[:batch],
+                        self.tags,
+                        self.empty[:batch],
+                        self.reserve,
+                    )
+                    return
                 native.hisparse_find_evict(
                     snap,
                     scores,
@@ -130,7 +198,7 @@ class QlihFeGroup:
                     args["miss_src_ids"],
                     args["miss_dst_slots"],
                     args["miss_counts"],
-                    pool,
+                    args["cache_slots_pool"],
                     self.reverse,
                     self.state,
                     self.candidates,
@@ -141,7 +209,7 @@ class QlihFeGroup:
                 worker.pending = done
 
 
-def bind_qlih_fe(layers: dict[str, Any]) -> EvictionStream:
+def bind_qlih_fe(layers: dict[str, Any], reserve: int | None = None) -> EvictionStream:
     """Bind after Core has assigned the real hot tables, before any capture."""
     variant = get_current_hardware_profile().hisparse_qlih_dtype
     if variant is None:
@@ -164,7 +232,13 @@ def bind_qlih_fe(layers: dict[str, Any]) -> EvictionStream:
         if not runtime.is_group_leader:
             continue
         native = ops._load_native()
-        for op in ("hisparse_fused_quant_lightning_indexer_hit", "hisparse_find_evict"):
+        demand = variant == "fp8" and reserve is not None
+        required = (
+            ("hisparse_prepare_slots", "hisparse_quant_lightning_indexer_hit", "hisparse_evict_slots")
+            if demand
+            else ("hisparse_fused_quant_lightning_indexer_hit", "hisparse_find_evict")
+        )
+        for op in required:
             if not hasattr(native, op):
                 raise RuntimeError(f"Missing {op}. Rebuild the HiSparse operators and extension.")
         if worker is None:
@@ -173,10 +247,25 @@ def bind_qlih_fe(layers: dict[str, Any]) -> EvictionStream:
             raise RuntimeError("HiSparse QLIH requires a shared request state mapping across all groups")
         if ops.max_num_reqs != worker.max_reqs or ops.device != worker.device or ops.qlih_fe is not None:
             raise RuntimeError(f"HiSparse QLIH requires independent groups with matching request capacity at {name}")
-        ops.qlih_fe = QlihFeGroup(worker, runtime.hot_block_table.shape[1] * runtime.hot.block_size)
+        depth = runtime.hot_block_table.shape[1] * runtime.hot.block_size
+        if demand:
+            worker.demand = True
+            assert reserve is not None
+            ops.qlih_fe = QlihFeGroup(
+                worker,
+                depth,
+                tags=runtime.index_group.device_global_indices,
+                host_pages=runtime.host_cache.shape[0] // runtime.hot.block_size,
+                reserve=reserve,
+            )
+        else:
+            ops.qlih_fe = QlihFeGroup(worker, depth)
         groups += 1
     if worker is None:
         raise RuntimeError("HiSparse QLIH found no bound index group")
+    if worker.demand:
+        logger.info("[hisparse] A5 demand fill enabled (%d groups, %d empty slots/request)", groups, reserve)
+        return worker
     label = "A3 INT8" if index_dtype == torch.int8 else "A5"
     logger.info("[hisparse] %s QLIH + asynchronous FE enabled for %d index groups", label, groups)
     return worker

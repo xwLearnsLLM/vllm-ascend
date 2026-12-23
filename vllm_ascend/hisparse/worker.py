@@ -16,17 +16,18 @@ from vllm_ascend.hisparse.host_pool import AscendHiSparseOffloadManager, uses_me
 
 
 def _resolve_slot_invalidator(invalidate):
-    """Keep the Core hot-slot tags current only for groups still using Resolve."""
+    """Resolve and demand-fill both use the native physical host-row tags."""
 
-    def invalidate_resolve_groups(leaders, dst_slots, req_id_per_token):
-        # Inspect actual bindings at mirror time, including deferred draft writes.
-        # LIM owns a separate source -> hot map. Host DMA and page recycling
-        # remain the responsibility of the Core worker for every group.
-        resolve = [leader for leader in leaders if getattr(getattr(leader, "cache_ops", None), "fused", None) is None]
-        if resolve:
-            invalidate(resolve, dst_slots, req_id_per_token)
+    def invalidate_tagged_groups(leaders, dst_slots, req_id_per_token):
+        tagged = []
+        for leader in leaders:
+            fused = getattr(getattr(leader, "cache_ops", None), "fused", None)
+            if fused is None or getattr(getattr(fused, "qlih_fe", None), "demand", False) is True:
+                tagged.append(leader)
+        if tagged:
+            invalidate(tagged, dst_slots, req_id_per_token)
 
-    return invalidate_resolve_groups
+    return invalidate_tagged_groups
 
 
 class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):

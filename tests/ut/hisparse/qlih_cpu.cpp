@@ -4,6 +4,8 @@
 #include <cassert>
 #include <vector>
 
+#include "hisparse_prepare_slots/op_kernel_aicpu/hisparse_prepare_slots.h"
+#include "hisparse_evict_slots/op_kernel_aicpu/hisparse_evict_slots.h"
 #include "hisparse_find_evict/op_kernel_aicpu/hisparse_find_evict.h"
 
 #define __aicore__
@@ -44,7 +46,99 @@ static void TestArch22Merge() {
   assert(merge.MergePrefixes(512) == -1);
 }
 
+// Two requests in reverse state order, plus graph padding. Host block IDs
+// differ from logical pages. The second request fits in hot in its entirety.
+static void TestDemandSlots() {
+  constexpr int rows = 3, pages = 18, pitch = 128 * pages, depth = 128, host = 64;
+  int starts[] = {0, 4, 5, 5}, ids[] = {0, 0, 0, 0, 1}, lengths[] = {pitch, pitch, 0}, states[] = {1, 0, -1};
+  int hot[] = {8, 9, 0}, previousHot[4]{}, previousPages[4] = {-1, -1, -1, -1}, previousSeq[4]{};
+  int source[rows * pages]{}, resident[rows * pages]{}, tables[3 * rows * pages]{}, valid = 0, ends[rows]{};
+  std::fill_n(resident, rows * pages, 1);
+  for (int j = 0; j < pages; ++j) {
+    source[j] = 50 - j;
+    source[pages + j] = j + 2;
+  }
+  resident[pages] = resident[pages + 1] = resident[1] = 0;
+  int tags[rows * depth]{}, inverse[rows * host]{}, empty[rows * depth]{}, meta[rows * 6]{};
+  int16_t slots[rows * pitch]{};
+  hisparse_slots::Batch b{rows,
+                          rows,
+                          5,
+                          pages,
+                          1,
+                          starts,
+                          ids,
+                          lengths,
+                          states,
+                          {source, pages, pages},
+                          {resident, pages, pages},
+                          {hot, 1, 1},
+                          previousHot,
+                          previousPages,
+                          previousSeq,
+                          tables,
+                          &valid,
+                          ends};
+  hisparse_slots::Demand d{depth, pitch, host, tags, inverse, slots, empty, meta};
+  auto prepare = [&]() {
+    assert(hisparse_slots::Prepare(b, d));
+    for (int i = 0; i < rows; ++i) assert(hisparse_slots::PrepareRow(b, d, i));
+    assert(valid == 2 && ends[0] == 4 && ends[1] == 5 && ends[2] == 5 && meta[12] == -1);
+  };
+  prepare();
+  assert(meta[0] == 1 && meta[2] == depth && meta[5] == 256 && meta[11] == 128);
+  assert(slots[0] == -2 && slots[256] == -1 && slots[pitch] == -1 && slots[pitch + 128] == -2);
+  for (int j = 0; j < depth; ++j) assert(empty[j] == j && tags[depth + j] == -1);
+  std::vector<uint16_t> scores(rows * 4 * pitch);
+  std::vector<int> src(rows * 32768), dst(rows * 32768);
+  int count[] = {128, 128, 0};
+  for (int i = 0; i < depth; ++i) {
+    src[i] = i;
+    src[32768 + i] = 128 + i;
+    dst[i] = dst[32768 + i] = i;
+    scores[i] = i;
+  }
+  scores[3 * pitch] = 999;
+  hisparse::demand::Batch fe{rows,
+                             rows,
+                             pitch,
+                             4,
+                             depth,
+                             host,
+                             pages,
+                             3,
+                             meta,
+                             scores.data(),
+                             src.data(),
+                             dst.data(),
+                             count,
+                             tables,
+                             inverse,
+                             tags,
+                             reinterpret_cast<uint32_t*>(empty)};
+  for (int i = 0; i < rows; ++i) assert(hisparse::demand::Commit(fe, i));
+  prepare();
+  assert(meta[2] == 3 && slots[0] == 0 && empty[0] == 1 && empty[1] == 2 && empty[2] == 3);
+  assert(meta[8] == 0 && slots[pitch + 128] == 0 && tags[0] == 3 * 128);
+  count[0] = -1;
+  assert(!hisparse::demand::Commit(fe, 0));
+  count[0] = 1;
+  src[0] = 129;
+  dst[0] = 1;
+  fe.target = 0;
+  assert(hisparse::demand::Commit(fe, 0));
+  prepare();
+  assert(slots[129] == 1 && meta[2] == 2);
+  hot[0]++;
+  prepare();
+  assert(meta[2] == depth && meta[8] == 0);
+  source[1] = source[0];
+  assert(hisparse_slots::Prepare(b, d));
+  assert(!hisparse_slots::PrepareRow(b, d, 0));
+}
+
 int main() {
+  TestDemandSlots();
   TestArch22Merge();
   // DMA updates to the final count must never share a line with scalar length reads.
   for (uint32_t scoreRoutes : {4U, 5U, 14U}) {

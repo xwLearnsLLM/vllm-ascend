@@ -224,6 +224,50 @@ class TestPlanPipeline(unittest.TestCase):
             + ["fork", ("prepare", [260]), "enter", "prolog", "join", "qlih", "copy"],
         )
 
+    def test_a5_demand_slots_share_only_transient_inverse_and_scores(self):
+        plans, hits, commits = [], [], []
+        for layer in self.layers.values():
+            cache = layer.impl.hisparse_cache
+            ops = cache.runtime.cache_ops.fused
+            ops.prepare_host_view(cache)
+            if not cache.runtime.is_group_leader:
+                continue
+            cache.runtime.index_group = SimpleNamespace(
+                device_global_indices=torch.full((8, 6 * 128), -1, dtype=torch.int32)
+            )
+            ops._native.hisparse_prepare_slots = lambda *args: plans.append(args)
+            ops._native.hisparse_quant_lightning_indexer_hit = lambda *args: hits.append(args)
+            ops._native.hisparse_evict_slots = lambda *args: commits.append(args)
+            ops._native.hisparse_prepare_plan = Mock(side_effect=AssertionError("unexpected legacy plan"))
+            ops._native.hisparse_fused_quant_lightning_indexer_hit = Mock(side_effect=AssertionError("old QLIH"))
+            ops._native.hisparse_find_evict = Mock(side_effect=AssertionError("old FE"))
+        worker = bind_qlih_fe(self.layers, reserve=317)
+        for name, layer in self.layers.items():
+            impl = layer.impl
+            cache = impl.hisparse_cache
+            ops = cache.runtime.cache_ops.fused
+            with self.pipe.layer(self.ctx, name, cache, self.metadata[name]) as plan:
+                if not impl.skip_topk:
+                    self._select_qlih(ops, cache, plan)
+                self.assertEqual(plan.copy_is_first_fill.tolist(), [0])
+                ops.copy_sfa(plan, cache, torch.zeros(4, 8, 512), torch.zeros(4, 8, 64), 0.125)
+        self.pipe.finish(failed=False)
+        self.assertIsNone(worker.pending)
+        self.assertEqual(len(hits), 2)
+        for plan, hit, fe in zip(plans, hits, commits, strict=True):
+            self.assertEqual(hit[9].dtype, torch.int16)
+            self.assertEqual(plan[15].data_ptr(), hit[9].data_ptr())
+            self.assertEqual(plan[13].data_ptr(), fe[7].data_ptr())
+            self.assertEqual(plan[14].data_ptr(), fe[6].data_ptr())
+            self.assertEqual(hit[10].data_ptr(), fe[8].data_ptr())
+            self.assertEqual(hit[11].data_ptr(), fe[0].data_ptr())
+            self.assertEqual(hit[12].data_ptr(), fe[1].data_ptr())
+            self.assertEqual(fe[-1], 317)
+        self.assertEqual(hits[0][9].data_ptr(), hits[1][9].data_ptr())
+        self.assertEqual(hits[0][12].data_ptr(), hits[1][12].data_ptr())
+        self.assertNotEqual(commits[0][7].data_ptr(), commits[1][7].data_ptr())
+        self.assertNotEqual(commits[0][8].data_ptr(), commits[1][8].data_ptr())
+
     def test_split_selector_joins_on_score_reuse_and_graph_exit(self):
         hits, commits = [], []
 

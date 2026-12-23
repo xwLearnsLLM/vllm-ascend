@@ -87,9 +87,16 @@ class Inputs:
         )
 
         return partial(
-            quant_lightning_indexer, **args, metadata=native, query=self.query, key=self.key,
-            weights=self.w.float(), query_dequant_scale=self.qs, key_dequant_scale=self.ks,
-            block_table=self.table, return_value=0,
+            quant_lightning_indexer,
+            **args,
+            metadata=native,
+            query=self.query,
+            key=self.key,
+            weights=self.w.float(),
+            query_dequant_scale=self.qs,
+            key_dequant_scale=self.ks,
+            block_table=self.table,
+            return_value=0,
         )
 
 
@@ -110,23 +117,64 @@ class Case:
         self.history = buf(b + 1).fill_(-1)
         ns = torch.ops._C_ascend
         self.prepare = partial(
-            ns.hisparse_prepare_slots, x.starts, device(np.arange(b).repeat(q)), x.seq, x.states,
-            x.host, x.resident, x.hot_table, buf(b + 1, h // PAGE), self.history,
-            buf(b + 1), tables, valid, ends, self.tags, self.inverse,
-            self.slots, self.empty, self.meta, 1,
+            ns.hisparse_prepare_slots,
+            x.starts,
+            device(np.arange(b).repeat(q)),
+            x.seq,
+            x.states,
+            x.host,
+            x.resident,
+            x.hot_table,
+            buf(b + 1, h // PAGE),
+            self.history,
+            buf(b + 1),
+            tables,
+            valid,
+            ends,
+            self.tags,
+            self.inverse,
+            self.slots,
+            self.empty,
+            self.meta,
+            1,
         )
         self.src, self.dst, self.row_counts = buf(x.t, 1, K), buf(x.t, 1, K), buf(x.t)
         self.copy, self.victims, self.counts = buf(b, 32768), buf(b, 32768), buf(b)
         self.scores = buf(b, 4, x.blocks * PAGE, dtype=torch.uint16)
         self.hit = partial(
-            ns.hisparse_quant_lightning_indexer_hit, x.w, x.qs, x.query, x.ks, x.key,
-            x.table, ends, x.seq, valid, self.slots, self.empty, self.meta,
-            self.scores, self.src, self.dst, self.row_counts, self.copy,
-            self.victims, self.counts,
+            ns.hisparse_quant_lightning_indexer_hit,
+            x.w,
+            x.qs,
+            x.query,
+            x.ks,
+            x.key,
+            x.table,
+            ends,
+            x.seq,
+            valid,
+            self.slots,
+            self.empty,
+            self.meta,
+            self.scores,
+            self.src,
+            self.dst,
+            self.row_counts,
+            self.copy,
+            self.victims,
+            self.counts,
         )
         self.fe = partial(
-            ns.hisparse_evict_slots, self.meta, self.scores, self.copy,
-            self.victims, self.counts, tables[0], self.inverse, self.tags, self.empty, reserve,
+            ns.hisparse_evict_slots,
+            self.meta,
+            self.scores,
+            self.copy,
+            self.victims,
+            self.counts,
+            tables[0],
+            self.inverse,
+            self.tags,
+            self.empty,
+            reserve,
         )
         self.prepare()  # initialize history and start with no valid slots
 
@@ -166,7 +214,7 @@ class Case:
         for i in range(x.b):
             base = (i * x.blocks + 1) * PAGE
             inv = np.full(x.blocks * PAGE, -2, dtype=np.int32)
-            inv[x.offload:] = -1
+            inv[x.offload :] = -1
             valid = np.flatnonzero(initial[i] >= 0)
             inv[initial[i, valid] - base] = valid
             rows = slice(i * x.q, (i + 1) * x.q)
@@ -177,12 +225,12 @@ class Case:
             slots = targets[i, :n]
             assert len(np.unique(slots)) == n and np.all((slots >= 0) & (slots < x.hot))
             free = np.flatnonzero(initial[i] < 0)
-            np.testing.assert_array_equal(slots[:len(free)], free[:n])
+            np.testing.assert_array_equal(slots[: len(free)], free[:n])
             assert not np.intersect1d(slots, inv[src[rows]]).size
             for r in range(rows.start, rows.stop):
                 misses = np.sort(src[r][inv[src[r]] == -2])
                 assert row_counts[r] == len(misses)
-                np.testing.assert_array_equal(src[r, :len(misses)], misses)
+                np.testing.assert_array_equal(src[r, : len(misses)], misses)
             inv[union] = slots
             np.testing.assert_array_equal(dst[rows], inv[src[rows]])
             final = initial[i].copy()
@@ -190,7 +238,7 @@ class Case:
             need = min(self.reserve, x.hot) - (final < 0).sum()
             if need > 0:
                 occupied = np.flatnonzero(final >= 0)
-                scores = keys[i, :x.q, :][:, final[occupied] - base].max(0)
+                scores = keys[i, : x.q, :][:, final[occupied] - base].max(0)
                 victims = occupied[np.argsort(scores, kind="stable")[:need]]
                 final[victims] = -1
             np.testing.assert_array_equal(after[i], final)
@@ -217,7 +265,9 @@ def profile(cases, output, iters):
         activities=[p.ProfilerActivity.NPU],
         schedule=p.schedule(wait=0, warmup=1, active=1, repeat=1),
         on_trace_ready=p.tensorboard_trace_handler(str(output.resolve())),
-        with_stack=False, record_shapes=False, profile_memory=False,
+        with_stack=False,
+        record_shapes=False,
+        profile_memory=False,
     ) as prof:
         run(1)
         prof.step()
@@ -225,8 +275,12 @@ def profile(cases, output, iters):
         prof.step()
     paths = list(output.rglob("kernel_details.csv"))
     assert len(paths) == 1, paths
-    ops = {"cann": "quantlightningindexer", "lih": "lightningindexerhit",
-           "plan": "hisparseprepareslots", "fe": "hisparseevictslots"}
+    ops = {
+        "cann": "quantlightningindexer",
+        "lih": "lightningindexerhit",
+        "plan": "hisparseprepareslots",
+        "fe": "hisparseevictslots",
+    }
     samples = {k: [] for k in ops}
     with paths[0].open(encoding="utf-8-sig") as stream:
         for row in csv.DictReader(stream):
@@ -243,7 +297,7 @@ def profile(cases, output, iters):
         data.sort()
     for i, case in enumerate(cases):
         x = case.x
-        times = {k: round(median(v for _, v in a[i * iters:(i + 1) * iters]), 3) for k, a in samples.items()}
+        times = {k: round(median(v for _, v in a[i * iters : (i + 1) * iters]), 3) for k, a in samples.items()}
         times["delta"] = round(times["lih"] - times["cann"], 3)
         print("RESULT", json.dumps(dict(bs=x.b, q=x.q, length=x.length, miss=case.miss, **times)))
 

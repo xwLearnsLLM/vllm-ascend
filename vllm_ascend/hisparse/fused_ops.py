@@ -25,13 +25,11 @@ as arguments: the hot budget is the number of leading non-null
 ``hot_block_table`` entries times ``kv_block_size``, an offloaded block is a null
 ``resident_block_table`` entry, and both tables share Core's null marker. The
 plan shows LIM at most 255 hot columns per request, the
-budget range the kernel takes (see plan_for_batch). LIM
-works on source token ids, so it never needs the source table. The kernels own
-the hot bookkeeping: ``cache_slots_pool`` (source token -> hot slot,
-``CACHE_SLOT_NULL`` = not resident) is this module's buffer, written by LIM, not
-Core's resolver state. ``request_state`` is replaced by ``is_first_fill``: 1 when
-the kernel's per-request history cannot be extended (first LIM call, hot region
-allocated or freed, rewound sequence), 0 when it can. ``num_valid_rows`` bounds
+budget range the kernel takes (see plan_for_batch). A5 PreparePlan inverts
+Core's physical host tags into temporary int16 slots and lists empty slots
+for LIH. FE commits only the tags. A3 retains the persistent int32 forward
+pool and first-fill history. Two zero flags keep the ordinary A5 selector
+and Copy-SFA ABI unchanged. The valid row count bounds
 the real requests; graph padding appends the rest. ``dst_slot = -1`` means "no
 hot slot" (null).
 
@@ -673,13 +671,21 @@ class AscendHiSparseFusedOps:
                 reuse_topk=True,
             )
         block = attn_metadata.block_size
-        if pipeline is None:
+        demand = getattr(self.qlih_fe, "demand", False) is True
+        if pipeline is None and not demand:
             source, resident, hot = self._prepare_torch(cache, leader, attn_metadata, layer_name)
         else:
+            extra = ()
             tables = self._block_tables
-            if tables is None or cache is not leader or num_prefill or num_prefills:
+            if demand:
+                assert self.qlih_fe is not None
+                tables = self._block_table_buffer(
+                    cache.block_table.shape[1], host_table.shape[1], runtime.hot_block_table.shape[1]
+                )
+                extra = self.qlih_fe.plan_buffers(num_decodes, tables.shape[2] * block)
+            if tables is None or cache is not leader or (pipeline is not None and (num_prefill or num_prefills)):
                 raise RuntimeError(f"HiSparse AICPU requires a bound decode leader (layer={layer_name})")
-            self._load_native().hisparse_prepare_plan(
+            common = (
                 attn_metadata.query_start_loc[: num_decodes + 1],
                 attn_metadata.req_id_per_token,
                 attn_metadata.seq_lens[:num_decodes],
@@ -692,13 +698,20 @@ class AscendHiSparseFusedOps:
                 self._last_seq,
                 tables,
                 self.num_valid_rows,
-                self.pool_entries[:num_decodes],
-                self.query_ends[:num_decodes],
-                self.seq_lens[:num_decodes],
-                self.is_first_fill[:num_decodes],
-                self.copy_is_first_fill[:num_decodes],
-                self._page_stride(cache, layer_name),
             )
+            stride = self._page_stride(cache, layer_name)
+            if demand:
+                self._load_native().hisparse_prepare_slots(*common, self.query_ends[:num_decodes], *extra, stride)
+            else:
+                self._load_native().hisparse_prepare_plan(
+                    *common,
+                    self.pool_entries[:num_decodes],
+                    self.query_ends[:num_decodes],
+                    self.seq_lens[:num_decodes],
+                    self.is_first_fill[:num_decodes],
+                    self.copy_is_first_fill[:num_decodes],
+                    stride,
+                )
             source = tables[_SOURCE_TABLE, :num_decodes]
             resident = tables[_RESIDENT_TABLE, :num_decodes]
             hot = tables[_HOT_TABLE, :num_decodes]
@@ -713,7 +726,7 @@ class AscendHiSparseFusedOps:
             is_first_fill=self.is_first_fill[:num_decodes],
             copy_is_first_fill=self.copy_is_first_fill[:num_decodes],
             query_ends=self.query_ends[:num_decodes],
-            seq_lens=self.seq_lens[:num_decodes],
+            seq_lens=attn_metadata.seq_lens[:num_decodes] if demand else self.seq_lens[:num_decodes],
             source_table=source,
             resident_table=resident,
             hot_table=hot,
@@ -991,10 +1004,7 @@ class AscendHiSparseFusedOps:
         # QLIH takes a uint32 row stride on A3 and A5, so a row-strided
         # BF16 slice after the projected key can be read in place.
         index_weights = weights[:tokens]
-        if not (
-            index_weights.stride(1) == 1
-            and n_head <= index_weights.stride(0) <= 0xFFFFFFFF
-        ):
+        if not (index_weights.stride(1) == 1 and n_head <= index_weights.stride(0) <= 0xFFFFFFFF):
             index_weights = index_weights.contiguous()
         lim_args = dict(
             index_weights=index_weights,
@@ -1003,16 +1013,9 @@ class AscendHiSparseFusedOps:
             index_key_dequant_scale=key_scale,
             index_key_cache=index_cache,
             index_block_table=index_table,
-            kv_block_size=plan.block_size,
-            resident_hot_block_null_value=self.resident_null_block,
-            resident_block_table=plan.resident_table,
-            hot_block_table=plan.hot_table,
             actual_seq_lengths_query=plan.query_ends,
             actual_seq_lengths_key=plan.seq_lens,
             num_valid_rows=plan.num_valid_rows,
-            is_first_fill=plan.is_first_fill,
-            req_pool_entries=plan.pool_entries,
-            cache_slots_pool=self._pool(index_table.shape[1]),
             topk_src_ids=self.topk_src[rows],
             topk_dst_slots=self.topk_dst[rows],
             topk_miss_counts=self.topk_miss_counts[rows],
@@ -1022,6 +1025,18 @@ class AscendHiSparseFusedOps:
             miss_dst_slots=self.miss_dst[requests, 0],
             miss_counts=self.miss_counts[: plan.num_decodes],
         )
+        if getattr(self.qlih_fe, "demand", False) is True:
+            lim_args["source_table"] = plan.source_table
+        else:
+            lim_args.update(
+                kv_block_size=plan.block_size,
+                resident_hot_block_null_value=self.resident_null_block,
+                resident_block_table=plan.resident_table,
+                hot_block_table=plan.hot_table,
+                is_first_fill=plan.is_first_fill,
+                req_pool_entries=plan.pool_entries,
+                cache_slots_pool=self._pool(index_table.shape[1]),
+            )
         # One-shot bring-up diagnostics, kept at debug level: the kernel
         # adapter rejects non-contiguous inputs without naming them, and the
         # shape dump lets us diff inputs against the upstream call site. The
