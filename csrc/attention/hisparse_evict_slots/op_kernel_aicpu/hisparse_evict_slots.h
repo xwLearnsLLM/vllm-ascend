@@ -46,8 +46,14 @@ inline bool Commit(const Batch &b, int i)
     if (s[5] <= cap || need <= 0 || length - q + 1 <= 2048) return true;
     const auto *score = b.scores + int64_t(i) * b.routes * b.pitch;
     auto *keys = b.scratch + int64_t(i) * b.depth;
+    // Walk a contiguous window of live tags. Rotate the start as decoding
+    // advances so repeated small refills do not churn the same slots.
+    // Score at least four candidates per eviction, or the entire live set.
+    const int sample = std::max(256, 4 * need);
+    const int start = (uint32_t(length) * 0x9e3779b9U) % uint32_t(cap);
     int n = 0;
-    for (int slot = 0; slot < cap; ++slot) {
+    for (int j = 0; j < cap && n < sample; ++j) {
+        const int slot = start + j < cap ? start + j : start + j - cap;
         const int tag = tags[slot];
         if (tag < 0) continue;
         if (tag / 128 >= b.pages) return false;

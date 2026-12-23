@@ -27,7 +27,8 @@ A higher target leaves less space for cached hits.
   The union consumes the empty IDs in order. Only overflow builds a temporary bitmap to exclude all current hits and already assigned slots.
   Remaining slots are chosen in slot order without scoring. Cold starts use the same path with all slots empty.
 - FE commits copied tags, then invalidates enough low-scoring tags to restore the target.
-  It ranks a token by the maximum key over valid query rows, breaking ties by slot ID.
+  It samples up to `max(256, 4 * need)` live slots, rotating the start with sequence length and wrapping once.
+  Within that sample it ranks a token by the maximum key over valid query rows, breaking ties by slot ID.
   When the entire offloaded region fits, FE keeps every valid tag.
   FE never writes KV data or the active Copy-SFA plan.
 - The main stream runs LIH and Copy-SFA. FE starts after LIH. The next group's preparation can reuse the token-to-slot scratch after the previous selector has consumed it.

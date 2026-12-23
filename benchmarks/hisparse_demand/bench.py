@@ -237,9 +237,11 @@ class Case:
             final[slots] = union + base
             need = min(self.reserve, x.hot) - (final < 0).sum()
             if need > 0:
-                occupied = np.flatnonzero(final >= 0)
+                start = ((x.length * 0x9E3779B9) & 0xFFFFFFFF) % x.hot
+                order = np.roll(np.arange(x.hot), -start)
+                occupied = order[final[order] >= 0][: max(256, 4 * need)]
                 scores = keys[i, : x.q, :][:, final[occupied] - base].max(0)
-                victims = occupied[np.argsort(scores, kind="stable")[:need]]
+                victims = occupied[np.lexsort((occupied, scores))[:need]]
                 final[victims] = -1
             np.testing.assert_array_equal(after[i], final)
         return counts.tolist()
