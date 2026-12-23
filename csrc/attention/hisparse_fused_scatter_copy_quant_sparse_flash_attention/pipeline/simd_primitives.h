@@ -299,6 +299,7 @@ asc_loadalign_brc(v231, buf160 + t230);
     }
 }
 
+template<int Rows>
 __simd_vf__ inline void SoftmaxFirst(__ubuf__ float* buf253, __ubuf__ float* buf254, __ubuf__ float* buf255, float arg256, __ubuf__ bfloat16_t* buf257)
 {
     vector_bool vmask;
@@ -313,7 +314,7 @@ __simd_vf__ inline void SoftmaxFirst(__ubuf__ float* buf253, __ubuf__ float* buf
     vector_bool mask263 = asc_update_mask_b32(rem264);
     cannbotdsl_92::cannbotdsl_squeeze_store_init();
     #pragma unroll 1
-    for (int32_t i265 = 0; i265 < 32; i265 = (int32_t)((uint32_t)i265 + (uint32_t)1)) {
+    for (int32_t i265 = 0; i265 < Rows; i265 = (int32_t)((uint32_t)i265 + (uint32_t)1)) {
         int32_t t266 = i265 * 128;
         int32_t t267 = t266;
         vector_float v268;
@@ -342,7 +343,7 @@ __simd_vf__ inline void SoftmaxFirst(__ubuf__ float* buf253, __ubuf__ float* buf
         cannbotdsl_92::cannbotdsl_squeeze_store_init();
     }
     #pragma unroll 1
-    for (int32_t i279 = 0; i279 < 32; i279 = (int32_t)((uint32_t)i279 + (uint32_t)1)) {
+    for (int32_t i279 = 0; i279 < Rows; i279 = (int32_t)((uint32_t)i279 + (uint32_t)1)) {
         int32_t t280 = i279 * 128;
         int32_t t281 = t280;
         vector_float v282;
@@ -387,6 +388,7 @@ asc_loadalign_brc(v286, buf253 + t285);
     }
 }
 
+template<int Rows>
 __simd_vf__ inline void SoftmaxNext(__ubuf__ float* buf303, __ubuf__ float* buf304, float arg305, __ubuf__ float* buf306, __ubuf__ float* buf307, __ubuf__ bfloat16_t* buf308)
 {
     vector_bool vmask;
@@ -394,7 +396,7 @@ __simd_vf__ inline void SoftmaxNext(__ubuf__ float* buf303, __ubuf__ float* buf3
     vector_store_unalign _sua_buf304;
     vector_bool mask309 = asc_create_mask_b32(PAT_ALL);
     vector_bool mask310 = asc_create_mask_b16(PAT_ALL);
-    uint32_t rem312 = 64;
+    uint32_t rem312 = Rows * 2;
     vector_bool mask311 = asc_update_mask_b32(rem312);
     uint32_t rem314 = 2;
     vector_bool mask313 = asc_update_mask_b32(rem314);
@@ -407,7 +409,7 @@ __simd_vf__ inline void SoftmaxNext(__ubuf__ float* buf303, __ubuf__ float* buf3
     asc_mul_scalar(v317, v315, arg305, mask311);
     cannbotdsl_92::cannbotdsl_squeeze_store_init();
     #pragma unroll 1
-    for (int32_t i318 = 0; i318 < 32; i318 = (int32_t)((uint32_t)i318 + (uint32_t)1)) {
+    for (int32_t i318 = 0; i318 < Rows; i318 = (int32_t)((uint32_t)i318 + (uint32_t)1)) {
         int32_t t319 = i318 * 128;
         int32_t t320 = t319;
         vector_float v321;
@@ -443,7 +445,7 @@ asc_loadalign_brc(v329, buf303 + t328);
     asc_storealign(buf307 + 0, v335, mask311);
     cannbotdsl_92::cannbotdsl_squeeze_store_init();
     #pragma unroll 1
-    for (int32_t i336 = 0; i336 < 32; i336 = (int32_t)((uint32_t)i336 + (uint32_t)1)) {
+    for (int32_t i336 = 0; i336 < Rows; i336 = (int32_t)((uint32_t)i336 + (uint32_t)1)) {
         int32_t t337 = i336 * 128;
         int32_t t338 = t337;
         vector_float v339;
@@ -495,6 +497,7 @@ asc_loadalign_brc(v343, buf303 + t342);
     }
 }
 
+template<int Rows>
 __simd_vf__ inline void SoftmaxFirstMasked(int32_t arg362, __ubuf__ float* buf363, __ubuf__ float* buf364, __ubuf__ float* buf365, float arg366, __ubuf__ bfloat16_t* buf367)
 {
     vector_bool vmask;
@@ -522,7 +525,7 @@ __simd_vf__ inline void SoftmaxFirstMasked(int32_t arg362, __ubuf__ float* buf36
     asc_ge_scalar(m381, v379, arg362, mask369);
     cannbotdsl_92::cannbotdsl_squeeze_store_init();
     #pragma unroll 1
-    for (int32_t i382 = 0; i382 < 32; i382 = (int32_t)((uint32_t)i382 + (uint32_t)1)) {
+    for (int32_t i382 = 0; i382 < Rows; i382 = (int32_t)((uint32_t)i382 + (uint32_t)1)) {
         int32_t t383 = i382 * 128;
         int32_t t384 = t383;
         vector_float v385;
@@ -555,7 +558,7 @@ __simd_vf__ inline void SoftmaxFirstMasked(int32_t arg362, __ubuf__ float* buf36
         cannbotdsl_92::cannbotdsl_squeeze_store_init();
     }
     #pragma unroll 1
-    for (int32_t i398 = 0; i398 < 32; i398 = (int32_t)((uint32_t)i398 + (uint32_t)1)) {
+    for (int32_t i398 = 0; i398 < Rows; i398 = (int32_t)((uint32_t)i398 + (uint32_t)1)) {
         int32_t t399 = i398 * 128;
         int32_t t400 = t399;
         vector_float v401;
@@ -604,6 +607,7 @@ asc_loadalign_brc(v407, buf363 + t406);
     }
 }
 
+template<int Rows>
 __simd_vf__ inline void SoftmaxNextMasked(__ubuf__ float* buf424, __ubuf__ float* buf425, float arg426, int32_t arg427, __ubuf__ float* buf428, __ubuf__ float* buf429, __ubuf__ bfloat16_t* buf430)
 {
     vector_bool vmask;
@@ -611,7 +615,7 @@ __simd_vf__ inline void SoftmaxNextMasked(__ubuf__ float* buf424, __ubuf__ float
     vector_store_unalign _sua_buf425;
     vector_bool mask431 = asc_create_mask_b32(PAT_ALL);
     vector_bool mask432 = asc_create_mask_b16(PAT_ALL);
-    uint32_t rem434 = 64;
+    uint32_t rem434 = Rows * 2;
     vector_bool mask433 = asc_update_mask_b32(rem434);
     uint32_t rem436 = 2;
     vector_bool mask435 = asc_update_mask_b32(rem436);
@@ -637,7 +641,7 @@ __simd_vf__ inline void SoftmaxNextMasked(__ubuf__ float* buf424, __ubuf__ float
     asc_ge_scalar(m446, v444, arg427, mask431);
     cannbotdsl_92::cannbotdsl_squeeze_store_init();
     #pragma unroll 1
-    for (int32_t i447 = 0; i447 < 32; i447 = (int32_t)((uint32_t)i447 + (uint32_t)1)) {
+    for (int32_t i447 = 0; i447 < Rows; i447 = (int32_t)((uint32_t)i447 + (uint32_t)1)) {
         int32_t t448 = i447 * 128;
         int32_t t449 = t448;
         vector_float v450;
@@ -677,7 +681,7 @@ asc_loadalign_brc(v460, buf424 + t459);
     asc_storealign(buf429 + 0, v466, mask433);
     cannbotdsl_92::cannbotdsl_squeeze_store_init();
     #pragma unroll 1
-    for (int32_t i467 = 0; i467 < 32; i467 = (int32_t)((uint32_t)i467 + (uint32_t)1)) {
+    for (int32_t i467 = 0; i467 < Rows; i467 = (int32_t)((uint32_t)i467 + (uint32_t)1)) {
         int32_t t468 = i467 * 128;
         int32_t t469 = t468;
         vector_float v470;
@@ -733,11 +737,12 @@ asc_loadalign_brc(v476, buf424 + t475);
     }
 }
 
+template<int Rows>
 __simd_vf__ inline void FinalizeStatistics(__ubuf__ float* buf495, __ubuf__ float* buf496, float arg497)
 {
     vector_bool vmask;
     for (int32_t i498 = 0; i498 < 1; i498 = (int32_t)((uint32_t)i498 + (uint32_t)1)) {
-        uint32_t rem500 = 32;
+        uint32_t rem500 = Rows;
         vector_bool mask499 = asc_update_mask_b32(rem500);
         vector_float v501;
         asc_loadalign(v501, buf495 + 0);
@@ -768,12 +773,13 @@ __simd_vf__ inline void TouchAccumulator(__ubuf__ float* buf685)
     }
 }
 
+template<int Rows>
 __simd_vf__ inline void NormalizeOutput(__ubuf__ float* buf695, __ubuf__ float* buf696, __ubuf__ bfloat16_t* buf697)
 {
     vector_bool vmask;
     float c698 = 1.0f;
     vector_bool mask699 = asc_create_mask_b32(PAT_ALL);
-    for (int32_t i700 = 0; i700 < 32; i700 = (int32_t)((uint32_t)i700 + (uint32_t)1)) {
+    for (int32_t i700 = 0; i700 < Rows; i700 = (int32_t)((uint32_t)i700 + (uint32_t)1)) {
         vector_float v701;
         asc_duplicate_scalar(v701, c698);
         int32_t t702 = i700;
@@ -832,12 +838,13 @@ asc_loadalign_brc(v703, buf695 + t702);
     }
 }
 
+template<int Rows>
 __simd_vf__ inline void UpdateFinalOutput(__ubuf__ float* buf737, __ubuf__ float* buf738, __ubuf__ float* buf739, __ubuf__ float* buf740, __ubuf__ bfloat16_t* buf741)
 {
     vector_bool vmask;
     float c742 = 1.0f;
     vector_bool mask743 = asc_create_mask_b32(PAT_ALL);
-    for (int32_t i744 = 0; i744 < 32; i744 = (int32_t)((uint32_t)i744 + (uint32_t)1)) {
+    for (int32_t i744 = 0; i744 < Rows; i744 = (int32_t)((uint32_t)i744 + (uint32_t)1)) {
         int32_t t745 = i744 * 2;
         int32_t t746 = t745;
         vector_float v747;
@@ -916,11 +923,12 @@ asc_loadalign_brc(v750, buf738 + t749);
     }
 }
 
+template<int Rows>
 __simd_vf__ inline void UpdateOutput(__ubuf__ float* buf889, __ubuf__ float* buf890, __ubuf__ float* buf891)
 {
     vector_bool vmask;
     vector_bool mask892 = asc_create_mask_b32(PAT_ALL);
-    for (int32_t i893 = 0; i893 < 32; i893 = (int32_t)((uint32_t)i893 + (uint32_t)1)) {
+    for (int32_t i893 = 0; i893 < Rows; i893 = (int32_t)((uint32_t)i893 + (uint32_t)1)) {
         int32_t t894 = i893 * 2;
         int32_t t895 = t894;
         vector_float v896;

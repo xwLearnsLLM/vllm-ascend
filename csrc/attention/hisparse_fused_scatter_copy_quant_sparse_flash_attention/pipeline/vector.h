@@ -8,7 +8,11 @@ struct TileTask {
     bool first = false, last = false;
 };
 
-template<class Context, class Refiller> class VectorPipeline {
+template<class Context, class Refiller, int QueryHeads = Heads>
+class VectorPipeline {
+    // Both AIVs still prepare 32 KV rows per half. Only the query head
+    // dimension of the dual-destination QK/PV and softmax changes.
+    static constexpr int Rows = QueryHeads / 2;
     const Context& a;
     int core, sub, kvCursor = 0, probabilityCursor = 0, tick = 0, cacheHint = 0;
     TileTask delay[DelayDepth];
@@ -75,11 +79,11 @@ template<class Context, class Refiller> class VectorPipeline {
         asc_sync_intra_wait(PIPE_V, 14);
         asc_lock(PIPE_V, 2);
         if (task.valid == TileRows) {
-            if (task.first) simd::SoftmaxFirst(maximum, Scores(), sum, a.scale, Probability());
-            else simd::SoftmaxNext(maximum, sum, a.scale, Scores(), correction, Probability());
+            if (task.first) simd::SoftmaxFirst<Rows>(maximum, Scores(), sum, a.scale, Probability());
+            else simd::SoftmaxNext<Rows>(maximum, sum, a.scale, Scores(), correction, Probability());
         } else {
-            if (task.first) simd::SoftmaxFirstMasked(task.valid, maximum, Scores(), sum, a.scale, Probability());
-            else simd::SoftmaxNextMasked(maximum, sum, a.scale, task.valid, Scores(), correction, Probability());
+            if (task.first) simd::SoftmaxFirstMasked<Rows>(task.valid, maximum, Scores(), sum, a.scale, Probability());
+            else simd::SoftmaxNextMasked<Rows>(maximum, sum, a.scale, task.valid, Scores(), correction, Probability());
         }
         asc_unlock(PIPE_V, 2);
         asc_sync_intra_arrive(PIPE_V, 14);
@@ -88,12 +92,14 @@ template<class Context, class Refiller> class VectorPipeline {
             int event = 6 + half * KvDepth + probabilityCursor;
             asc_sync_intra_wait(PIPE_MTE3, event);
             asc_lock(PIPE_MTE3, 2);
-            asc_copy_ub2l1(Kv(half, probabilityCursor) + ProbabilityOffset + sub * 512,
-                Probability() + half * 2112, 4, 32, 1, 32);
+            // Softmax stores 8 NZ columns of pitch 33 blocks in UB. Pack
+            // the two AIVs' rows together at a pitch of QueryHeads in L1.
+            asc_copy_ub2l1(Kv(half, probabilityCursor) + ProbabilityOffset + sub * Rows * 16,
+                Probability() + half * 2112, 4, Rows, 33 - Rows, Rows);
             asc_unlock(PIPE_MTE3, 2);
             asc_sync_intra_arrive(PIPE_MTE3, event);
         }
-        if (task.last) simd::FinalizeStatistics(maximum, sum, a.scale);
+        if (task.last) simd::FinalizeStatistics<Rows>(maximum, sum, a.scale);
         probabilityCursor = (probabilityCursor + 1) % KvDepth;
     }
 
@@ -114,20 +120,20 @@ template<class Context, class Refiller> class VectorPipeline {
             if (task.last) {
                 if (!task.first) asc_sync_intra_wait(PIPE_V, 12 + half);
                 asc_lock(PIPE_V, half);
-                if (task.first) simd::NormalizeOutput(SumState(task.state), Pv(half), (__ubuf__ bfloat16_t*)Pv(half));
-                else simd::UpdateFinalOutput(Correction(task.tick % 2), SumState(task.state),
+                if (task.first) simd::NormalizeOutput<Rows>(SumState(task.state), Pv(half), (__ubuf__ bfloat16_t*)Pv(half));
+                else simd::UpdateFinalOutput<Rows>(Correction(task.tick % 2), SumState(task.state),
                     Pv(half), Pv(half), (__ubuf__ bfloat16_t*)Pv(half));
                 asc_unlock(PIPE_V, half);
                 asc_lock(PIPE_MTE3, half);
                 cannbotdsl_92::cannbotdsl_copy_ub2gm_align(
-                    a.output + (int64_t(task.query) * Heads + sub * 32) * ValueDim + half * 256,
-                    (__ubuf__ bfloat16_t*)Pv(half) + 16384, 32, 512, uint8_t(4), uint64_t(1024), 1024);
+                    a.output + (int64_t(task.query) * QueryHeads + sub * Rows) * ValueDim + half * 256,
+                    (__ubuf__ bfloat16_t*)Pv(half) + 16384, Rows, 512, uint8_t(4), uint64_t(1024), 1024);
                 asc_unlock(PIPE_MTE3, half);
                 asc_sync_intra_arrive(PIPE_MTE3, 12 + half);
             } else if (!task.first) {
                 asc_sync_intra_wait(PIPE_V, 12 + half);
                 asc_lock(PIPE_V, half);
-                simd::UpdateOutput(Correction(task.tick % 2), Pv(half), Pv(half));
+                simd::UpdateOutput<Rows>(Correction(task.tick % 2), Pv(half), Pv(half));
                 asc_unlock(PIPE_V, half);
                 asc_sync_intra_arrive(PIPE_V, 12 + half);
             }
@@ -194,10 +200,10 @@ public:
             asc_lock(PIPE_V, 8);
             simd::ZeroOutputRow(Ub<bfloat16_t>(250624));
             asc_unlock(PIPE_V, 8);
-            for (int head = 0; head < 32; ++head) {
+            for (int head = 0; head < Rows; ++head) {
                 asc_lock(PIPE_MTE3, 8);
                 cannbotdsl_92::cannbotdsl_copy_ub2gm_align(
-                    a.output + (int64_t(query) * Heads + sub * 32 + head) * ValueDim,
+                    a.output + (int64_t(query) * QueryHeads + sub * Rows + head) * ValueDim,
                     Ub<bfloat16_t>(250624), 1, 1024, uint8_t(0), uint64_t(0), 0);
                 asc_unlock(PIPE_MTE3, 8);
             }

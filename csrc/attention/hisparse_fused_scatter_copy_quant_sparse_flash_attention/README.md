@@ -56,7 +56,9 @@ A3 和 A5 共用 `torch.ops._C_ascend.hisparse_fused_scatter_copy_quant_sparse_f
 
 本接口用于推理，支持普通调用和 ACLGraph 捕获、回放。三种平台都以 INT8 张量传入 KV 字节视图，实际字节编码须对应上表。Query 和输出均支持 BF16、FP16。
 
-A5 优化流水要求同时满足 `query.dtype == BF16`、`H = 64`、`scale_value > 0`、`B <= 128`、`T <= 2048`、`Wr <= 8192`、`Wh <= 8192`，且 `HBM_BLOCKS * P <= INT32_MAX`。其他满足通用约束的 A5 输入走 arch35 通用路径。
+A5 优化流水要求同时满足 `query.dtype == BF16`、`H = 32` 或 `H = 64`、`scale_value > 0`、`B <= 128`、`T <= 2048`、`Wr <= 8192`、`Wh <= 8192`，且 `HBM_BLOCKS * P <= INT32_MAX`。其他满足通用约束的 A5 输入走 arch35 通用路径。
+
+A5 在捕图时根据每个 TP rank 的 Query 头数选择内核。32 头使用原生 32 头计算，每个向量核处理 16 个头。两种头数均支持打包输入和分离的 NoPE、RoPE 输入。图回放时按有效请求前缀计算，填充请求不参与回填决策。
 
 **静态形状与布局**
 

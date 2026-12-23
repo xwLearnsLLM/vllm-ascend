@@ -1,5 +1,6 @@
 {
     global: HisparseFusedScatterCopyQuantSparseFlashAttentionLaunch;
             HisparseCopySfaSplitQueryLaunch;
+            HisparseCopySfaH32Launch;
     local: *;
 };

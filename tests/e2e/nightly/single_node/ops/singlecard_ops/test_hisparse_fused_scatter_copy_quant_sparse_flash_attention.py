@@ -563,6 +563,26 @@ def test_copy_sfa_graph_replay(device_encoding, dtype, heads):
     dynamic_graph(device, seed=7, dtype=dtype, kv_encoding=encoding, heads=heads)
 
 
+@pytest.mark.parametrize("peak", [1024, 1025])
+def test_copy_sfa_h32_split_padded(device_encoding, peak):
+    device, encoding = device_encoding
+    if encoding != "fp8":
+        pytest.skip("A5 H32 pipeline only")
+    # TP2, MTP3: 60 live rows in a graph with capacity for 64. The last
+    # request is stale and must not affect the refill decision or the output.
+    case = make_case(batch=16, heads=32, routes=4, union=[peak] + [301] * 15, kv_encoding=encoding)
+    d = DeviceCase(case, device)
+    d.meta[3][-1] = 60
+    d.meta[11][-1] = COPY + 1
+    golden = case.golden()
+    nope, rope = d.query.split((512, 64), dim=-1)
+    op = torch.ops._C_ascend.hisparse_fused_scatter_copy_quant_sparse_flash_attention
+    for q, r in ((nope, rope), (nope.contiguous(), rope.contiguous())):
+        d.reset()
+        op(q, d.hbm, d.dram, case.null_value, *d.meta, case.scale, d.output, query_rope=r)
+        d.verify(golden, active=15, queries=60)
+
+
 def test_copy_sfa_two_streams(device_encoding):
     device, encoding = device_encoding
     streams_check(device, seed=7, kv_encoding=encoding)

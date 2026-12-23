@@ -32,7 +32,8 @@ inline constexpr int kArchitecture = 220;
 #ifdef VLLM_HISPARSE_COPY_SFA_PIPELINE
 inline bool FastLayout(const at::Tensor& q, const at::Tensor& hbm, const at::Tensor& ends,
                 const at::Tensor& resident, const at::Tensor& hot, double scale) {
-    return static_cast<float>(scale) > 0 && q.scalar_type() == at::kBFloat16 && q.size(1) == 64 &&
+    return static_cast<float>(scale) > 0 && q.scalar_type() == at::kBFloat16 &&
+        (q.size(1) == 32 || q.size(1) == 64) &&
         ends.numel() <= 128 && q.size(0) <= 2048 && resident.size(1) <= 8192 && hot.size(1) <= 8192 &&
         hbm.size(0) * hbm.size(1) <= INT32_MAX;
 }
@@ -138,7 +139,10 @@ inline void LaunchA5(ARGS, const at::Tensor* rope) {
     auto call = [tensors, ropeDesc, keepalive, stream, nullValue, scale]() -> int {
         if (c10_npu::check_dequeue_need_use(stream)) hisparse::UseStreamResource(stream);
         int status;
-        if (keepalive.back().defined()) {
+        if (tensors[0].shape[1] == 32) {
+            status = HisparseCopySfaH32Launch(stream, tensors.data(), keepalive.back().defined() ? &ropeDesc : nullptr,
+                                             int32_t(nullValue), float(scale));
+        } else if (keepalive.back().defined()) {
             status = HisparseCopySfaSplitQueryLaunch(stream, tensors.data(), &ropeDesc, int32_t(nullValue), float(scale));
         } else {
             status = HisparseFusedScatterCopyQuantSparseFlashAttentionLaunch(stream, tensors.data(), int32_t(nullValue), float(scale));

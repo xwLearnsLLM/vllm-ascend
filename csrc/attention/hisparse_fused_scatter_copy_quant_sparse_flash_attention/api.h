@@ -22,3 +22,6 @@ extern "C" int32_t HisparseFusedScatterCopyQuantSparseFlashAttentionLaunch(void*
 // prevents a stale pipeline library from treating NoPE as a packed row.
 extern "C" int32_t HisparseCopySfaSplitQueryLaunch(void* stream, const CopySfaPipelineTensor* tensors,
     const CopySfaPipelineTensor* rope, int32_t residentNull, float scale);
+// Require an H32-aware library instead of passing 32-head buffers to an old H64 launcher.
+extern "C" int32_t HisparseCopySfaH32Launch(void* stream, const CopySfaPipelineTensor* tensors,
+    const CopySfaPipelineTensor* rope, int32_t residentNull, float scale);

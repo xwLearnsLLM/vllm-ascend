@@ -2,13 +2,15 @@
 #include "layout.h"
 
 namespace copy_sfa_pipeline {
-template<class Context> class CubePipeline {
+template<class Context, int QueryHeads = Heads> class CubePipeline {
+    static_assert(QueryHeads == 32 || QueryHeads == Heads);
+    static constexpr int MBlocks = QueryHeads / 16;
     const Context& a;
     int aCursor = 0, bCursor = 0, kvCursor = 0;
 
     __aicore__ inline void LoadQuery(int query) {
         #pragma unroll
-        for (int half = 0; half < 2; ++half) {
+        for (int half = 0; half < QueryHeads / 32; ++half) {
             asc_lock(PIPE_MTE2, half);
             set_mte2_nz_para((uint64_t(32) << 32) | (uint64_t(1) << 16) | 1);
             if (a.queryRope != nullptr) {
@@ -20,7 +22,7 @@ template<class Context> class CubePipeline {
                 asc_copy_gm2l1_nd2nz(Q(half) + 32 * ValueDim, rope, 2 * a.ropeHeadStride,
                     4, 32, Dim - ValueDim, 0, false);
             } else {
-                asc_copy_gm2l1_nd2nz(Q(half), a.query + int64_t(query) * Heads * Dim + half * 32 * Dim,
+                asc_copy_gm2l1_nd2nz(Q(half), a.query + int64_t(query) * QueryHeads * Dim + half * 32 * Dim,
                     1152, 4, 32, Dim, 0, false);
             }
             asc_unlock(PIPE_MTE2, half);
@@ -37,10 +39,10 @@ template<class Context> class CubePipeline {
             aCursor = (aCursor + 1) % L0Depth;
             bCursor = (bCursor + 1) % L0Depth;
             #pragma unroll
-            for (int half = 0; half < 2; ++half) {
+            for (int half = 0; half < QueryHeads / 32; ++half) {
                 asc_lock(PIPE_MTE1, 2 + ai);
                 if (feature == 0 || feature == 8) asc_lock(PIPE_MTE1, half);
-                asc_copy_l12l0a(L0a(ai) + half * 512, Q(half), 0, feature * 4, 2, 4, 2, 4);
+                asc_copy_l12l0a(L0a(ai) + half * 512, Q(half), 0, feature * 4, 2, 4, 2, MBlocks);
                 if (feature == 0 || feature == 8) asc_unlock(PIPE_MTE1, half);
                 asc_unlock(PIPE_MTE1, 2 + ai);
             }
@@ -52,13 +54,13 @@ template<class Context> class CubePipeline {
                 asc_unlock(PIPE_MTE1, 6 + bi);
             }
             asc_lock(PIPE_M, 2 + ai); asc_lock(PIPE_M, 6 + bi);
-            asc_mmad(L0c(8), L0a(ai), L0b(bi), Heads, 64, TileRows,
+            asc_mmad(L0c(8), L0a(ai), L0b(bi), QueryHeads, 64, TileRows,
                 feature == 8 ? 3 : 2, true, false, feature == 0);
             asc_unlock(PIPE_M, 6 + bi); asc_unlock(PIPE_M, 2 + ai);
         }
         CubeWait<PIPE_FIX>(14);
         asc_set_l0c2gm_nz2nd(1, 0, 0);
-        cannbotdsl_92::asc_copy_l0c2ub(Scores(), L0c(8), 128, 64, 128, 64, 1,
+        cannbotdsl_92::asc_copy_l0c2ub(Scores(), L0c(8), 128, QueryHeads, 128, QueryHeads, 1,
             false, 0, 3, QuantMode_t::NoQuant, 0, false, true, 0, 0, false, 0, false, false, false, false);
         CubeSignal<PIPE_FIX>(14);
         return kv;
@@ -85,15 +87,15 @@ template<class Context> class CubePipeline {
                 for (int half = 0; half < 2; ++half) {
                     CubeWait<PIPE_MTE1>(6 + half * 3 + kv);
                     asc_lock(PIPE_MTE1, 2 + ai);
-                    asc_copy_l12l0a(L0a(ai) + half * 4096, Kv(half, kv) + ProbabilityOffset,
-                        0, 0, 4, 4, 4, 4);
+                    asc_copy_l12l0a(L0a(ai) + half * QueryHeads * 64, Kv(half, kv) + ProbabilityOffset,
+                        0, 0, MBlocks, 4, MBlocks, MBlocks);
                     asc_unlock(PIPE_MTE1, 2 + ai);
                     CubeSignal<PIPE_MTE1>(6 + half * 3 + kv);
                 }
             }
             asc_lock(PIPE_M, 10 + feature);
             asc_lock(PIPE_M, 2 + ai); asc_lock(PIPE_M, 6 + bi);
-            asc_mmad(L0c(feature), L0a(ai), L0b(bi), Heads, TileRows, 64, 0, true, false, true);
+            asc_mmad(L0c(feature), L0a(ai), L0b(bi), QueryHeads, TileRows, 64, 0, true, false, true);
             asc_unlock(PIPE_M, 6 + bi); asc_unlock(PIPE_M, 2 + ai);
             asc_unlock(PIPE_M, 10 + feature);
             int half = feature / 4;
@@ -101,7 +103,7 @@ template<class Context> class CubePipeline {
             asc_lock(PIPE_FIX, 10 + feature);
             asc_set_l0c2gm_nz2nd(1, 0, 0);
             cannbotdsl_92::asc_copy_l0c2ub(Pv(half) + (first ? 0 : 8192) + (feature % 4) * 64,
-                L0c(feature), 64, 64, 256, 64, 1, false, 0, 0, QuantMode_t::NoQuant,
+                L0c(feature), 64, QueryHeads, 256, QueryHeads, 1, false, 0, 0, QuantMode_t::NoQuant,
                 0, false, true, 0, 0, false, 0, false, false, false, false);
             asc_unlock(PIPE_FIX, 10 + feature);
             if (feature % 4 == 3) CubeSignal<PIPE_FIX>(12 + half);
