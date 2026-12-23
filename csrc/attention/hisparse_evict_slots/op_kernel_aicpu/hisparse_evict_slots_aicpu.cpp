@@ -14,7 +14,8 @@ public:
     uint32_t Compute(CpuKernelContext &ctx) override
     {
         const auto attr = ctx.GetAttr("reserve");
-        if (!attr) return KERNEL_STATUS_PARAM_INVALID;
+        const auto group = ctx.GetAttr("group_size");
+        if (!attr || !group || group->GetInt() < 1 || group->GetInt() > INT32_MAX) return KERNEL_STATUS_PARAM_INVALID;
         const auto target = attr->GetInt();
         Tensor *t[9];
         for (int i = 0; i < 9; ++i) {
@@ -38,7 +39,7 @@ public:
         auto ints = [&](int i) { return static_cast<int32_t *>(t[i]->GetData()); };
         const hisparse::demand::Batch batch{int(rows), int(pool), int(pitch), 4, int(depth), int(pages),
             int(width), int(target), ints(0), static_cast<uint16_t *>(t[1]->GetData()), ints(2), ints(3),
-            ints(4), ints(5), ints(6), ints(7), static_cast<uint32_t *>(t[8]->GetData())};
+            ints(4), ints(5), ints(6), ints(7), static_cast<uint32_t *>(t[8]->GetData()), int(group->GetInt())};
         std::atomic<bool> ok{true};
         auto shard = [&](int64_t begin, int64_t end) {
             for (int64_t i = begin; i < end; ++i) {

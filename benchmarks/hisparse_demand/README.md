@@ -27,8 +27,9 @@ A higher target leaves less space for cached hits.
   The union consumes the empty IDs in order. Only overflow builds a temporary bitmap to exclude all current hits and already assigned slots.
   Remaining slots are chosen in slot order without scoring. Cold starts use the same path with all slots empty.
 - FE commits copied tags, then invalidates enough low-scoring tags to restore the target.
-  It samples up to `max(256, 4 * need)` live slots, rotating the start with sequence length and wrapping once.
-  Within that sample it ranks a token by the maximum key over valid query rows, breaking ties by slot ID.
+  The framework passes the number of layers sharing the plan. With at least three layers, FE scores all live slots.
+  Shorter groups have less time to hide FE. They sample up to `max(256, 2 * need)` live slots, rotating the start with sequence length.
+  In both cases FE ranks a token by the maximum key over valid query rows, breaking ties by slot ID.
   When the entire offloaded region fits, FE keeps every valid tag.
   FE never writes KV data or the active Copy-SFA plan.
 - The main stream runs LIH and Copy-SFA. FE starts after LIH. The next group's preparation can reuse the token-to-slot scratch after the previous selector has consumed it.
@@ -46,6 +47,7 @@ export ASCEND_RT_VISIBLE_DEVICES=0
 bash benchmarks/hisparse_demand/build.sh
 bench=benchmarks/hisparse_demand/run.sh
 bash "$bench" --bs 6 --q 4 --lengths 65536 --edges --miss 400 --iters 21 --output /tmp/slots-edges
+bash "$bench" --bs 15 --q 4 --group-size 4 --edges --miss 176 400 --output /tmp/slots-four-layers
 for n in 65536 131072; do
     bash "$bench" --bs $(seq 1 32) --q 1 2 3 4 --lengths "$n" --miss 176 --iters 21 --output "/tmp/slots-$n"
 done

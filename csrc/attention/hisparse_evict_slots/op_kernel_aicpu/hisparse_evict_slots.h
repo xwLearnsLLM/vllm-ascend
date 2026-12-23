@@ -13,6 +13,7 @@ struct Batch {
     const int32_t *src, *dst, *counts, *source, *inverse;
     int32_t *tags;
     uint32_t *scratch;
+    int groupSize = 1;
 };
 
 inline bool Commit(const Batch &b, int i)
@@ -46,11 +47,10 @@ inline bool Commit(const Batch &b, int i)
     if (s[5] <= cap || need <= 0 || length - q + 1 <= 2048) return true;
     const auto *score = b.scores + int64_t(i) * b.routes * b.pitch;
     auto *keys = b.scratch + int64_t(i) * b.depth;
-    // Walk a contiguous window of live tags. Rotate the start as decoding
-    // advances so repeated small refills do not churn the same slots.
-    // Score at least four candidates per eviction, or the entire live set.
-    const int sample = std::max(256, 4 * need);
-    const int start = (uint32_t(length) * 0x9e3779b9U) % uint32_t(cap);
+    // Long groups can hide a full scan and reuse each refill across layers.
+    // Short groups have less overlap. Rotate their sample on each step.
+    const int sample = b.groupSize >= 3 ? cap : std::max(256, 2 * need);
+    const int start = sample >= cap ? 0 : (uint32_t(length) * 0x9e3779b9U) % uint32_t(cap);
     int n = 0;
     for (int j = 0; j < cap && n < sample; ++j) {
         const int slot = start + j < cap ? start + j : start + j - cap;

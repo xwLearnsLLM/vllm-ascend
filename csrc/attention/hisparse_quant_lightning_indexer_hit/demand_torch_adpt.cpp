@@ -109,11 +109,11 @@ void hit(const Tensor& weights, const Tensor& qs, const Tensor& query, const Ten
 template <bool Meta>
 void evict(const at::Tensor& meta, const at::Tensor& scores, const at::Tensor& src,
             const at::Tensor& dst, const at::Tensor& counts, const at::Tensor& source,
-            const at::Tensor& inverse, at::Tensor tags, at::Tensor empty, int64_t reserve) {
+            const at::Tensor& inverse, at::Tensor tags, at::Tensor empty, int64_t reserve, int64_t group_size) {
   const auto device = meta.device();
   const auto batch = meta.size(0);
-  TORCH_CHECK(batch > 0 && reserve >= 0 && reserve <= 32640 && tags.dim() == 2 &&
-              tags.size(0) >= batch && tags.size(1) <= 32768, "Invalid FE batch, tags or reserve");
+  TORCH_CHECK(batch > 0 && group_size > 0 && reserve >= 0 && reserve <= 32640 && tags.dim() == 2 &&
+              tags.size(0) >= batch && tags.size(1) <= 32768, "Invalid FE batch, group size, tags or reserve");
   check(meta, device, {batch, 6});
   check(scores, device, {batch, 4, scores.size(2)}, at::ScalarType::UInt16);
   check(src, device, {batch, 32768});
@@ -127,7 +127,7 @@ void evict(const at::Tensor& meta, const at::Tensor& scores, const at::Tensor& s
     c10_npu::NPUGuard guard(device);
     auto keepalive = std::make_tuple(meta, scores, src, dst, counts, source, inverse, tags, empty);
     static const vllm_ascend::hisparse::OrderedOp launch("aclnnHisparseEvictSlots");
-    launch(keepalive, meta, scores, src, dst, counts, source, inverse, tags, empty, reserve);
+    launch(keepalive, meta, scores, src, dst, counts, source, inverse, tags, empty, reserve, group_size);
   }
 }
 }  // namespace hisparse_demand
@@ -142,7 +142,7 @@ TORCH_LIBRARY_FRAGMENT(_C_ascend, ops) {
           " Tensor meta, Tensor(a!) scores, Tensor(b!) top_src, Tensor(c!) top_dst, Tensor(d!) top_counts,"
           " Tensor(e!) src, Tensor(f!) dst, Tensor(g!) counts) -> ()");
   ops.def("hisparse_evict_slots(Tensor meta, Tensor scores, Tensor src, Tensor dst, Tensor counts,"
-          " Tensor source, Tensor inverse, Tensor(a!) tags, Tensor(b!) empty, int reserve) -> ()");
+          " Tensor source, Tensor inverse, Tensor(a!) tags, Tensor(b!) empty, int reserve, int group_size) -> ()");
 }
 
 TORCH_LIBRARY_IMPL(_C_ascend, PrivateUse1, ops) {

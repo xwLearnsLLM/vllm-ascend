@@ -147,26 +147,29 @@ static void TestSampledEviction() {
   for (int i = 1; i <= 8; ++i) inverse[i] = (i - 1) * 128;
   hisparse::demand::Batch fe{1,      1,      seq,    1,      depth,   9,    32,     0, meta, score.data(),
                              &dummy, &dummy, &count, &dummy, inverse, tags, scratch};
-  for (int length : {seq - 1, seq - 3, seq}) {
-    meta[4] = length;
-    for (int need : {1, 64, 65, 256, 512}) {
-      for (int i = 0; i < depth; ++i) {
-        tags[i] = i % 2 ? i + 128 : -1;
-        score[i] = (i * 31) % 17;
+  for (int size : {1, 2, 3, 4}) {
+    fe.groupSize = size;
+    for (int length : {seq - 1, seq - 3, seq}) {
+      meta[4] = length;
+      for (int need : {1, 64, 129, 256, 512}) {
+        for (int i = 0; i < depth; ++i) {
+          tags[i] = i % 2 ? i + 128 : -1;
+          score[i] = (i * 31) % 17;
+        }
+        meta[2] = depth / 2;
+        fe.target = depth / 2 + need;
+        std::vector<std::pair<int, int>> pool;
+        const int begin = (uint32_t(length) * 0x9e3779b9U) % depth;
+        for (int i = 0; i < depth; ++i) {
+          int pos = (begin + i) % depth;
+          if (tags[pos] >= 0) pool.emplace_back(score[pos], pos);
+          if (size < 3 && int(pool.size()) == std::max(256, 2 * need)) break;
+        }
+        std::sort(pool.begin(), pool.end());
+        assert(hisparse::demand::Commit(fe, 0));
+        assert(std::count(tags, tags + depth, -1) == fe.target);
+        for (int i = 0; i < need; ++i) assert(tags[pool[i].second] == -1);
       }
-      meta[2] = depth / 2;
-      fe.target = depth / 2 + need;
-      std::vector<std::pair<int, int>> pool;
-      const int begin = (uint32_t(length) * 0x9e3779b9U) % depth;
-      for (int i = 0; i < depth; ++i) {
-        int pos = (begin + i) % depth;
-        if (tags[pos] >= 0) pool.emplace_back(score[pos], pos);
-        if (int(pool.size()) == std::max(256, 4 * need)) break;
-      }
-      std::sort(pool.begin(), pool.end());
-      assert(hisparse::demand::Commit(fe, 0));
-      assert(std::count(tags, tags + depth, -1) == fe.target);
-      for (int i = 0; i < need; ++i) assert(tags[pool[i].second] == -1);
     }
   }
 }

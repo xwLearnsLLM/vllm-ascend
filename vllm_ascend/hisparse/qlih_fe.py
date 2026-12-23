@@ -92,6 +92,7 @@ class QlihFeGroup:
         tags: torch.Tensor | None = None,
         host_pages: int = 0,
         reserve: int = 1536,
+        group_size: int = 1,
     ) -> None:
         if not 0 < hot_slots <= _MAX_SLOTS or hot_slots % 32:
             raise ValueError(f"QLIH requires a multiple of 32 hot slots in [32, {_MAX_SLOTS}], got {hot_slots}")
@@ -99,6 +100,7 @@ class QlihFeGroup:
         self.demand = tags is not None
         self.tags = tags
         self.reserve = reserve
+        self.group_size = group_size
         device = worker.device
         pool = worker.max_reqs if self.demand else worker.max_reqs + 1
         if tags is not None:
@@ -189,6 +191,7 @@ class QlihFeGroup:
                         self.tags,
                         self.empty[:batch],
                         self.reserve,
+                        self.group_size,
                     )
                     return
                 native.hisparse_find_evict(
@@ -257,6 +260,7 @@ def bind_qlih_fe(layers: dict[str, Any], reserve: int | None = None) -> Eviction
                 tags=runtime.index_group.device_global_indices,
                 host_pages=runtime.host_cache.shape[0] // runtime.hot.block_size,
                 reserve=reserve,
+                group_size=len(cache.index_group_caches),
             )
         else:
             ops.qlih_fe = QlihFeGroup(worker, depth)

@@ -101,7 +101,8 @@ class Inputs:
 
 
 class Case:
-    def __init__(self, b, q, length, reserve, seed):
+    def __init__(self, b, q, length, reserve, seed, group_size):
+        self.group_size = group_size
         h = (q + 1) * K
         x = self.x = Inputs(b, q, length, h, seed)
         self.cann = x.indexers()
@@ -175,6 +176,7 @@ class Case:
             self.tags,
             self.empty,
             reserve,
+            group_size,
         )
         self.prepare()  # initialize history and start with no valid slots
 
@@ -239,7 +241,9 @@ class Case:
             if need > 0:
                 start = ((x.length * 0x9E3779B9) & 0xFFFFFFFF) % x.hot
                 order = np.roll(np.arange(x.hot), -start)
-                occupied = order[final[order] >= 0][: max(256, 4 * need)]
+                occupied = order[final[order] >= 0]
+                if self.group_size < 3:
+                    occupied = occupied[: max(256, 2 * need)]
                 scores = keys[i, : x.q, :][:, final[occupied] - base].max(0)
                 victims = occupied[np.lexsort((occupied, scores))[:need]]
                 final[victims] = -1
@@ -325,17 +329,18 @@ def main():
     parser.add_argument("--miss", type=int, nargs="+", default=[400])
     parser.add_argument("--selector-only", action="store_true", help="Profile QLIv2 and LIH on fixed prepared inputs")
     parser.add_argument("--reserve", type=int, default=1536)
+    parser.add_argument("--group-size", type=int, default=1, help="Layers that share one refill plan")
     parser.add_argument("--iters", type=int, default=31)
     parser.add_argument("--edges", action="store_true")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     torch.ops.load_library(str(BUILD / "demand_bench.so"))
-    print(torch.npu.get_device_name(0), "reserve", args.reserve)
+    print(torch.npu.get_device_name(0), "reserve", args.reserve, "group size", args.group_size)
     cases = []
     for length in args.lengths:
         for q in args.q:
             for b in args.bs:
-                c = Case(b, q, length, args.reserve, 2026 + b + q)
+                c = Case(b, q, length, args.reserve, 2026 + b + q, args.group_size)
                 print("case", length, q, b)
                 if args.edges:
                     cold = c.check()
@@ -349,7 +354,7 @@ def main():
                         print("pass", m)
                 for i, miss in enumerate(args.miss):
                     if i:
-                        c = Case(b, q, length, args.reserve, 2026 + b + q)
+                        c = Case(b, q, length, args.reserve, 2026 + b + q, args.group_size)
                     c.seed(miss)
                     c.tags.copy_(c.initial)
                     c.check(miss)
