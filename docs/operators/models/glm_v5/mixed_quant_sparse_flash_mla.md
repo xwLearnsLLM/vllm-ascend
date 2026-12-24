@@ -1,0 +1,108 @@
+# mixed_quant_sparse_flash_mla
+
+## 产品支持情况
+
+Ascend950DT / Ascend950PR（A5），推理专用。安装 `catlass-dsl` extra（`ascend-catlass==2.3.0`），加载 CANN 与 TorchNPU 环境，并启用 JIT。支持 eager 和预热后的 ACL Graph。
+
+## 功能说明
+
+GLM V5 的双路量化稀疏注意力（QSMLA）在 Prefill 和 Decode 时都使用 CSA 模式。使用 GLM 的 128 通道一组、FP32 scale 缓存格式，固定 `cmp_ratio=1`、`ori_mask_mode=4` 和 `cmp_mask_mode=3`。对请求内从零开始的第 `r` 个 Query，ORI、CMP 各自用本路实际长度计算可见右端点 `e=max(0, length-S1+r+1)`。
+
+- ORI 读取 `[max(0,e-128),e)` 内的原始 KV。
+- CMP 检查前 `min(2048,e)` 个逻辑索引，遇到首个 `-1` 停止。越界 token 和无效物理页不参与计算，重复合法项各自计入。
+- 两路拼接后共同做 softmax。QK 使用 512 个 NoPE 和 64 个已旋转的 RoPE 通道，PV 只使用 512 个 NoPE 通道。
+
+令 $I=I_{\mathrm{ORI}}\mathbin{\Vert}I_{\mathrm{CMP}}$ 为两路有效条目拼接得到的序列，保留重复项。对每个 Query 头 $h$，$k_j=[k_j^{\mathrm{NoPE}},k_j^{\mathrm{RoPE}}]$，$v_j=k_j^{\mathrm{NoPE}}$，$\alpha$ 为 `softmax_scale`。当 $I$ 非空时，两路共享同一个分母：
+
+$$
+\ell_{hj}=\alpha\,q_h^\top k_j,\qquad
+Z_h=\sum_{j\in I}\exp(\ell_{hj}),\qquad
+O_h=\frac{\sum_{j\in I}\exp(\ell_{hj})\,v_j}{Z_h},\qquad
+\mathrm{LSE}_h=\log Z_h.
+$$
+
+此处不加入 sink 项，也不对 ORI、CMP 分别做 softmax。
+
+## 函数原型
+
+GLM V5 版本仅在 `flashinfer.glm_v5` 下提供。执行 `from flashinfer import glm_v5` 后，可用 `glm_v5.mixed_quant_sparse_flash_mla(...)` 调用。
+
+```python
+import flashinfer
+
+flashinfer.glm_v5.mixed_quant_sparse_flash_mla(
+    query, ori_kv, cmp_kv, ori_block_table, cmp_block_table,
+    cmp_sparse_indices, ori_lengths, cmp_lengths, *,
+    cu_seqlens_q=None, return_softmax_lse=False, softmax_scale=1 / 24,
+    out=None, backend=None, kernel_id=None,
+)
+```
+
+## 参数说明
+
+输入须位于同一张 NPU 上。除 `ori_kv`、`cmp_kv` 的首轴外，所有输入均须连续。`B` 为请求数，`T` 为全部请求的 Query token 总数。每个请求的 Query 长度 `S1` 由相邻偏移量之差给出。GLM 5.4 的短序列场景覆盖 `S1=1～20` 的每一个整数，也支持 `S1=1024、4096、8192` 的 Prefill。`S2` 为有效 KV 长度，受各自页表容量约束，最大为 `128*8192=1048576`。
+
+| 参数 | 类型、形状及约束 |
+| --- | --- |
+| `query` | BF16，TND `[T,64,576]`，`1 ≤ B ≤ 50`，`1 ≤ T ≤ B*8192`。RoPE 已由调用方编码。 |
+| `ori_kv`、`cmp_kv` | 各自的分页缓存 `[P,128,1,656]`，`1 ≤ P < 2**25`，`uint8` 或保留相同原始字节的 `float8_e4m3fn` 视图。 |
+| `ori_block_table`、`cmp_block_table` | INT32 `[B,W]`，`1 ≤ W ≤ 8192`。两路页数和页表宽度可以不同。 |
+| `cmp_sparse_indices` | INT32 `[T,2048]` 或 `[T,1,2048]`，每行是请求内的逻辑 token 下标。 |
+| `ori_lengths`、`cmp_lengths` | INT32 `[B]`，各路有效 KV 长度在对应的 `[0,128*W]` 内。 |
+| `cu_seqlens_q` | 可选 INT32 `[B+1]`，从 `0` 到 `T` 非递减，允许单个请求为空，任意相邻差不超过 8192。省略时各请求等长，`T=B*S1` 且 `1 ≤ S1 ≤ 8192`。 |
+| `return_softmax_lse` | 设为 `True` 时保存每行每个头的 log-sum-exp。 |
+| `softmax_scale` | QK 分数的缩放因子，须为可表示成 FP32 的有限数，默认 `1/24`。 |
+| `out` | 可选的 `(attention_out, softmax_lse)` 连续输出缓冲区，形状和类型见下表。 |
+| `backend`、`kernel_id` | 可显式指定 `backend="catlass_dsl"` 或下表中的实现 ID。当前只有这一条实现，在满足支持条件时 `auto` 也会选中它。 |
+
+`ori_kv` 和 `cmp_kv` 可以独立使用页间有间隔的基础格式视图，例如一路为 `pool[1::2]`、另一路连续。页内必须连续（`stride(1)=656`、`stride(3)=1`），多页时 `stride(0) ≥ 128*656 = 83968`，不支持重叠页或广播页。每路页表中的物理页号 `p` 以该路视图为准。内核按 `pool.data_ptr() + p*pool.stride(0)` 定位页首，不复制整个 KV 池。页内第 `a` 条记录的起始地址相对页首偏移 `656*a` 字节。
+
+每条记录依次存放 512 字节 E4M3FN NoPE、128 字节 BF16 RoPE 和 16 字节 FP32 scale。第 `g` 个 scale 作用于 NoPE 通道 `[128*g,128*(g+1))`。两种存储 dtype 只是同一份字节的不同视图。旧的 648 字节、页尾 E8M0 缓存不能直接按新布局解释，需要重新打包。见 [pack_pages](../../../../flashinfer/operators/models/glm_v5/_online_reference.py)。
+
+## 输出说明
+
+| 返回值 | 形状与类型 |
+| --- | --- |
+| `attention_out` | BF16 `[T,64,512]`。 |
+| `softmax_lse` | FP32，开启 LSE 时为 `[1,T,64]`，关闭时为 `[0]`。 |
+
+两路都没有有效 KV 的行，注意力输出和启用的 LSE 均为零。
+
+## 实现
+
+| kernel ID | 编译方式 | 图能力 |
+| --- | --- | --- |
+| `catlass_dsl/glm_v5/mixed_quant_sparse_flash_mla/Ascend950` | `jit` | `capture_safe`，须预热 |
+
+[Runner](../../../../flashinfer/catlass_dsl/models/glm_v5/mixed_quant_sparse_flash_mla/runner.py) 通过 [索引解析核](../../../../flashinfer/catlass_dsl/models/glm_v5/mixed_quant_sparse_flash_mla/kernels.py) 读取实时长度、偏移与两路页表。第一个块固定为右对齐的 ORI 窗口，随后按原槽位处理 CMP。两路始终使用同一个 [Online 注意力主核](../../../../flashinfer/catlass_dsl/models/glm_v5/quant_sparse_flash_attention/kernels.py)，通过 `PreparedLaunch` 在同一 TorchNPU 流提交。设置 `FLASHINFER_NPU_JIT_DISABLE=1` 会拒绝该实现。
+
+每次处理至多 8192 行 Query，跨段时仍按整个请求的右端点计算因果掩码。设备端以 128 个槽为一块做 Online Softmax。设上一步的最大值、分母、分子为 `m, d, n`，当前块有效分数为 `x`：
+
+```text
+m_new = max(m, max(x))
+r = exp(m - m_new)             # 历史结果的缩放系数
+p = exp(x - m_new)             # 无效槽的权重为 0
+d_new = r * d + sum(p)         # FP32
+n_new = r * n + BF16(p) @ V    # BF16 输入，FP32 累加
+```
+
+分母为正时，最后输出 `BF16(n/d)` 和可选的 `m + log(d)`；空行按输出说明处理。没有虚拟项时，最大值初始化为最小有限 FP32 值，分母、分子均为零。索引解析核记录最后一个有效块的位置，主核只跳过全无效的尾块，不压紧中间空槽，也不按物理地址重排。预取下一块 KV 不改变当前块的舍入顺序。
+
+### ACL Graph
+
+支持 `torch.npu.NPUGraph` 和 `torch.compile(..., backend="npugraph_ex", fullgraph=True, dynamic=False)`。捕图和 eager 使用相同的索引解析核、注意力核和分核策略。捕图时由 [算子捕图适配层](../../../../flashinfer/catlass_dsl/models/glm_v5/_capture.py) 用零拷贝 DLPack 视图为提交队列保留张量，避免图内临时空间上的流事件阻止内存池保存状态。
+
+使用 `torch.compile` 直接传入首轴非连续的 KV 时，设置 `options={"clone_input": False}`，并在预热、捕图和回放时保持 KV 地址和步长不变。否则当前 `npugraph_ex` 默认会在算子外把输入复制成连续张量，改变预热时的布局。原生 `torch.npu.NPUGraph` 不需要该选项。改变页步长后应重新捕图。
+
+捕图前用相同的形状、数据类型和选项预热。使用 `torch.npu.NPUGraph` 时，回放期间保持张量地址固定，可原地修改数据、长度、页表及已传入的 `cu_seqlens_q`。eager 检查偏移量的值，捕图和回放不读回 CPU；调用方必须保证每次更新后的偏移量合法。TorchNPU 2.14.0 支持在 `TASK_QUEUE_ENABLE=0` 或 `1` 下捕图，取 `2` 时运行时会拒绝开始捕图。
+
+## 数值验证
+
+[专项测试](../../../../tests/operators/models/glm_v5/test_mixed_quant_sparse_flash_mla.py) 使用[确定性样例](../../../../flashinfer/operators/models/glm_v5/mixed_quant_sparse_flash_mla/cases.py)，覆盖 `S1=1～20`、Prefill、跨块峰值变化和近抵消、部分尾页、空行、FP8 视图、两路 KV 独立页步长、变长回放、非默认流和 `out=`。公共接口验收按输出逐元素比较，注意力输出使用 `atol=0.006, rtol=0.02`，LSE 使用 `atol=0.0001, rtol=0`。双标杆测试另行检查逐 token 相对 L2。[CPU 标杆](../../../../flashinfer/operators/models/glm_v5/_online_reference.py) 直接读取相同的打包字节。各条路径均先用 FP32 乘反量化因子，再转 BF16 得到模型定义的 K/V。低精度标杆逐块模拟上述舍入顺序；高精度标杆将这些输入提升到 FP64，独立做整行 softmax 和加权求和，不复用设备归约。对每个 token 将 64 个头展平，计算 `||Y-Yref||₂ / max(||Yref||₂,1e-8)`。所有行相对 BF16 计算路径均须小于 `0.012`，相对 FP64 路径均须小于 `0.014`。LSE 绝对误差上限为 `1e-4`。
+
+短序列测试还使用 `golden(..., dense_fp32=True)` 复现 GLM 模型测试的计算口径：反量化后取有效的 BF16 K/V，整行在 FP32 计算 QK、softmax 和 PV，不在中间舍入概率。按每个 token、每个头分别计算相对 L2，最大值须小于 `0.01`。
+
+```bash
+TASK_QUEUE_ENABLE=1 python -B tools/run_regression.py --soc A5 \
+  tests/operators/models/glm_v5/test_mixed_quant_sparse_flash_mla.py
+```

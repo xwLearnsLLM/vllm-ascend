@@ -185,6 +185,29 @@ def test_two_models_declare_lightning_indexer_side_by_side():
     assert flashinfer.glm_v5.lightning_indexer is not flashinfer.longcat.lightning_indexer
 
 
+def test_same_named_model_schemas_use_distinct_torch_bindings():
+    """Both functional and out must resolve the right model's signature and infer hook."""
+    torch = pytest.importorskip("torch")
+    import flashinfer
+    from flashinfer.operators.catalog import definition
+
+    q = torch.empty((1, 8, 4, 128), device="meta", dtype=torch.bfloat16)
+    k = q.new_empty((1, 256, 1, 128))
+    weights = q.new_empty(q.shape[:-1])
+    for model, w, options, width in (
+        ("glm_v5", weights, dict(topk_length=16), 16),
+        ("longcat", weights.float(), dict(layout_key="BSND", sparse_count=128), 128),
+    ):
+        call = getattr(flashinfer, model).lightning_indexer
+        inputs = (q, k, w)
+        outputs = call(*inputs, **options)
+        assert outputs[0].shape == (1, 8, 1, width)
+        tensors, _, _ = definition(model + ".lightning_indexer").metadata(*inputs, **options)
+        assert tensors[-2].shape == outputs[0].shape
+        supplied = call(*inputs, out=outputs, **options)
+        assert all(x is y for x, y in zip(supplied, outputs))
+
+
 DECLARATION = """
 from flashinfer.operators import OperatorDefinition
 

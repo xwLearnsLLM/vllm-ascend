@@ -112,6 +112,8 @@
 | [`lightning_indexer`](models/glm_v5/lightning_indexer.md) | A5 | 稀疏注意力全可见 / 右对齐因果 TopK 索引打分 |
 | [`sparse_flash_attention`](models/glm_v5/sparse_flash_attention.md) | A5 | 稀疏注意力前向，支持 16K 连续 KV 和分页 KV |
 | [`sparse_flash_mla_csa`](models/glm_v5/sparse_flash_mla_csa.md) | A5 | 双 KV 稀疏 MLA 与独立 RoPE，支持 BSND 和 TND |
+| [`quant_sparse_flash_attention`](models/glm_v5/quant_sparse_flash_attention.md) | A5 | 单路分页 FP8 稀疏注意力（QSFA），支持变长 Query、逐行 Top-K 长度和逐头 sink |
+| [`mixed_quant_sparse_flash_mla`](models/glm_v5/mixed_quant_sparse_flash_mla.md) | A5 | 双路分页 FP8 稀疏 MLA（QSMLA），支持变长 Query，128-token 滑窗与稀疏 KV 共享 softmax |
 | [`sparse_flash_attention_grad`](models/glm_v5/sparse_flash_attention_grad.md) | A5 | BSND 稀疏注意力反向，计算 Q、K、V 和可选的 RoPE 梯度 |
 | [`sparse_flash_mla_grad`](models/glm_v5/sparse_flash_mla_grad.md) | A5 | BSND 双路 MLA 反向，结合 128-token 滑窗与因果稀疏注意力 |
 
