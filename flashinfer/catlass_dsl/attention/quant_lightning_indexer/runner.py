@@ -16,6 +16,8 @@ TOPK = 2048
 
 MAX_SPLITN_KEY_BYTES = 198 * 1024 * 1024
 FUSED_KV_THRESHOLD = 524288
+_STREAM_TILE = 65536
+_STREAM_LIMIT = 8192
 _STREAM_EXPECTED = 3200
 _STREAM_SAMPLE = 4096
 _OPTIONS = "--npu-arch 3510"
@@ -34,21 +36,17 @@ def _page_bytes(torch, tensor, page_bytes):
     return raw.as_strided(((raw.shape[0] - 1) * pitch + page_bytes,), (1,)), pitch
 
 
-def _stream_plan(rows, capacity):
-    if capacity < 32768:
-        return None
+def _stream_splits(rows, capacity):
     if capacity <= 65536:
-        return (1, 65536, 8192)
+        return 1
     if rows <= 8:
-        if capacity > 262144:
-            return (8, 65536, 8192)
-        return (4, 32768, 8192)
+        return 8 if capacity > 262144 else 4
     if capacity > 131072:
         if rows <= 16:
-            return (4, 65536, 8192)
+            return 4
         if rows <= 32:
-            return (2, 65536, 8192)
-    return (1, 65536, 8192)
+            return 2
+    return 1
 
 
 def _dcp_plan(batches, rows, capacity, period, interleave, vector_cores=64):
@@ -60,6 +58,36 @@ def _dcp_plan(batches, rows, capacity, period, interleave, vector_cores=64):
     if use_32k:
         return 1, 32768, 8192, 1024
     return 1, 44032, 10752, 4096
+
+
+def _select_q_tiling(batches: int, rows: int, *, prefill_q_slots: int) -> tuple[int, int, int]:
+    if rows >= batches * 256:
+        return 4, prefill_q_slots, 0
+    q_est = (rows + batches - 1) // batches
+    if q_est <= 3:
+        return 3, 1, 0
+    if q_est == 4:
+        return 4, 1, 0
+    if q_est == 5:
+        return 3, 2, 2
+    if q_est == 6:
+        return 3, 2, 0
+    if q_est == 7:
+        return 4, 2, 3
+    return 4, 2, 0
+
+
+def _fused_ways(batches: int, rows: int, reuse_q: int, capacity: int, cube_cores: int) -> int:
+    groups = max(batches, (rows + reuse_q - 1) // reuse_q)
+    # Global linear (batch, kv_pair) partitioning (ways == 0) enables device-side auto dispatch:
+    # the kernel picks direct output when groups <= workers and KV lengths are balanced, or global
+    # linear partitioning when KV lengths are skewed (e.g. mixed long/short) or groups > workers.
+    if capacity >= 16384:
+        if rows < batches * 256 and groups <= cube_cores * 2:
+            return 0
+        if rows >= batches * 256 and groups % cube_cores != 0 and groups < cube_cores * 12:
+            return 0
+    return 1
 
 
 class CatlassDslQuantLightningIndexerRunner:
@@ -92,18 +120,15 @@ class CatlassDslQuantLightningIndexerRunner:
                 raise
             raise RuntimeError("CATLASS DSL requires ascend-catlass. Install the 'catlass-dsl' extra.") from error
 
-        from .kernels.fused_score_topk import qli_v4_fused_mxfp8
-        from .kernels.score_4q import qli_ltp_score_mxfp8
+        from .kernels.fused_score_topk import fused_segment_capacity, qli_v4_fused_mxfp8
         from .kernels.score_grouped import qli_v4_score_mxfp8_splitn
-        from .kernels.topk_radix import compile_qli_v4_topk
         from .kernels.topk_stream import qli_dcp_topk, qli_v4_stream
 
         kernels = {
             "fused": qli_v4_fused_mxfp8,
-            "ltp_score": qli_ltp_score_mxfp8,
+            "fused_segment_capacity": fused_segment_capacity,
             "splitn_score": qli_v4_score_mxfp8_splitn,
             "stream_topk": qli_v4_stream,
-            "compile_radix_topk": compile_qli_v4_topk,
             "dcp_topk": qli_dcp_topk,
         }
         deps = (torch, tla, kernels)
@@ -201,61 +226,32 @@ class CatlassDslQuantLightningIndexerRunner:
             glob_v,
         )
         score_tensors = (q_flat, k_bytes, w, sq, sk_bytes, qend, klen, block_table, keys, global_end)
-        use_ltp_4q = (
-            not w_fp32
-            and 1 <= batches <= 64
-            and 1 <= rows <= 256
-            and rows <= 4 * batches
-            and capacity <= MAX_DCP_KV_LEN
+        group_width, q_slots, width1 = _select_q_tiling(batches, rows, prefill_q_slots=3)
+        score_key = ("score", device.index, cube_cores, group_width, q_slots, width1, *pitches, w_fp32, is_dcp)
+        score_launch = self._get_or_compile(
+            torch,
+            score_key,
+            lambda: tla.compile(
+                kernels["splitn_score"],
+                *score_views,
+                tla.Int32(batches),
+                tla.Int32(rows),
+                tla.Int32(capacity),
+                tla.Int32(physical_pages),
+                tla.Int32(dcp_period),
+                tla.Int32(dcp_rank_offset),
+                tla.Int32(dcp_interleave),
+                cube_cores,
+                *pitches,
+                group_width,
+                False,
+                w_fp32,
+                is_dcp,
+                q_slots,
+                width1,
+                options=_OPTIONS,
+            ),
         )
-        if use_ltp_4q:
-            score_key = ("ltp_score", device.index, cube_cores, *pitches, is_dcp)
-            score_launch = self._get_or_compile(
-                torch,
-                score_key,
-                lambda: tla.compile(
-                    kernels["ltp_score"],
-                    *score_views,
-                    tla.Int32(batches),
-                    tla.Int32(rows),
-                    tla.Int32(capacity),
-                    tla.Int32(physical_pages),
-                    tla.Int32(dcp_period),
-                    tla.Int32(dcp_rank_offset),
-                    tla.Int32(dcp_interleave),
-                    cube_cores,
-                    False,
-                    *pitches,
-                    False,
-                    is_dcp,
-                    options=_OPTIONS,
-                ),
-            )
-        else:
-            group_width = 4 if rows >= batches * 256 else 2
-            score_key = ("score", device.index, cube_cores, group_width, *pitches, w_fp32, is_dcp)
-            score_launch = self._get_or_compile(
-                torch,
-                score_key,
-                lambda: tla.compile(
-                    kernels["splitn_score"],
-                    *score_views,
-                    tla.Int32(batches),
-                    tla.Int32(rows),
-                    tla.Int32(capacity),
-                    tla.Int32(physical_pages),
-                    tla.Int32(dcp_period),
-                    tla.Int32(dcp_rank_offset),
-                    tla.Int32(dcp_interleave),
-                    cube_cores,
-                    *pitches,
-                    group_width,
-                    False,
-                    w_fp32,
-                    is_dcp,
-                    options=_OPTIONS,
-                ),
-            )
         score_launch(
             (
                 *score_views,
@@ -340,7 +336,13 @@ class CatlassDslQuantLightningIndexerRunner:
             )
             return
 
-        use_fused = (2 * rows * capacity > MAX_SPLITN_KEY_BYTES) or (capacity >= FUSED_KV_THRESHOLD)
+        cube_cores, _ = self._device_cores(torch, device)
+        use_fused = (
+            (2 * rows * capacity > MAX_SPLITN_KEY_BYTES)
+            or (capacity >= FUSED_KV_THRESHOLD)
+            or (rows >= batches * 256 and capacity >= 16384)
+            or (cube_cores <= 28 and capacity >= 81920)
+        )
         if use_fused:
             self._run_fused(
                 torch,
@@ -409,15 +411,17 @@ class CatlassDslQuantLightningIndexerRunner:
         w_fp32,
     ):
         cube_cores, _ = self._device_cores(torch, device)
-        group_width = 4 if rows >= batches * 256 else 2
-        reuse_q = 4 if group_width == 4 else 6
-        groups = max(batches, (rows + reuse_q - 1) // reuse_q)
-        max_ways = min(cube_cores, 32, max(1, capacity // 4096))
-        ways = max(1, min(max_ways, cube_cores // groups))
-        if ways == 1:
-            partial_slots = (8 + 6) * cube_cores if capacity > 131072 else 8 * cube_cores
+        group_width, q_slots, width1 = _select_q_tiling(batches, rows, prefill_q_slots=2)
+        reuse_q = (group_width + width1) if width1 > 0 else group_width * q_slots
+        ways = _fused_ways(batches, rows, reuse_q, capacity, cube_cores)
+        seg_cap = kernels["fused_segment_capacity"](q_slots)
+        w1_slots = (8 + reuse_q) * cube_cores if capacity > seg_cap else 8 * cube_cores
+        if ways == 0:
+            groups_est = max(batches, (rows + reuse_q - 1) // reuse_q)
+            base_slots = 2 * (groups_est + cube_cores) * reuse_q
+            partial_slots = max(576, w1_slots, base_slots + (base_slots // 8) + rows * 2)
         else:
-            partial_slots = max(576, 16 * cube_cores)
+            partial_slots = w1_slots
 
         with torch.npu.device(device):
             p_keys = torch.empty((partial_slots, TOPK), device=device, dtype=torch.uint16)
@@ -436,7 +440,7 @@ class CatlassDslQuantLightningIndexerRunner:
                 _view(torch, tla, p_keys),
                 _view(torch, tla, p_ids),
             )
-            cache_key = ("fused", device.index, cube_cores, group_width, *pitches, w_fp32)
+            cache_key = ("fused", device.index, cube_cores, group_width, q_slots, width1, *pitches, w_fp32)
             launch = self._get_or_compile(
                 torch,
                 cache_key,
@@ -453,6 +457,8 @@ class CatlassDslQuantLightningIndexerRunner:
                     group_width,
                     False,
                     w_fp32,
+                    q_slots,
+                    width1,
                     options=_OPTIONS,
                 ),
             )
@@ -483,21 +489,17 @@ class CatlassDslQuantLightningIndexerRunner:
         w_fp32,
     ):
         _, vector_cores = self._device_cores(torch, device)
-        plan = _stream_plan(rows, capacity)
-        topk_mode = "stream" if plan is not None else "radix"
-        splits = plan[0] if plan is not None else 1
+        s_splits = _stream_splits(rows, capacity)
         tail_rows = (
-            rows - 64
+            rows - vector_cores
             if (
-                topk_mode == "stream"
-                and splits == 1
-                and vector_cores == 64
-                and 64 < rows <= 96
+                s_splits == 1
+                and vector_cores < rows <= vector_cores + vector_cores // 2
                 and 131072 <= capacity <= 262144
             )
             else 0
         )
-        has_p0 = topk_mode == "stream" and splits > 1 and rows * splits <= vector_cores
+        has_p0 = s_splits > 1 and rows * s_splits <= vector_cores
 
         with torch.npu.device(device):
             if capacity > TOPK:
@@ -543,59 +545,53 @@ class CatlassDslQuantLightningIndexerRunner:
                 )
 
             topk_b = batches
-            if topk_mode == "stream":
-                s_splits, tile, limit = plan
-                if s_splits > 1 or tail_rows > 0:
-                    p_rows = rows * s_splits if s_splits > 1 else tail_rows * 2
-                    p_keys = torch.empty((p_rows, TOPK), device=device, dtype=torch.uint16)
-                    p_ids = torch.empty((p_rows, TOPK), device=device, dtype=torch.int32)
-                    p_cnt = torch.empty((p_rows, 32), device=device, dtype=torch.int32)
-                else:
-                    dummy_u16, dummy_i32 = self._get_dummies(torch, device)
-                    p_keys = dummy_u16
-                    p_ids = p_cnt = dummy_i32
-                stream_views = (
-                    keys_v,
-                    qend_v,
-                    klen_v,
-                    idx_v,
-                    _view(torch, tla, p_keys),
-                    _view(torch, tla, p_ids),
-                    _view(torch, tla, p_cnt),
-                )
-                topk_key = ("stream", device.index, plan, _STREAM_EXPECTED, _STREAM_SAMPLE, has_p0, tail_rows > 0)
-                topk_launch = self._get_or_compile(
-                    torch,
-                    topk_key,
-                    lambda: tla.compile(
-                        kernels["stream_topk"],
-                        *stream_views,
-                        tla.Int32(batches),
-                        tla.Int32(rows),
-                        tla.Int32(capacity),
-                        s_splits,
-                        tile,
-                        limit,
-                        _STREAM_EXPECTED,
-                        _STREAM_SAMPLE,
-                        has_p0,
-                        tail_rows > 0,
-                        options=_OPTIONS,
-                    ),
-                )
-                topk_tensors = (keys, qend, klen, idx_2d, p_keys, p_ids, p_cnt)
-                blocks = min(rows * s_splits, vector_cores) if s_splits > 1 else min(rows, vector_cores)
-                topk_launch((*stream_views, topk_b, rows, capacity), topk_tensors, block_num=blocks)
+            has_p0_i32 = int(has_p0)
+            use_tail_i32 = int(tail_rows > 0)
+            if s_splits > 1 or tail_rows > 0:
+                p_rows = rows * s_splits if s_splits > 1 else tail_rows * 2
+                p_keys = torch.empty((p_rows, TOPK), device=device, dtype=torch.uint16)
+                p_ids = torch.empty((p_rows, TOPK), device=device, dtype=torch.int32)
+                p_cnt = torch.empty((p_rows, 32), device=device, dtype=torch.int32)
             else:
-                topk_views = (keys_v, qend_v, klen_v, idx_v)
-                topk_key = ("radix", device.index)
-                topk_launch = self._get_or_compile(
-                    torch,
-                    topk_key,
-                    lambda: kernels["compile_radix_topk"](*topk_views, batches, rows, capacity),
-                )
-                topk_tensors = (keys, qend, klen, idx_2d)
-                topk_launch((*topk_views, topk_b, rows, capacity), topk_tensors, block_num=min(rows, vector_cores))
+                dummy_u16, dummy_i32 = self._get_dummies(torch, device)
+                p_keys = dummy_u16
+                p_ids = p_cnt = dummy_i32
+            stream_views = (
+                keys_v,
+                qend_v,
+                klen_v,
+                idx_v,
+                _view(torch, tla, p_keys),
+                _view(torch, tla, p_ids),
+                _view(torch, tla, p_cnt),
+            )
+            topk_key = ("stream", device.index)
+            topk_launch = self._get_or_compile(
+                torch,
+                topk_key,
+                lambda: tla.compile(
+                    kernels["stream_topk"],
+                    *stream_views,
+                    tla.Int32(batches),
+                    tla.Int32(rows),
+                    tla.Int32(capacity),
+                    tla.Int32(s_splits),
+                    tla.Int32(has_p0_i32),
+                    tla.Int32(use_tail_i32),
+                    _STREAM_TILE,
+                    _STREAM_LIMIT,
+                    _STREAM_EXPECTED,
+                    _STREAM_SAMPLE,
+                    options=_OPTIONS,
+                ),
+            )
+            topk_tensors = (keys, qend, klen, idx_2d, p_keys, p_ids, p_cnt)
+            blocks = min(rows * s_splits, vector_cores) if s_splits > 1 else min(rows, vector_cores)
+            topk_launch(
+                (*stream_views, topk_b, rows, capacity, s_splits, has_p0_i32, use_tail_i32),
+                topk_tensors,
+                block_num=blocks,
+            )
 
     def _run_dcp(
         self,

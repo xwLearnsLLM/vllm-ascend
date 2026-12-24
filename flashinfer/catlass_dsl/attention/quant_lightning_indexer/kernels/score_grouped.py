@@ -23,46 +23,62 @@ from .kv_prefetch import (
 )
 
 HEADS = 32
-GROUP = 2
-REUSE_Q = 6  # 3 tiles of GROUP=2 (TILE_M=64) = 24 KiB, all 3 permanently resident in 64 KiB L0A!
-TILE_M = GROUP * HEADS  # 64
-RAW_N_6Q = 256
+RAW_N = 256
 _MX_UNIT_FLAG = 3
 
 
 @tla.jit
-def _live_pairs_group(rows, kv, groups, WIDTH: tla.Constexpr[int]):
+def _live_pairs_group(rows, kv, groups, REUSE_Q: tla.Constexpr[int]):
     """Exact prefix of flattened (query supergroup, live page pair) tasks."""
-    # Every period the number of live K tiles increases by three.
-    PERIOD = TILE_N // WIDTH
-    full = _smin(groups, rows // (3 * WIDTH))
-    skip = _smin(full, _smax(tla.Int32(0), (rows - kv) // (3 * WIDTH)))
+    full = _smin(groups, rows // REUSE_Q)
+    skip = _smin(full, _smax(tla.Int32(0), (rows - kv) // REUSE_Q))
     count = full - skip
     prefix = tla.Int64(0)
     if count > 0:
-        first = kv - rows + (3 * WIDTH) * (skip + 1) + TILE_N - 1
-        q_full = (count // PERIOD).to(tla.Int64)
-        rem = count % PERIOD
-        base_q = (first // TILE_N).to(tla.Int64)
-        base_r = ((first % TILE_N) // WIDTH).to(tla.Int64)
-        prefix = q_full * (tla.Int64(PERIOD) * base_q + base_r + tla.Int64(PERIOD - 1)) + tla.Int64(
-            3 * PERIOD // 2
-        ) * q_full * (q_full - tla.Int64(1))
-        tail_start = first.to(tla.Int64) + q_full * tla.Int64(768)
-        for r in tla.range(rem):
-            prefix = prefix + (tail_start + r.to(tla.Int64) * tla.Int64(3 * WIDTH)) // tla.Int64(TILE_N)
+        first = kv - rows + REUSE_Q * (skip + 1) + TILE_N - 1
+        if tla.const_expr(TILE_N % REUSE_Q == 0):
+            period = TILE_N // REUSE_Q
+            head = (first % TILE_N) // REUSE_Q
+            end = head + count
+            wraps = end // period
+            prefix = (
+                count.to(tla.Int64) * (first // TILE_N).to(tla.Int64)
+                + wraps.to(tla.Int64) * (wraps - 1).to(tla.Int64) * tla.Int64(period // 2)
+                + wraps.to(tla.Int64) * (end % period).to(tla.Int64)
+            )
+        else:
+            G = 8 if REUSE_Q % 8 == 0 else (4 if REUSE_Q % 4 == 0 else (2 if REUSE_Q % 2 == 0 else 1))
+            PERIOD = TILE_N // G
+            STEP_Q = REUSE_Q // G
+            C_PER = ((STEP_Q - 1) * (PERIOD - 1)) // 2
+            q_full = (count // PERIOD).to(tla.Int64)
+            rem = count % PERIOD
+            base_q = (first // TILE_N).to(tla.Int64)
+            base_r = ((first % TILE_N) // G).to(tla.Int64)
+            prefix = q_full * (tla.Int64(PERIOD) * base_q + base_r + tla.Int64(C_PER)) + tla.Int64(
+                (STEP_Q * PERIOD) // 2
+            ) * q_full * (q_full - tla.Int64(1))
+            tail_start = first.to(tla.Int64) + q_full * tla.Int64(PERIOD * REUSE_Q)
+            for r in tla.range(rem):
+                prefix = prefix + (tail_start + r.to(tla.Int64) * tla.Int64(REUSE_Q)) // tla.Int64(TILE_N)
     if groups > full:
         prefix = prefix + ((kv + TILE_N - 1) // TILE_N).to(tla.Int64)
     return prefix
 
 
 @tla.jit
-def _mx_live_pairs_6q(rows, kv, groups, FULL_PREFIX: tla.Constexpr[bool], WIDTH: tla.Constexpr[int] = 2):
+def _mx_live_pairs_grouped(
+    rows,
+    kv,
+    groups,
+    FULL_PREFIX: tla.Constexpr[bool],
+    REUSE_Q: tla.Constexpr[int],
+):
     count = tla.Int64(0)
     if FULL_PREFIX:
         count = groups.to(tla.Int64) * ((kv + TILE_N - 1) // TILE_N).to(tla.Int64)
     else:
-        count = _live_pairs_group(rows, kv, groups, WIDTH)
+        count = _live_pairs_group(rows, kv, groups, REUSE_Q)
     return count
 
 
@@ -127,6 +143,33 @@ extern "C" __aicore__ __attribute__((always_inline)) void catlass_l0c2ub_bf16_re
 '''
 )
 def catlass_l0c2ub_bf16_relu_128x256_nobar(
+    dst: tla.Pointer[tla.BFloat16, tla.AddressSpace.ub],
+    src: tla.Pointer[tla.Float32, tla.AddressSpace.l0c],
+    owner: tla.Int32,
+) -> None: ...
+
+
+@tla.extern(
+    source=r'''
+#include "c_api/asc_cube.h"
+#include <cstdint>
+
+extern "C" __aicore__ __attribute__((always_inline)) void catlass_l0c2ub_bf16_relu_96x256_nobar(
+    uint64_t dst_addr, uint64_t src_addr, int32_t owner) {
+    asc_copy_l0c2ub(
+        reinterpret_cast<__ubuf__ bfloat16_t *>(dst_addr),
+        reinterpret_cast<__cc__ float *>(src_addr),
+        256, 96, 256, 96,
+        static_cast<int8_t>(owner),
+        asc_dual_dst_mode::DUAL_DST_DISABLE,
+        asc_unit_flag_mode::ENABLE_UPDATE,
+        QuantMode_t::F322BF16,
+        asc_relu_pre_mode::NORMAL,
+        false, true, false, false);
+}
+'''
+)
+def catlass_l0c2ub_bf16_relu_96x256_nobar(
     dst: tla.Pointer[tla.BFloat16, tla.AddressSpace.ub],
     src: tla.Pointer[tla.Float32, tla.AddressSpace.l0c],
     owner: tla.Int32,
@@ -207,6 +250,63 @@ def catlass_reduce_two_64h(
 ) -> None: ...
 
 
+@tla.extern(
+    source=r'''
+#include "c_api/asc_simd.h"
+#include <cstdint>
+
+using namespace __cce_simd;
+
+__simd_callee__ __attribute__((always_inline)) inline void catlass_mx_store_key_32h(
+    __ubuf__ uint16_t *dst, vector_bfloat16_t value, vector_bool mask) {
+    vector_int16_t bits = reinterpret_cast<vector_int16_t&>(value);
+    vector_int16_t fill, sign_bit, flip, key;
+    asc_shiftright_scalar(fill, bits, 15, mask);
+    asc_duplicate_scalar(sign_bit, static_cast<int16_t>(-32768));
+    asc_or(flip, fill, sign_bit, mask);
+    asc_xor(key, bits, flip, mask);
+    asc_storealign(dst, reinterpret_cast<vector_uint16_t&>(key), mask);
+}
+
+extern "C" __aicore__ __attribute__((always_inline)) void catlass_reduce_one_32h(
+    uint64_t page0_addr, uint64_t page1_addr, uint64_t weight_addr, uint64_t key_addr) {
+    constexpr int32_t page = 128;
+    constexpr int32_t heads = 32;
+    constexpr int32_t stride = 256;
+    auto x0 = reinterpret_cast<__ubuf__ bfloat16_t *>(page0_addr);
+    auto x1 = reinterpret_cast<__ubuf__ bfloat16_t *>(page1_addr);
+    auto w_row0 = reinterpret_cast<__ubuf__ bfloat16_t *>(weight_addr);
+    auto keys = reinterpret_cast<__ubuf__ uint16_t *>(key_addr);
+    const auto mask = asc_create_mask_b16(PAT_ALL);
+    vector_bfloat16_t a0, a1, b0, b1;
+    asc_duplicate_scalar(a0, static_cast<bfloat16_t>(0), mask);
+    asc_duplicate_scalar(a1, static_cast<bfloat16_t>(0), mask);
+    asc_duplicate_scalar(b0, static_cast<bfloat16_t>(0), mask);
+    asc_duplicate_scalar(b1, static_cast<bfloat16_t>(0), mask);
+    for (int32_t h = 0; h < heads; h += 2) {
+        vector_bfloat16_t w00, w01, x;
+        asc_loadalign_brc_postupdate(w00, w_row0, 1);
+        asc_loadalign_brc_postupdate(w01, w_row0, 1);
+        asc_loadalign(x, x0 + (h + 0) * stride); asc_mula(a0, x, w00, mask);
+        asc_loadalign(x, x1 + (h + 0) * stride); asc_mula(b0, x, w00, mask);
+        asc_loadalign(x, x0 + (h + 1) * stride); asc_mula(a1, x, w01, mask);
+        asc_loadalign(x, x1 + (h + 1) * stride); asc_mula(b1, x, w01, mask);
+    }
+    asc_add(a0, a0, a1, mask);
+    asc_add(b0, b0, b1, mask);
+    catlass_mx_store_key_32h(keys, a0, mask);
+    catlass_mx_store_key_32h(keys + page, b0, mask);
+}
+'''
+)
+def catlass_reduce_one_32h(
+    page0: tla.Pointer[tla.BFloat16, tla.AddressSpace.ub],
+    page1: tla.Pointer[tla.BFloat16, tla.AddressSpace.ub],
+    weights: tla.Pointer[tla.BFloat16, tla.AddressSpace.ub],
+    keys: tla.Pointer[tla.UInt16, tla.AddressSpace.ub],
+) -> None: ...
+
+
 @tla.jit
 def _reduce_group(raw, ws, keys, reverse, WIDTH: tla.Constexpr[int]):
     first = tla.Int32(PAGE) if reverse else tla.Int32(0)
@@ -215,7 +315,9 @@ def _reduce_group(raw, ws, keys, reverse, WIDTH: tla.Constexpr[int]):
     x1 = raw + second.to(tla.Int64)
     with tla.vec.func(mode="simd"):
         catlass_reduce_two_64h(x0, x1, ws, keys)
-        if tla.const_expr(WIDTH == 4):
+        if tla.const_expr(WIDTH == 3):
+            catlass_reduce_one_32h(x0 + 2 * HEADS * TILE_N, x1 + 2 * HEADS * TILE_N, ws + 2 * HEADS, keys + 2 * TILE_N)
+        elif tla.const_expr(WIDTH == 4):
             catlass_reduce_two_64h(x0 + 2 * HEADS * TILE_N, x1 + 2 * HEADS * TILE_N, ws + 2 * HEADS, keys + 2 * TILE_N)
 
 
@@ -224,6 +326,8 @@ def _send_mx_score_128_nobar(c_ptr, raw, ready, owner: tla.Constexpr[int], WIDTH
     # Direct hardware Fixpipe L0C->UB without AscendC's per-tile PipeBarrier<PIPE_FIX>() or set_loop3_para().
     if tla.const_expr(WIDTH == 4):
         catlass_l0c2ub_bf16_relu_128x256_nobar(raw, c_ptr, tla.Int32(owner))
+    elif tla.const_expr(WIDTH == 3):
+        catlass_l0c2ub_bf16_relu_96x256_nobar(raw, c_ptr, tla.Int32(owner))
     else:
         catlass_l0c2ub_bf16_relu_64x256_nobar(raw, c_ptr, tla.Int32(owner))
     tla.cross_core_set_flag(ready, tla.pipes.FIX, aiv_id=owner)
@@ -266,7 +370,7 @@ def _write_scores(
 
 
 @tla.jit
-def _step_pair_6q(
+def _step_pair_grouped(
     idx,
     pair_begin,
     pair_count,
@@ -310,8 +414,13 @@ def _step_pair_6q(
     SCALE_STRIDE: tla.Constexpr[int],
     WIDTH: tla.Constexpr[int],
     FULL_PREFIX: tla.Constexpr[bool],
+    Q_SLOTS: tla.Constexpr[int] = 3,
+    WIDTH1: tla.Constexpr[int] = 0,
 ):
     """Execute one K page-pair with compile-time SLOT, K_BANK, C_BANK, AIV, and RB."""
+    SLOT_WS = (WIDTH, WIDTH1) if WIDTH1 > 0 else (WIDTH, WIDTH, WIDTH, WIDTH)[:Q_SLOTS]
+    SLOT_OFFS = (0, WIDTH) if WIDTH1 > 0 else (0, WIDTH, 2 * WIDTH, 3 * WIDTH)[:Q_SLOTS]
+    REUSE_Q = (WIDTH + WIDTH1) if WIDTH1 > 0 else Q_SLOTS * WIDTH
     cur_pair = _stagger_pair(idx, pair_begin, pair_count, pair_phase)
     refill_idx = idx + K_PREFETCH_SLOTS
     SF_SLOT = SLOT // 2
@@ -319,7 +428,7 @@ def _step_pair_6q(
     min_row_vis = kv if FULL_PREFIX else kv - (end - group_query - 1)
     # The selector clips each row to its true length. Match _write_scores:
     # the fast DMA is valid once both pages intersect every query row.
-    full_vis_pair = group_rows == (3 * WIDTH) and cur_pair * TILE_N + PAGE < min_row_vis
+    full_vis_pair = group_rows == REUSE_Q and cur_pair * TILE_N + PAGE < min_row_vis
 
     with tla.cube():
         cv0, cv1, _, _ = _tile_pages(table, batch, cur_pair, pages, physical_pages)
@@ -351,37 +460,39 @@ def _step_pair_6q(
         if cv0 or cv1:
             m_l0k[K_BANK].lock(pipe=tla.pipes.CUBE)
             if full_vis_pair:
-                for qslot in (0, 1, 2):
-                    TILE_MOD = (SLOT * 3 + qslot) % 4
+                for qslot in (0, 1, 2, 3)[:Q_SLOTS]:
+                    SW = SLOT_WS[qslot]
+                    TILE_MOD = (SLOT * Q_SLOTS + qslot) % 4
                     C_BANK = TILE_MOD % 2
                     RB = TILE_MOD // 2
                     tla.mmad_mx(
-                        l0_c[C_BANK],
+                        l0_c[qslot][C_BANK],
                         l0_q[qslot],
                         l0_k[K_BANK],
                         init_c=True,
                         unit_flag=_MX_UNIT_FLAG,
                     )
                     tla.cross_core_wait_flag(free[RB], tla.pipes.FIX, aiv_id=C_BANK)
-                    _send_mx_score_128_nobar(l0c_ptrs[C_BANK], raw[RB], ready[RB], C_BANK, WIDTH)
+                    _send_mx_score_128_nobar(l0c_ptrs[C_BANK], raw[RB], ready[RB], C_BANK, SW)
             else:
-                for qslot in (0, 1, 2):
-                    c_query = group_query + qslot * WIDTH
-                    c_qr = _smin(tla.Int32(WIDTH), end - c_query)
+                for qslot in (0, 1, 2, 3)[:Q_SLOTS]:
+                    SW = SLOT_WS[qslot]
+                    c_query = group_query + SLOT_OFFS[qslot]
+                    c_qr = _smin(tla.Int32(SW), end - c_query)
                     c_vis = kv if FULL_PREFIX else kv - (end - c_query - c_qr)
                     if c_qr > 0 and cur_pair * TILE_N < c_vis:
-                        TILE_MOD = (SLOT * 3 + qslot) % 4
+                        TILE_MOD = (SLOT * Q_SLOTS + qslot) % 4
                         C_BANK = TILE_MOD % 2
                         RB = TILE_MOD // 2
                         tla.mmad_mx(
-                            l0_c[C_BANK],
+                            l0_c[qslot][C_BANK],
                             l0_q[qslot],
                             l0_k[K_BANK],
                             init_c=True,
                             unit_flag=_MX_UNIT_FLAG,
                         )
                         tla.cross_core_wait_flag(free[RB], tla.pipes.FIX, aiv_id=C_BANK)
-                        _send_mx_score_128_nobar(l0c_ptrs[C_BANK], raw[RB], ready[RB], C_BANK, WIDTH)
+                        _send_mx_score_128_nobar(l0c_ptrs[C_BANK], raw[RB], ready[RB], C_BANK, SW)
             m_l0k[K_BANK].unlock(pipe=tla.pipes.CUBE)
 
     # Single deduplicated _tile_pages lookup on Vector: refill SF[idx+2] FIRST (keeps Cube MTE1 fed), then reduce cur_pair!
@@ -411,23 +522,24 @@ def _step_pair_6q(
         if rv0 or rv1:
             reverse = rv0 and rv1 and rt0 > rt1
             if full_vis_pair and rv0 and rv1:
-                gm_layout = tla.make_layout(
-                    tla.make_shape(WIDTH, TILE_N), tla.make_stride(CAP, 1), layoutTag=tla.arch.RowMajor
-                )
-                ub_layout = tla.make_layout(
-                    tla.make_shape(WIDTH, TILE_N), tla.make_stride(TILE_N, 1), layoutTag=tla.arch.RowMajor
-                )
                 pair_off = cur_pair.to(tla.Int64) * tla.Int64(TILE_N)
-                for qslot in (0, 1, 2):
-                    TILE_MOD = (SLOT * 3 + qslot) % 4
+                for qslot in (0, 1, 2, 3)[:Q_SLOTS]:
+                    SW = SLOT_WS[qslot]
+                    TILE_MOD = (SLOT * Q_SLOTS + qslot) % 4
                     AIV = TILE_MOD % 2
                     RB = TILE_MOD // 2
                     if tla.arch.sub_block_idx() == AIV:
-                        v_query = group_query + qslot * WIDTH
+                        v_query = group_query + SLOT_OFFS[qslot]
+                        gm_layout = tla.make_layout(
+                            tla.make_shape(SW, TILE_N), tla.make_stride(CAP, 1), layoutTag=tla.arch.RowMajor
+                        )
+                        ub_layout = tla.make_layout(
+                            tla.make_shape(SW, TILE_N), tla.make_stride(TILE_N, 1), layoutTag=tla.arch.RowMajor
+                        )
                         tla.cross_core_wait_flag(ready[RB], tla.pipes.VECTOR, aiv_id=AIV)
                         m_w.lock(pipe=tla.pipes.VECTOR)
                         m_key[RB].lock(pipe=tla.pipes.VECTOR)
-                        _reduce_group(raw[RB], ws_ub[qslot], key_ub[RB], reverse, WIDTH)
+                        _reduce_group(raw[RB], ws_ub[qslot], key_ub[RB], reverse, SW)
                         m_key[RB].unlock(pipe=tla.pipes.VECTOR)
                         m_w.unlock(pipe=tla.pipes.VECTOR)
                         tla.cross_core_set_flag(free[RB], tla.pipes.VECTOR, aiv_id=AIV)
@@ -440,19 +552,20 @@ def _step_pair_6q(
                         )
                         m_key[RB].unlock(pipe=tla.pipes.MTE3)
             else:
-                for qslot in (0, 1, 2):
-                    TILE_MOD = (SLOT * 3 + qslot) % 4
+                for qslot in (0, 1, 2, 3)[:Q_SLOTS]:
+                    SW = SLOT_WS[qslot]
+                    TILE_MOD = (SLOT * Q_SLOTS + qslot) % 4
                     AIV = TILE_MOD % 2
                     RB = TILE_MOD // 2
                     if tla.arch.sub_block_idx() == AIV:
-                        v_query = group_query + qslot * WIDTH
-                        v_qr = _smin(tla.Int32(WIDTH), end - v_query)
+                        v_query = group_query + SLOT_OFFS[qslot]
+                        v_qr = _smin(tla.Int32(SW), end - v_query)
                         v_vis = kv if FULL_PREFIX else kv - (end - v_query - v_qr)
                         if v_qr > 0 and cur_pair * TILE_N < v_vis:
                             tla.cross_core_wait_flag(ready[RB], tla.pipes.VECTOR, aiv_id=AIV)
                             m_w.lock(pipe=tla.pipes.VECTOR)
                             m_key[RB].lock(pipe=tla.pipes.VECTOR)
-                            _reduce_group(raw[RB], ws_ub[qslot], key_ub[RB], reverse, WIDTH)
+                            _reduce_group(raw[RB], ws_ub[qslot], key_ub[RB], reverse, SW)
                             m_key[RB].unlock(pipe=tla.pipes.VECTOR)
                             m_w.unlock(pipe=tla.pipes.VECTOR)
                             tla.cross_core_set_flag(free[RB], tla.pipes.VECTOR, aiv_id=AIV)
@@ -468,7 +581,7 @@ def _step_pair_6q(
                                 rv0,
                                 rv1,
                                 CAP,
-                                WIDTH,
+                                SW,
                                 FULL_PREFIX,
                             )
                             m_key[RB].unlock(pipe=tla.pipes.MTE3)
@@ -500,42 +613,67 @@ def qli_v4_score_mxfp8_splitn(
     FULL_PREFIX: tla.Constexpr[bool] = False,
     W_FP32: tla.Constexpr[bool] = False,
     IS_DCP: tla.Constexpr[bool] = False,
+    Q_SLOTS: tla.Constexpr[int] = 3,
+    WIDTH1: tla.Constexpr[int] = 0,
 ) -> None:
-    """HEADS = 32 MXFP8 score: raw no-barrier Fixpipe, 3-slot pipelined Q/K/SF prologue, 4-way unrolled hot loop."""
+    """HEADS = 32 MXFP8 score: raw no-barrier Fixpipe, parameterized (W0, W1) / Q_SLOTS, 4-way unrolled hot loop."""
     min_keys = 1 if (FULL_PREFIX or IS_DCP) else TOPK + 1
     use_full = FULL_PREFIX or IS_DCP
-    assert WORKERS > 0
+    assert WORKERS > 0 and 1 <= Q_SLOTS <= 4
+    assert WIDTH1 == 0 or Q_SLOTS == 2
+    SLOT_WS = (WIDTH, WIDTH1) if WIDTH1 > 0 else (WIDTH, WIDTH, WIDTH, WIDTH)[:Q_SLOTS]
+    SLOT_OFFS = (0, WIDTH) if WIDTH1 > 0 else (0, WIDTH, 2 * WIDTH, 3 * WIDTH)[:Q_SLOTS]
+    REUSE_Q = (WIDTH + WIDTH1) if WIDTH1 > 0 else Q_SLOTS * WIDTH
+    MAX_W = max(WIDTH, WIDTH1)
+    W_CAST_ELEMS = ((REUSE_Q * HEADS + 63) // 64) * 64
     dtype = tla.Float8E4M3FN
 
-    # Three L1 Q/scale slots feed the resident L0A tiles.
-    l1q_ptrs = tuple(tla.allocate((WIDTH * HEADS) * DIM, dtype, tla.AddressSpace.l1, 512) for _ in (0, 1, 2))
+    l1q_ptrs = tuple(
+        tla.allocate((SLOT_WS[s] * HEADS) * DIM, dtype, tla.AddressSpace.l1, 512) for s in (0, 1, 2, 3)[:Q_SLOTS]
+    )
     l1sq_ptrs = tuple(
-        tla.allocate((WIDTH * HEADS) * MX_SCALES, tla.Float8E8M0, tla.AddressSpace.l1, 512) for _ in (0, 1, 2)
+        tla.allocate((SLOT_WS[s] * HEADS) * MX_SCALES, tla.Float8E8M0, tla.AddressSpace.l1, 512)
+        for s in (0, 1, 2, 3)[:Q_SLOTS]
     )
     l1k_ptrs = tuple(tla.allocate(TILE_N * DIM, dtype, tla.AddressSpace.l1, 512) for _ in (0, 1, 2, 3))
     l1sk_ptrs = tuple(tla.allocate(MX_SCALES * TILE_N, tla.Float8E8M0, tla.AddressSpace.l1, 512) for _ in (0, 1, 2, 3))
 
-    l0q_ptrs = tuple(tla.allocate((WIDTH * HEADS) * DIM, dtype, tla.AddressSpace.l0a, 1024) for _ in (0, 1, 2))
-    l0k_ptrs = tuple(tla.allocate(TILE_N * DIM, dtype, tla.AddressSpace.l0b, 1024) for _ in (0, 1))
-    l0c_ptrs = tuple(tla.allocate((WIDTH * HEADS) * TILE_N, tla.Float32, tla.AddressSpace.l0c, 1024) for _ in (0, 1))
-
-    # Bank-staggered UB raw buffers: offset raw[1] by +128 BF16 (256B) to avoid UB bank conflicts with raw[0]
-    raw_pool = tla.allocate(2 * (WIDTH * HEADS) * RAW_N_6Q + 128, tla.BFloat16, tla.AddressSpace.ub, 256)
-    raw = (raw_pool, raw_pool + (WIDTH * HEADS) * RAW_N_6Q + 128)
-    scale_ub = tuple(tla.allocate(MX_SCALES * TILE_N, tla.UInt8, tla.AddressSpace.ub, 256) for _ in (0, 1))
-    key_ub = tuple(tla.allocate(WIDTH * TILE_N, tla.UInt16, tla.AddressSpace.ub, 256) for _ in (0, 1))
-    # One contiguous weight region for all three query tiles.
-    ws_pool = tla.allocate((3 * WIDTH) * HEADS, tla.BFloat16, tla.AddressSpace.ub, 256)
-    ws_f32_pool = (
-        tla.allocate((3 * WIDTH) * HEADS, tla.Float32, tla.AddressSpace.ub, 256) if tla.const_expr(W_FP32) else None
+    l0q_ptrs = tuple(
+        tla.allocate((SLOT_WS[s] * HEADS) * DIM, dtype, tla.AddressSpace.l0a, 1024) for s in (0, 1, 2, 3)[:Q_SLOTS]
     )
-    ws_ub = (ws_pool, ws_pool + (WIDTH * HEADS), ws_pool + 2 * (WIDTH * HEADS))
+    l0k_ptrs = tuple(tla.allocate(TILE_N * DIM, dtype, tla.AddressSpace.l0b, 1024) for _ in (0, 1))
+    l0c_ptrs = tuple(tla.allocate((MAX_W * HEADS) * TILE_N, tla.Float32, tla.AddressSpace.l0c, 1024) for _ in (0, 1))
 
-    q_layout = tla.make_layout_with_tag(((WIDTH * HEADS), DIM), dtype, tla.arch.zN)
-    sq_layout = tla.make_layout_with_tag(((WIDTH * HEADS), MX_SCALES), tla.Float8E8M0, tla.arch.zZMxScale)
-    l1_q = tuple(tla.make_tensor(p, q_layout) for p in l1q_ptrs)
-    l1_sq = tuple(tla.make_tensor(p, sq_layout) for p in l1sq_ptrs)
-    l0_q = tuple(tla.make_tensor(p, q_layout) for p in l0q_ptrs)
+    # Stagger the two raw buffers by 128 BF16 elements (256 B) to avoid bank conflicts.
+    raw_pool = tla.allocate(2 * (MAX_W * HEADS) * RAW_N + 128, tla.BFloat16, tla.AddressSpace.ub, 256)
+    raw = (raw_pool, raw_pool + (MAX_W * HEADS) * RAW_N + 128)
+    scale_ub = (
+        tla.allocate(MX_SCALES * TILE_N, tla.UInt8, tla.AddressSpace.ub, 256),
+        tla.allocate(MX_SCALES * TILE_N, tla.UInt8, tla.AddressSpace.ub, 256),
+    )
+    ws_pool = tla.allocate(W_CAST_ELEMS, tla.BFloat16, tla.AddressSpace.ub, 256)
+    ws_f32_pool = tla.allocate(W_CAST_ELEMS, tla.Float32, tla.AddressSpace.ub, 256) if tla.const_expr(W_FP32) else None
+    ws_ub = tuple(ws_pool + SLOT_OFFS[s] * HEADS for s in (0, 1, 2, 3)[:Q_SLOTS])
+    key_ub = (
+        tla.allocate(MAX_W * TILE_N, tla.UInt16, tla.AddressSpace.ub, 256),
+        tla.allocate(MAX_W * TILE_N, tla.UInt16, tla.AddressSpace.ub, 256),
+    )
+
+    l1_q = tuple(
+        tla.make_tensor(l1q_ptrs[s], tla.make_layout_with_tag(((SLOT_WS[s] * HEADS), DIM), dtype, tla.arch.zN))
+        for s in (0, 1, 2, 3)[:Q_SLOTS]
+    )
+    l1_sq = tuple(
+        tla.make_tensor(
+            l1sq_ptrs[s],
+            tla.make_layout_with_tag(((SLOT_WS[s] * HEADS), MX_SCALES), tla.Float8E8M0, tla.arch.zZMxScale),
+        )
+        for s in (0, 1, 2, 3)[:Q_SLOTS]
+    )
+    l0_q = tuple(
+        tla.make_tensor(l0q_ptrs[s], tla.make_layout_with_tag(((SLOT_WS[s] * HEADS), DIM), dtype, tla.arch.zN))
+        for s in (0, 1, 2, 3)[:Q_SLOTS]
+    )
 
     k_layout = tla.make_layout_with_tag((DIM, TILE_N), dtype, tla.arch.nZ)
     s_layout = tla.make_layout_with_tag((MX_SCALES, TILE_N), tla.Float8E8M0, tla.arch.nNMxScale)
@@ -543,10 +681,24 @@ def qli_v4_score_mxfp8_splitn(
     l1_sk = tuple(tla.make_tensor(p, s_layout) for p in l1sk_ptrs)
     l0_k = (tla.make_tensor(l0k_ptrs[0], k_layout), tla.make_tensor(l0k_ptrs[1], k_layout))
 
-    c_layout = tla.make_layout_with_tag(((WIDTH * HEADS), TILE_N), tla.Float32, tla.arch.L0Clayout)
-    l0_c = (tla.make_tensor(l0c_ptrs[0], c_layout), tla.make_tensor(l0c_ptrs[1], c_layout))
+    l0_c = tuple(
+        (
+            tla.make_tensor(
+                l0c_ptrs[0],
+                tla.make_layout_with_tag(((SLOT_WS[s] * HEADS), TILE_N), tla.Float32, tla.arch.L0Clayout),
+            ),
+            tla.make_tensor(
+                l0c_ptrs[1],
+                tla.make_layout_with_tag(((SLOT_WS[s] * HEADS), TILE_N), tla.Float32, tla.arch.L0Clayout),
+            ),
+        )
+        for s in (0, 1, 2, 3)[:Q_SLOTS]
+    )
 
-    m_l1q = (tla.mutex("v4h64_l1q0", id=0), tla.mutex("v4h64_l1q1", id=4), tla.mutex("v4h64_l1q2", id=12))
+    m_l1q = tuple(
+        tla.mutex(name, id=mid)
+        for name, mid in (("v4h64_l1q0", 0), ("v4h64_l1q1", 4), ("v4h64_l1q2", 12), ("v4h64_l1q3", 13))[:Q_SLOTS]
+    )
     m_l1k = (
         tla.mutex("v4h64_l1k0", id=1),
         tla.mutex("v4h64_l1k1", id=10),
@@ -592,11 +744,11 @@ def qli_v4_score_mxfp8_splitn(
             metadata_ok = 0
         elif check_end > prev and check_kv >= min_keys:
             check_rows = check_end - prev
-            if check_rows <= (3 * WIDTH):
+            if check_rows <= REUSE_Q:
                 bp = ((check_kv + TILE_N - 1) // TILE_N).to(tla.Int64)
             else:
-                bp = _mx_live_pairs_6q(
-                    check_rows, check_kv, (check_rows + (3 * WIDTH) - 1) // (3 * WIDTH), use_full, WIDTH
+                bp = _mx_live_pairs_grouped(
+                    check_rows, check_kv, (check_rows + REUSE_Q - 1) // REUSE_Q, use_full, REUSE_Q
                 )
             total = total + bp
         if first_pairs < tla.Int64(0):
@@ -663,11 +815,11 @@ def qli_v4_score_mxfp8_splitn(
                     # Keep the small Q6 working set in L2 across decode steps.
                     if rows == 6 and B >= 2 and B <= 4 and CAP == 131072:
                         single_q_block = tla.Int32(0)
-                    groups = (rows + (3 * WIDTH) - 1) // (3 * WIDTH)
+                    groups = (rows + REUSE_Q - 1) // REUSE_Q
                     batch_pairs = (
                         ((kv + TILE_N - 1) // TILE_N).to(tla.Int64)
-                        if rows <= (3 * WIDTH)
-                        else _mx_live_pairs_6q(rows, kv, groups, use_full, WIDTH)
+                        if rows <= REUSE_Q
+                        else _mx_live_pairs_grouped(rows, kv, groups, use_full, REUSE_Q)
                     )
                     batch_end = batch_begin + batch_pairs
                     if batch_end > work_begin and batch_end > batch_begin:
@@ -685,7 +837,7 @@ def qli_v4_score_mxfp8_splitn(
                             rr_mode = tla.Int32(1)
                             start_g = tla.Int32(0)
                             if not use_full:
-                                start_g = _smax(tla.Int32(0), (rows - kv + tla.Int32(TOPK)) // tla.Int32(3 * WIDTH))
+                                start_g = _smax(tla.Int32(0), (rows - kv + tla.Int32(TOPK)) // tla.Int32(REUSE_Q))
                             group = start_g + rr_sub
                             group_step = rr_wpb
                         elif groups > 1:
@@ -693,15 +845,15 @@ def qli_v4_score_mxfp8_splitn(
                             hi = groups
                             while lo < hi:
                                 mid = lo + (hi - lo) // 2
-                                if _mx_live_pairs_6q(rows, kv, mid + 1, use_full, WIDTH) <= local_begin:
+                                if _mx_live_pairs_grouped(rows, kv, mid + 1, use_full, REUSE_Q) <= local_begin:
                                     lo = mid + 1
                                 else:
                                     hi = mid
                             group = lo
-                            group_base = _mx_live_pairs_6q(rows, kv, group, use_full, WIDTH)
+                            group_base = _mx_live_pairs_grouped(rows, kv, group, use_full, REUSE_Q)
                         while (rr_mode != 0 and group < groups) or (rr_mode == 0 and group_base < local_end):
-                            group_query = prev + group * (3 * WIDTH)
-                            group_rows = _smin(tla.Int32(3 * WIDTH), end - group_query)
+                            group_query = prev + group * REUSE_Q
+                            group_rows = _smin(tla.Int32(REUSE_Q), end - group_query)
                             group_visible = kv if use_full else kv - (end - group_query - group_rows)
                             pages = (group_visible + PAGE - 1) // PAGE
                             pairs = (pages + 1) // 2
@@ -720,9 +872,9 @@ def qli_v4_score_mxfp8_splitn(
                             # 1) Cube MTE2 issues Q[0], K[0], Q[1], Q[2], K[1..3] in one burst (no serial MTE1 wait!)
                             # 2) Vector primes SF[0]/SF[1] FIRST (critical path!), then loads all weights in 1 DMA, then SF[2]/SF[3]!
                             with tla.cube():
-                                for qslot in (0, 1, 2):
-                                    query = group_query + qslot * WIDTH
-                                    qr = _smin(tla.Int32(WIDTH), end - query)
+                                for qslot in (0, 1, 2, 3)[:Q_SLOTS]:
+                                    query = group_query + SLOT_OFFS[qslot]
+                                    qr = _smin(tla.Int32(SLOT_WS[qslot]), end - query)
                                     if qr > 0:
                                         qm = qr * HEADS
                                         gm_q = tla.make_tensor(
@@ -785,8 +937,8 @@ def qli_v4_score_mxfp8_splitn(
                                     )
 
                                 m_l0q.lock(pipe=tla.pipes.MTE1)
-                                for qslot_m1 in (0, 1, 2):
-                                    query_m1 = group_query + qslot_m1 * WIDTH
+                                for qslot_m1 in (0, 1, 2, 3)[:Q_SLOTS]:
+                                    query_m1 = group_query + SLOT_OFFS[qslot_m1]
                                     if query_m1 < end:
                                         m_l1q[qslot_m1].lock(pipe=tla.pipes.MTE1)
                                         tla.copy(l0_q[qslot_m1], l1_q[qslot_m1], scale=l1_sq[qslot_m1])
@@ -828,7 +980,7 @@ def qli_v4_score_mxfp8_splitn(
                                     m_w.unlock(pipe=tla.pipes.MTE2)
                                     m_w.lock(pipe=tla.pipes.VECTOR)
                                     w_full_layout = tla.make_layout(
-                                        tla.make_shape((3 * WIDTH) * HEADS),
+                                        tla.make_shape(W_CAST_ELEMS),
                                         tla.make_stride(1),
                                         layoutTag=tla.arch.RowMajor,
                                     )
@@ -845,7 +997,7 @@ def qli_v4_score_mxfp8_splitn(
                                         )
                                         w_mask_f, _ = tla.update_mask(64, tla.Float32)
                                         w_mask_b, _ = tla.update_mask(128, tla.BFloat16)
-                                        for wc in tla.range_constexpr(0, ((3 * WIDTH) * HEADS) // 64, 1):
+                                        for wc in tla.range_constexpr(0, W_CAST_ELEMS // 64, 1):
                                             wv = tla.tile_view(w_f32_t, tla.make_shape(64), tla.make_coord(wc)).load()
                                             tla.tile_view(w_bf_t, tla.make_shape(64), tla.make_coord(wc)).store(
                                                 wv.to(tla.BFloat16, w_cast, w_mask_f), w_pack, mask=w_mask_b
@@ -886,7 +1038,7 @@ def qli_v4_score_mxfp8_splitn(
                             for q_idx in tla.range(quads):
                                 base_idx = q_idx * 4
                                 for slot in (0, 1, 2, 3):
-                                    _step_pair_6q(
+                                    _step_pair_grouped(
                                         base_idx + slot,
                                         pair_begin,
                                         pair_count,
@@ -930,13 +1082,15 @@ def qli_v4_score_mxfp8_splitn(
                                         SCALE_STRIDE,
                                         WIDTH,
                                         use_full,
+                                        Q_SLOTS,
+                                        WIDTH1,
                                     )
 
                             # Tail (0..3 remaining pairs)
                             tail_base = quads * 4
                             for tail_slot in (0, 1, 2):
                                 if tail_base + tail_slot < pair_count:
-                                    _step_pair_6q(
+                                    _step_pair_grouped(
                                         tail_base + tail_slot,
                                         pair_begin,
                                         pair_count,
@@ -980,10 +1134,19 @@ def qli_v4_score_mxfp8_splitn(
                                         SCALE_STRIDE,
                                         WIDTH,
                                         use_full,
+                                        Q_SLOTS,
+                                        WIDTH1,
                                     )
 
                             with tla.cube():
                                 m_l0q.unlock(pipe=tla.pipes.CUBE)
+                                tla.cross_core_set_flag(sf_free[0], tla.pipes.MTE1, aiv_id=0)
+                                tla.cross_core_set_flag(sf_free[0], tla.pipes.MTE1, aiv_id=1)
+                            with tla.vector():
+                                if tla.arch.sub_block_idx() == 0:
+                                    tla.cross_core_wait_flag(sf_free[0], tla.pipes.MTE3, aiv_id=0)
+                                else:
+                                    tla.cross_core_wait_flag(sf_free[0], tla.pipes.MTE3, aiv_id=1)
                             group_base = group_base + pairs.to(tla.Int64)
                             group = group + group_step
                     batch_begin = batch_end

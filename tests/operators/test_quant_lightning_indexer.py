@@ -18,7 +18,7 @@ from flashinfer.operators.attention.quant_lightning_indexer.cases import (
 def _has_ascend950():
     try:
         import torch_npu  # noqa: F401
-    except Exception:
+    except (ImportError, OSError):
         return False
     if not torch.npu.is_available():
         return False
@@ -136,12 +136,12 @@ def test_validation_rejects_invalid_inputs():
 @pytest.mark.parametrize(
     "case_name,cfg",
     [
-        ("grouped_short_radix", dict(batches=2, q_per_batch=6, kv_len=1536, weights_fp32=True, dcp=False)),
-        ("grouped_radix_4k", dict(batches=2, q_per_batch=6, kv_len=4096, weights_fp32=True, dcp=False)),
-        ("grouped_stream_32k", dict(batches=2, q_per_batch=6, kv_len=32768, weights_fp32=True, dcp=False)),
-        ("ltp_3d_bf16_4k", dict(batches=2, q_per_batch=4, kv_len=4096, weights_fp32=False, dcp=False)),
-        ("dcp_short", dict(batches=2, q_per_batch=4, kv_len=1024, weights_fp32=False, dcp=True)),
-        ("dcp_4k", dict(batches=2, q_per_batch=4, kv_len=4096, weights_fp32=False, dcp=True)),
+        ("grouped_short_radix", {"batches": 2, "q_per_batch": 6, "kv_len": 1536, "weights_fp32": True, "dcp": False}),
+        ("grouped_radix_4k", {"batches": 2, "q_per_batch": 6, "kv_len": 4096, "weights_fp32": True, "dcp": False}),
+        ("grouped_stream_32k", {"batches": 2, "q_per_batch": 6, "kv_len": 32768, "weights_fp32": True, "dcp": False}),
+        ("ltp_3d_bf16_4k", {"batches": 2, "q_per_batch": 4, "kv_len": 4096, "weights_fp32": False, "dcp": False}),
+        ("dcp_short", {"batches": 2, "q_per_batch": 4, "kv_len": 1024, "weights_fp32": False, "dcp": True}),
+        ("dcp_4k", {"batches": 2, "q_per_batch": 4, "kv_len": 4096, "weights_fp32": False, "dcp": True}),
     ],
 )
 def test_accuracy_all_modes(case_name, cfg):
@@ -185,7 +185,7 @@ def test_fused_path_accuracy():
     assert out_idx.shape == (2048, 1, 2048)
     assert out_scores.shape == (0,)
     # Spot-check first, middle, and last rows against CPU golden (without running CPU golden on all 2048 rows)
-    q, k, w, qs, ks, cu_q, seq_k, table = args
+    q, k, w, qs, ks, _cu_q, seq_k, table = args
     sample_rows = [0, 1024, 2047]
     kv_len = int(seq_k[0].item())
     q_sub = q.cpu()[sample_rows]
@@ -209,9 +209,9 @@ def test_fused_path_accuracy():
 @pytest.mark.parametrize(
     "mode,cfg",
     [
-        ("splitn_grouped", dict(batches=2, q_per_batch=6, kv_len=4096, weights_fp32=True, dcp=False)),
-        ("fused_512k", dict(batches=1, q_per_batch=2, kv_len=524288, weights_fp32=True, dcp=False)),
-        ("dcp_4q", dict(batches=2, q_per_batch=4, kv_len=4096, weights_fp32=False, dcp=True)),
+        ("splitn_grouped", {"batches": 2, "q_per_batch": 6, "kv_len": 4096, "weights_fp32": True, "dcp": False}),
+        ("fused_512k", {"batches": 1, "q_per_batch": 2, "kv_len": 524288, "weights_fp32": True, "dcp": False}),
+        ("dcp_4q", {"batches": 2, "q_per_batch": 4, "kv_len": 4096, "weights_fp32": False, "dcp": True}),
     ],
 )
 def test_aclgraph_capture_and_replay(mode, cfg):
@@ -291,11 +291,11 @@ def test_dcp_truncated_visibility():
 @pytest.mark.parametrize(
     "path_name,cfg",
     [
-        ("grouped_radix", dict(batches=2, q_per_batch=6, kv_len=4096, weights_fp32=True, dcp=False)),
-        ("grouped_stream", dict(batches=2, q_per_batch=6, kv_len=32768, weights_fp32=True, dcp=False)),
-        ("fused_512k", dict(batches=1, q_per_batch=2, kv_len=524288, weights_fp32=True, dcp=False)),
-        ("decode_4q", dict(batches=2, q_per_batch=4, kv_len=4096, weights_fp32=False, dcp=False)),
-        ("dcp_4q", dict(batches=2, q_per_batch=4, kv_len=4096, weights_fp32=False, dcp=True)),
+        ("grouped_radix", {"batches": 2, "q_per_batch": 6, "kv_len": 4096, "weights_fp32": True, "dcp": False}),
+        ("grouped_stream", {"batches": 2, "q_per_batch": 6, "kv_len": 32768, "weights_fp32": True, "dcp": False}),
+        ("fused_512k", {"batches": 1, "q_per_batch": 2, "kv_len": 524288, "weights_fp32": True, "dcp": False}),
+        ("decode_4q", {"batches": 2, "q_per_batch": 4, "kv_len": 4096, "weights_fp32": False, "dcp": False}),
+        ("dcp_4q", {"batches": 2, "q_per_batch": 4, "kv_len": 4096, "weights_fp32": False, "dcp": True}),
     ],
 )
 def test_determinism_all_paths(path_name, cfg):
@@ -315,9 +315,9 @@ def test_no_memory_leak():
 
     # Warmup all 3 paths so one-time dummy/compile state is initialized
     for cfg in (
-        dict(batches=2, q_per_batch=6, kv_len=4096, weights_fp32=True, dcp=False),
-        dict(batches=1, q_per_batch=2, kv_len=524288, weights_fp32=True, dcp=False),
-        dict(batches=2, q_per_batch=4, kv_len=4096, weights_fp32=False, dcp=True),
+        {"batches": 2, "q_per_batch": 6, "kv_len": 4096, "weights_fp32": True, "dcp": False},
+        {"batches": 1, "q_per_batch": 2, "kv_len": 524288, "weights_fp32": True, "dcp": False},
+        {"batches": 2, "q_per_batch": 4, "kv_len": 4096, "weights_fp32": False, "dcp": True},
     ):
         args, kwargs = sample(torch, "npu:0", **cfg)
         flashinfer.quant_lightning_indexer(*args, **kwargs)
@@ -330,8 +330,8 @@ def test_no_memory_leak():
 
     for step in range(15):
         for cfg in (
-            dict(batches=1 + (step % 3), q_per_batch=6, kv_len=4096, weights_fp32=True, dcp=False),
-            dict(batches=1 + (step % 3), q_per_batch=4, kv_len=4096, weights_fp32=False, dcp=True),
+            {"batches": 1 + (step % 3), "q_per_batch": 6, "kv_len": 4096, "weights_fp32": True, "dcp": False},
+            {"batches": 1 + (step % 3), "q_per_batch": 4, "kv_len": 4096, "weights_fp32": False, "dcp": True},
         ):
             args, kwargs = sample(torch, "npu:0", seed=step, **cfg)
             out_i, out_s = flashinfer.quant_lightning_indexer(*args, **kwargs)
@@ -608,7 +608,7 @@ def test_dcp_empty_visible_region():
 @NPU950
 def test_aclgraph_dynamic_metadata_replay():
     device = torch.device("npu:0")
-    args, kwargs = sample(torch, device, batches=2, q_per_batch=4, kv_len=4096, weights_fp32=True)
+    args, _kwargs = sample(torch, device, batches=2, q_per_batch=4, kv_len=4096, weights_fp32=True)
     q, k, w, sq, sk, cu_q, seq_k, bt = args
     out_i = torch.empty((8, 1, 2048), device=device, dtype=torch.int32)
     out_s = torch.empty((0,), device=device, dtype=torch.bfloat16)
@@ -700,3 +700,196 @@ def test_dcp_stream_same_local_selection(tokens):
             assert ids.unique().numel() == 2048
             assert torch.equal(scores[ids.long()].sort(descending=True).values, expected)
         assert torch.equal(dcp_scores[row, 0], scores[dcp_idx[row, 0].long()].bfloat16())
+
+
+def test_fused_ways_wave_aware_scheduling():
+    from flashinfer.catlass_dsl.attention.quant_lightning_indexer.runner import _fused_ways
+
+    # Multi-worker decode shapes route to global linear partitioning (ways == 0) on 28C/32C/36C
+    assert _fused_ways(1, 4, 4, 1048576, 32) == 0
+    assert _fused_ways(1, 4, 4, 1048576, 36) == 0
+    assert _fused_ways(8, 32, 4, 1048576, 32) == 0
+    assert _fused_ways(12, 72, 6, 1048576, 32) == 0
+    assert _fused_ways(16, 96, 6, 1048576, 32) == 0
+    assert _fused_ways(16, 64, 4, 1048576, 28) == 0
+    assert _fused_ways(20, 140, 7, 1048576, 32) == 0
+    assert _fused_ways(20, 140, 7, 1048576, 36) == 0
+    # Exact core-count decode batch uses device-side auto dispatch (ways == 0) so mixed long/short KV
+    # stays balanced while equal-length batches take the zero-merge direct path on device.
+    assert _fused_ways(32, 128, 4, 1048576, 32) == 0
+    assert _fused_ways(65, 195, 3, 524288, 32) == 1
+    assert _fused_ways(1, 1024, 8, 1048576, 32) == 1
+    assert _fused_ways(1, 1024, 8, 131072, 28) == 0
+
+
+@NPU950
+@pytest.mark.parametrize("q_per_batch", [3, 4, 5, 6, 7, 8])
+@pytest.mark.parametrize("dcp", [False, True])
+@pytest.mark.parametrize("weights_fp32", [False, True])
+def test_unified_score_qslots_accuracy(q_per_batch, dcp, weights_fp32):
+    device = torch.device("npu:0")
+    args, kwargs = sample(
+        torch, device, batches=2, q_per_batch=q_per_batch, kv_len=8192, weights_fp32=weights_fp32, dcp=dcp
+    )
+    ref_i, ref_s = golden(torch, *args, **kwargs)
+    out_i, out_s = flashinfer.quant_lightning_indexer(*args, **kwargs)
+    torch.npu.synchronize()
+    _assert_topk_match(
+        out_i,
+        out_s,
+        ref_i,
+        ref_s,
+        is_dcp=dcp,
+        visible_lens=_compute_visible_lens(args, kwargs),
+    )
+
+
+@NPU950
+@pytest.mark.parametrize(
+    ("batches", "q_per_batch", "weights_fp32"),
+    [
+        (2, 4, False),
+        (2, 4, True),
+        (17, 4, True),
+        (2, 7, True),
+        (12, 7, True),
+    ],
+)
+def test_fused_unified_qslots_and_multiwave_accuracy(batches, q_per_batch, weights_fp32):
+    device = torch.device("npu:0")
+    args, kwargs = sample(
+        torch, device, batches=batches, q_per_batch=q_per_batch, kv_len=524288, weights_fp32=weights_fp32
+    )
+    q, k, w, sq, sk, _, _, bt = args
+    out_i, out_s = flashinfer.quant_lightning_indexer(*args, **kwargs)
+    torch.npu.synchronize()
+    vis = _compute_visible_lens(args, kwargs)
+    act = out_i.cpu().squeeze(1)
+    assert out_s.shape == (0,)
+    for r in range(batches * q_per_batch):
+        ids = act[r]
+        assert (ids >= 0).all() and (ids < vis[r]).all()
+        assert ids.unique().numel() == 2048
+    k_u8 = k.view(torch.uint8)
+    sq_u8 = sq.view(torch.uint8)
+    sk_u8 = sk.view(torch.uint8)
+    for r in sorted({0, q_per_batch - 1, batches * q_per_batch - 1}):
+        bi = r // q_per_batch
+        _, ref_idx = _streaming_exact_topk_row(q, k_u8, w, sq_u8, sk_u8, bt[bi], r, vis[r])
+        recall = len(set(act[r].tolist()) & set(ref_idx.cpu().tolist())) / 2048
+        assert recall >= 0.99, f"row {r}: recall {recall:.4f} < 0.99"
+
+
+@NPU950
+@pytest.mark.parametrize("q_per_batch", [3, 5, 7, 8])
+@pytest.mark.parametrize("weights_fp32", [False, True])
+def test_fused_ways1_and_core_boundary_batches(q_per_batch, weights_fp32):
+    """Cover P0-1 (dual-slot >64K segment partial_slots) and P0-2 (Q=3 ways=1 odd-row split)."""
+    device = torch.device("npu:0")
+    from flashinfer.catlass_dsl.attention.quant_lightning_indexer.runner import (
+        CatlassDslQuantLightningIndexerRunner,
+    )
+
+    cube_cores, _ = CatlassDslQuantLightningIndexerRunner(None)._device_cores(torch, device)
+    # Cover cores-1, cores, cores+1, and 2*cores+1 (forces ways=1)
+    for batches, kv_cap, kv_actual in [
+        (cube_cores - 1, 524288, 4096),
+        (cube_cores, 524288, 4096),
+        (cube_cores + 1, 524288, 4096),
+        (cube_cores * 2 + 1, 524288, 4096),
+    ]:
+        if batches * q_per_batch > 4096:
+            continue
+        args, kwargs = sample(
+            torch,
+            device,
+            batches=batches,
+            q_per_batch=q_per_batch,
+            kv_len=kv_actual,
+            weights_fp32=weights_fp32,
+        )
+        q, k, w, sq, sk, cu_q, seq_k, bt = args
+        # Expand block_table capacity to kv_cap (reusing existing physical pages) to trigger Fused
+        cap_pages = kv_cap // 128
+        bt_wide = bt[:, :1].expand(batches, cap_pages).contiguous()
+        bt_wide[:, : bt.shape[1]] = bt
+        args_wide = (q, k, w, sq, sk, cu_q, seq_k, bt_wide)
+        out_i, out_s = flashinfer.quant_lightning_indexer(*args_wide, **kwargs)
+        out_i2, _ = flashinfer.quant_lightning_indexer(*args_wide, **kwargs)
+        torch.npu.synchronize()
+        assert torch.equal(out_i, out_i2)
+        assert out_s.shape == (0,)
+        vis = _compute_visible_lens(args_wide, kwargs)
+        act = out_i.cpu().squeeze(1)
+        for r in range(batches * q_per_batch):
+            ids = act[r]
+            n = min(2048, vis[r])
+            assert (ids[:n] >= 0).all() and (ids[:n] < vis[r]).all(), f"row {r} OOB"
+            assert ids[:n].unique().numel() == n, f"row {r} duplicate"
+            assert (ids[n:] == -1).all(), f"row {r} bad padding"
+
+
+@NPU950
+def test_fused_dual_slot_128k_ways1_no_partial_oob():
+    """Explicit regression test for P0-1: B=128, Q=8, KV=128K (dual-slot ways=1, 2 segments)."""
+    device = torch.device("npu:0")
+    batches, q_per_batch, kv_len = 128, 8, 131072
+    args, kwargs = sample(torch, device, batches=batches, q_per_batch=q_per_batch, kv_len=4096, weights_fp32=True)
+    q, k, w, sq, sk, cu_q, _, _ = args
+    cap_pages = kv_len // 128
+    # Reuse physical pages safely across logical 128K span
+    phys = k.shape[0]
+    bt_128k = (torch.arange(batches * cap_pages, dtype=torch.int32, device=device) % phys).view(batches, cap_pages)
+    seq_k_128k = torch.full((batches,), kv_len, dtype=torch.int32, device=device)
+    args_128k = (q, k, w, sq, sk, cu_q, seq_k_128k, bt_128k)
+    out_i, out_s = flashinfer.quant_lightning_indexer(*args_128k, **kwargs)
+    torch.npu.synchronize()
+    assert out_s.shape == (0,)
+    vis = _compute_visible_lens(args_128k, kwargs)
+    act = out_i.cpu().squeeze(1)
+    for r in [0, 3, 4, 7, batches * q_per_batch - 1]:
+        ids = act[r]
+        assert (ids >= 0).all() and (ids < vis[r]).all()
+        assert ids.unique().numel() == 2048
+
+
+@NPU950
+@pytest.mark.parametrize("weights_fp32", [False, True])
+def test_fused_mixed_long_short_and_empty_batch_auto_dispatch(weights_fp32):
+    """Cover P1 mixed long/short KV at exact core-count batch + empty batch (q_len=0)."""
+    device = torch.device("npu:0")
+    from flashinfer.catlass_dsl.attention.quant_lightning_indexer.runner import (
+        CatlassDslQuantLightningIndexerRunner,
+    )
+
+    cube_cores, _ = CatlassDslQuantLightningIndexerRunner(None)._device_cores(torch, device)
+    batches = cube_cores
+    q_lens = [4] * batches
+    q_lens[1] = 0  # include an empty batch
+    total_q = sum(q_lens)
+    args, kwargs = sample(torch, device, batches=batches, q_per_batch=4, kv_len=4096, weights_fp32=weights_fp32)
+    q, k, w, sq, sk, _, _, _ = args
+    q = q[:total_q].contiguous()
+    w = w[:total_q].contiguous()
+    sq = sq[:total_q].contiguous()
+    cu = [0]
+    for ql in q_lens:
+        cu.append(cu[-1] + ql)
+    cu_q = torch.tensor(cu, dtype=torch.int32, device=device)
+    seq_k = torch.full((batches,), 4096, dtype=torch.int32, device=device)
+    seq_k[0] = 524288  # 1 long 512K request + (B-1) short 4K requests
+    cap_pages = 524288 // 128
+    phys = k.shape[0]
+    bt = (torch.arange(batches * cap_pages, dtype=torch.int32, device=device) % phys).view(batches, cap_pages)
+    args_mix = (q, k, w, sq, sk, cu_q, seq_k, bt)
+    out_i, out_s = flashinfer.quant_lightning_indexer(*args_mix, **kwargs)
+    out_i2, _ = flashinfer.quant_lightning_indexer(*args_mix, **kwargs)
+    torch.npu.synchronize()
+    assert torch.equal(out_i, out_i2)
+    assert out_s.shape == (0,)
+    vis = _compute_visible_lens(args_mix, kwargs)
+    act = out_i.cpu().squeeze(1)
+    for r in range(total_q):
+        ids = act[r]
+        assert (ids >= 0).all() and (ids < vis[r]).all()
+        assert ids.unique().numel() == 2048

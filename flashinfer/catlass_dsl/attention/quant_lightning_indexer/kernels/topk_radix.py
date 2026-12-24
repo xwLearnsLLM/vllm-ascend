@@ -696,7 +696,7 @@ def compile_qli_v4_topk(keys, qend, klen, out, B, T, CAP):
 
 
 @tla.jit
-def _piece_count(visible, span, split, splits: tla.Constexpr[int]):
+def _piece_count(visible, span, split, splits):
     count = span
     if split == splits - 1:
         count = visible - split * span

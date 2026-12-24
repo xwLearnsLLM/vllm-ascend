@@ -829,7 +829,7 @@ def _stream(
             piv_nz = cdf[0].to(tla.Int32)
             occ_mod = occupied % tla.Int32(128)
             use_fast = tla.Int32(0)
-            if piv_nz != 0:
+            if piv_nz != 0:  # noqa: SIM102
                 if occ_mod == 0:
                     use_fast = tla.Int32(1)
             need = added
@@ -1139,11 +1139,12 @@ def _global_sample(
     count_ub,
     task,
     DIRECT: tla.Constexpr[bool],
-    keep_local=0,
+    keep_local,
+    m2v_s,
+    m2v0,
+    TAG: tla.Constexpr[str] = "g",
 ):
     HALF = TILE // 2
-    m2v_s = tla.flag("g_m2v_s", tla.pipes.MTE2, tla.pipes.VECTOR, id=2)
-    m2v0 = tla.flag("g_m2v0", tla.pipes.MTE2, tla.pipes.VECTOR, id=0)
     for sample_id in (0, 1, 2, 3):
         start = (visible // 64) * 16 * sample_id
         tla.copy(
@@ -1178,7 +1179,7 @@ def _global_sample(
         m2v0,
         TILE,
         LIMIT,
-        "g",
+        TAG,
     )
     returned = used_real
     if used_real > LIMIT:
@@ -1261,7 +1262,7 @@ def _merge_inline(
     B,
     T,
     CAP,
-    SPLITS: tla.Constexpr[int],
+    splits,
     TILE: tla.Constexpr[int],
     LIMIT: tla.Constexpr[int],
     global_end,
@@ -1270,7 +1271,7 @@ def _merge_inline(
     interleave,
     scores,
     p0_real=0,
-    HAS_P0: tla.Constexpr[bool] = False,
+    has_p0=0,
 ):
     for row in tla.range(tla.arch.block_idx(), T, tla.arch.block_num()):
         visible = _row_visible(qend, klen, row, B, CAP, global_end, period, rank_offset, interleave)
@@ -1297,34 +1298,39 @@ def _merge_inline(
                 LIMIT,
             )
         else:
-            task = row.to(tla.Int64) * tla.Int64(SPLITS)
-            tla.copy(lens, _flat(counts.ptr + task * tla.Int64(32), SPLITS * 32))
+            task = row.to(tla.Int64) * splits.to(tla.Int64)
+            lens_cnt = splits * tla.Int32(32)
+            tla.copy(_flat(lens.ptr, lens_cnt), _flat(counts.ptr + task * tla.Int64(32), lens_cnt))
             tla.pipe_barrier(tla.pipes.ALL)
-            length = (p0_real + 15) // 16 * 16 if (HAS_P0 and p0_real > 0) else tla.Int32(0)
-            real = p0_real if HAS_P0 else tla.Int32(0)
-            for part in tla.range(1 if HAS_P0 else 0, SPLITS, 1):
+            has_p0_b = has_p0 != tla.Int32(0)
+            p0_pos = p0_real > tla.Int32(0)
+            length = (
+                (p0_real + tla.Int32(15)) // tla.Int32(16) * tla.Int32(16) if (has_p0_b and p0_pos) else tla.Int32(0)
+            )
+            real = p0_real if has_p0_b else tla.Int32(0)
+            start_part = tla.Int32(1) if has_p0_b else tla.Int32(0)
+            for part in tla.range(start_part, splits, 1):
                 n = lens[part * 32]
                 if n > 0:
                     dma = (n + 15) // 16 * 16
-                    if tla.const_expr(SPLITS * TOPK > LIMIT):
-                        if length + dma > LIMIT:
-                            tla.pipe_barrier(tla.pipes.ALL)
-                            _drain(
-                                values,
-                                members,
-                                pos,
-                                cdf,
-                                pivot,
-                                kept_keys,
-                                kept_ids,
-                                length,
-                                tla.Int32(0),
-                                True,
-                                True,
-                                True,
-                            )
-                            _retain(values, members, kept_keys, kept_ids)
-                            length = tla.Int32(TOPK)
+                    if length + dma > LIMIT:
+                        tla.pipe_barrier(tla.pipes.ALL)
+                        _drain(
+                            values,
+                            members,
+                            pos,
+                            cdf,
+                            pivot,
+                            kept_keys,
+                            kept_ids,
+                            length,
+                            tla.Int32(0),
+                            True,
+                            True,
+                            True,
+                        )
+                        _retain(values, members, kept_keys, kept_ids)
+                        length = tla.Int32(TOPK)
                     off = (task + part.to(tla.Int64)) * tla.Int64(TOPK)
                     tla.copy(_flat(values.ptr + length, dma), _flat(partial_keys.ptr + off, dma))
                     tla.copy(_flat(members.ptr + length, dma), _flat(partial_ids.ptr + off, dma))
@@ -1400,15 +1406,18 @@ def _tail_wave_split2(
     LIMIT: tla.Constexpr[int],
     EXPECTED: tla.Constexpr[int],
     SAMPLE: tla.Constexpr[int],
+    m2v_s,
+    m2v0,
 ):
-    """2-way split for tail rows 64..T-1 (T <= 96) using all 64 AIVs in wave 2."""
+    """2-way split for tail rows block_num..T-1 using all active AIVs in wave 2."""
     bid = tla.arch.block_idx()
-    tail = T - tla.Int32(64)
+    n_cores = tla.arch.block_num()
+    tail = T - n_cores
     p0_real = tla.Int32(0)
     if bid < tail * tla.Int32(2):
         t_row = bid % tail
         part = bid // tail
-        row = tla.Int32(64) + t_row
+        row = n_cores + t_row
         slot_id = t_row * tla.Int32(2) + part
         vis = _row_visible(qend, klen, row, B, CAP)
         if vis > 32768:
@@ -1444,12 +1453,15 @@ def _tail_wave_split2(
                 slot_id,
                 True,
                 (part == 0).to(tla.Int32),
+                m2v_s,
+                m2v0,
+                "t",
             )
             if part == 0:
                 p0_real = sel
     tla.sync_all_aiv()
     if bid < tail:
-        m_row = tla.Int32(64) + bid
+        m_row = n_cores + bid
         m_vis = _row_visible(qend, klen, m_row, B, CAP)
         if m_vis <= TOPK:
             _short_row_simd(kept_ids, m_vis)
@@ -1474,7 +1486,7 @@ def _tail_wave_split2(
             )
         else:
             task = bid.to(tla.Int64) * tla.Int64(2)
-            tla.copy(lens, _flat(counts.ptr + task * tla.Int64(32), 64))
+            tla.copy(_flat(lens.ptr, 64), _flat(counts.ptr + task * tla.Int64(32), 64))
             tla.pipe_barrier(tla.pipes.ALL)
             length = (p0_real + 15) // 16 * 16 if p0_real > 0 else tla.Int32(0)
             real = p0_real
@@ -1528,22 +1540,18 @@ def _stream_topk(
     B: tla.Int32,
     T: tla.Int32,
     CAP: tla.Int32,
-    SPLITS: tla.Constexpr[int],
+    splits: tla.Int32,
+    has_p0: tla.Int32,
+    use_tail: tla.Int32,
     TILE: tla.Constexpr[int],
     LIMIT: tla.Constexpr[int],
     EXPECTED: tla.Constexpr[int],
     SAMPLE: tla.Constexpr[int] = 4096,
-    HAS_P0: tla.Constexpr[bool] = False,
-    USE_TAIL: tla.Constexpr[bool] = False,
 ):
     assert TOPK < LIMIT < 32768 and 0 < TILE <= 65536
     FALLBACK_TILE = min(TILE, LIMIT - TOPK)
     CAND_N = max(TILE // 8, FALLBACK_TILE)
-    # Short rows in split plans are handled once by the merge worker.
-    PARTIAL_THRESHOLD = 32768 if SPLITS > 1 else TOPK
     assert TILE % 256 == 0 and LIMIT % 256 == 0
-    if tla.const_expr(USE_TAIL):
-        assert LIMIT >= 2 * TOPK and scores is None
     ingress = _flat(tla.allocate(TILE, tla.UInt16, tla.AddressSpace.ub, 256), TILE)
     sample_buf = _flat(tla.allocate(SAMPLE, tla.UInt16, tla.AddressSpace.ub, 256), SAMPLE)
     cand = _flat(tla.allocate(CAND_N, tla.UInt16, tla.AddressSpace.ub, 256), CAND_N)
@@ -1554,41 +1562,48 @@ def _stream_topk(
     pivot = _flat(tla.allocate(_LANES, tla.UInt16, tla.AddressSpace.ub, 256), _LANES)
     kept_keys = _flat(tla.allocate(TOPK, tla.UInt16, tla.AddressSpace.ub, 256), TOPK)
     kept_ids = _flat(tla.allocate(TOPK, tla.Int32, tla.AddressSpace.ub, 256), TOPK)
-    LENS_N = max(SPLITS, 2 if USE_TAIL else 1) * 32
-    lens = _flat(tla.allocate(LENS_N, tla.Int32, tla.AddressSpace.ub, 256), LENS_N)
+    # Fixed 8 * 32 = 256 Int32 (1 KB) covers splits up to 8 and tail_wave_split2.
+    lens = _flat(tla.allocate(256, tla.Int32, tla.AddressSpace.ub, 256), 256)
     count_ub = _flat(tla.allocate(8, tla.Int32, tla.AddressSpace.ub, 256), 8)
     with tla.vector():
+        is_split = splits > tla.Int32(1)
+        has_p0_b = has_p0 != tla.Int32(0)
+        use_tail_b = use_tail != tla.Int32(0)
+        # Short rows in split plans are handled once by the merge worker.
+        partial_threshold = tla.Int32(32768) if is_split else tla.Int32(TOPK)
         p0_real = tla.Int32(0)
         prefetched = tla.Int32(0)
         m3v = tla.flag("out_m3v", tla.pipes.MTE3, tla.pipes.VECTOR, id=0)
         vm3 = tla.flag("out_vm3", tla.pipes.VECTOR, tla.pipes.MTE3, id=0)
         m2v_s = tla.flag("s_m2v_s", tla.pipes.MTE2, tla.pipes.VECTOR, id=2)
         m2v0 = tla.flag("s_m2v0", tla.pipes.MTE2, tla.pipes.VECTOR, id=0)
-        if tla.const_expr(SPLITS == 1):
+        if not is_split:
             tla.set_flag(m3v)
-        loop_end = tla.Int32(64) if USE_TAIL else T * SPLITS
+        loop_end = tla.arch.block_num() if use_tail_b else T * splits
         for task in tla.range(tla.arch.block_idx(), loop_end, tla.arch.block_num()):
-            row = task % T if HAS_P0 else task // SPLITS
-            part = task // T if HAS_P0 else task % SPLITS
-            slot_id = row * SPLITS + part
+            row = task % T if has_p0_b else task // splits
+            part = task // T if has_p0_b else task % splits
+            slot_id = row * splits + part
             visible = _row_visible(qend, klen, row, B, CAP, global_end, period, rank_offset, interleave)
-            if visible <= PARTIAL_THRESHOLD:
-                if tla.const_expr(SPLITS == 1):
+            if visible <= partial_threshold:
+                if not is_split:
                     tla.wait_flag(m3v)
                     _short_row_simd(kept_ids, visible)
             else:
                 logical = tla.Int32(0)
                 count = visible
-                if tla.const_expr(SPLITS > 1):
-                    span = (visible + 16 * SPLITS - 1) // (16 * SPLITS) * 16
+                if is_split:
+                    step = tla.Int32(16) * splits
+                    span = (visible + step - tla.Int32(1)) // step * tla.Int32(16)
                     logical = part * span
-                    count = _piece_count(visible, span, part, SPLITS)
+                    count = _piece_count(visible, span, part, splits)
                 base = row.to(tla.Int64) * CAP.to(tla.Int64) + logical.to(tla.Int64)
                 selected = count
                 if count > TOPK:
                     selected = tla.Int32(TOPK)
-                    if tla.const_expr(SPLITS > 1):
+                    if is_split:
                         if visible > 32768:
+                            keep_p0 = (part == 0).to(tla.Int32) if has_p0_b else tla.Int32(0)
                             selected = _global_sample(
                                 keys,
                                 base,
@@ -1616,9 +1631,12 @@ def _stream_topk(
                                 count_ub,
                                 slot_id,
                                 True,
-                                (part == 0).to(tla.Int32) if HAS_P0 else tla.Int32(0),
+                                keep_p0,
+                                m2v_s,
+                                m2v0,
+                                "g",
                             )
-                            if tla.const_expr(HAS_P0):
+                            if has_p0_b:  # noqa: SIM102
                                 if part == 0:
                                     p0_real = selected
                         else:
@@ -1676,9 +1694,8 @@ def _stream_topk(
                                 SAMPLE,
                             )
                         else:
-                            if tla.const_expr(SPLITS == 1):
-                                tla.wait_flag(m3v)
-                                tla.pipe_barrier(tla.pipes.ALL)
+                            tla.wait_flag(m3v)
+                            tla.pipe_barrier(tla.pipes.ALL)
                             _stream(
                                 keys,
                                 base,
@@ -1697,10 +1714,10 @@ def _stream_topk(
                                 LIMIT,
                             )
                 else:
-                    if tla.const_expr(SPLITS > 1):
+                    if is_split:
                         short_dma = (count + 15) // 16 * 16
                         _copy_short_piece_simd(keys, base, logical, count, short_dma, kept_keys, kept_ids)
-            if tla.const_expr(SPLITS == 1):
+            if not is_split:
                 if tla.const_expr(scores is not None):
                     _finish_scores(keys, row, CAP, visible, kept_keys)
                 tla.set_flag(vm3)
@@ -1709,10 +1726,10 @@ def _stream_topk(
                 if tla.const_expr(scores is not None):
                     tla.copy(_flat(scores.ptr + row.to(tla.Int64) * tla.Int64(TOPK), TOPK), kept_keys)
                 tla.set_flag(m3v)
-        if tla.const_expr(SPLITS == 1):
+        if not is_split:
             tla.wait_flag(m3v)
             tla.pipe_barrier(tla.pipes.ALL)
-        if tla.const_expr(SPLITS > 1):
+        if is_split:
             tla.sync_all_aiv()
             _merge_inline(
                 keys,
@@ -1735,7 +1752,7 @@ def _stream_topk(
                 B,
                 T,
                 CAP,
-                SPLITS,
+                splits,
                 TILE,
                 LIMIT,
                 global_end,
@@ -1744,37 +1761,40 @@ def _stream_topk(
                 interleave,
                 scores,
                 p0_real,
-                HAS_P0,
+                has_p0,
             )
-        if tla.const_expr(USE_TAIL):
-            _tail_wave_split2(
-                keys,
-                qend,
-                klen,
-                out,
-                partial_keys,
-                partial_ids,
-                counts,
-                count_ub,
-                sample_buf,
-                ingress,
-                cand,
-                values,
-                members,
-                pos,
-                cdf,
-                pivot,
-                kept_keys,
-                kept_ids,
-                lens,
-                B,
-                T,
-                CAP,
-                TILE,
-                LIMIT,
-                EXPECTED,
-                SAMPLE,
-            )
+        if tla.const_expr(scores is None and LIMIT >= 2 * TOPK):
+            if use_tail_b:
+                _tail_wave_split2(
+                    keys,
+                    qend,
+                    klen,
+                    out,
+                    partial_keys,
+                    partial_ids,
+                    counts,
+                    count_ub,
+                    sample_buf,
+                    ingress,
+                    cand,
+                    values,
+                    members,
+                    pos,
+                    cdf,
+                    pivot,
+                    kept_keys,
+                    kept_ids,
+                    lens,
+                    B,
+                    T,
+                    CAP,
+                    TILE,
+                    LIMIT,
+                    EXPECTED,
+                    SAMPLE,
+                    m2v_s,
+                    m2v0,
+                )
 
 
 @tla.kernel
@@ -1789,13 +1809,13 @@ def qli_v4_stream(
     B: tla.Int32,
     T: tla.Int32,
     CAP: tla.Int32,
-    SPLITS: tla.Constexpr[int],
-    TILE: tla.Constexpr[int],
-    LIMIT: tla.Constexpr[int],
-    EXPECTED: tla.Constexpr[int],
+    splits: tla.Int32,
+    has_p0: tla.Int32,
+    use_tail: tla.Int32,
+    TILE: tla.Constexpr[int] = 65536,
+    LIMIT: tla.Constexpr[int] = 8192,
+    EXPECTED: tla.Constexpr[int] = 3200,
     SAMPLE: tla.Constexpr[int] = 4096,
-    HAS_P0: tla.Constexpr[bool] = False,
-    USE_TAIL: tla.Constexpr[bool] = False,
 ):
     _stream_topk(
         keys,
@@ -1813,13 +1833,13 @@ def qli_v4_stream(
         B,
         T,
         CAP,
-        SPLITS,
+        splits,
+        has_p0,
+        use_tail,
         TILE,
         LIMIT,
         EXPECTED,
         SAMPLE,
-        HAS_P0,
-        USE_TAIL,
     )
 
 
@@ -1862,11 +1882,11 @@ def qli_dcp_topk(
         B,
         T,
         CAP,
-        SPLITS,
+        tla.Int32(SPLITS),
+        tla.Int32(1 if SPLITS > 1 else 0),
+        tla.Int32(0),
         TILE_CFG,
         LIMIT_CFG,
         3456,
         SAMPLE_CFG,
-        SPLITS > 1,
-        False,
     )
