@@ -67,6 +67,10 @@ def _run(
     # would need a device sync and are left to the kernel.
     validate_values(arguments)
     outputs = tuple(allocate_output(spec) for spec in invocation.outputs)
+    # Empty TH/BSH requests have no cache updates. Native dispatch requires positive dimensions.
+    if x.numel() == 0:
+        return outputs
+
     # The ACLNN interface exposes state_cache as an input reference and also
     # declares it in the OpDef output metadata. Pass the same exact view as the
     # fourth native output while returning only the three fresh public outputs.

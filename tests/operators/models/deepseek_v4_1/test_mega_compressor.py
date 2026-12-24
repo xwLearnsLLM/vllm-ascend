@@ -213,6 +213,35 @@ def _sample(tokens):
 
 @pytest.mark.real_compile
 @pytest.mark.requires_soc("Ascend910B", "Ascend910C")
+@torch.no_grad()
+def test_strided_cache_writeback_preserves_storage_gaps(npu_runtime, aot_runtime):
+    _, torch_npu = npu_runtime
+    inputs = _sample(128)
+    dense = reference.device_inputs(inputs, torch_npu)
+    strided = list(reference.device_inputs(inputs, torch_npu))
+    backings = []
+    for index in (14, 15, 16):
+        cache = strided[index]
+        pages, slots, _, width = cache.shape
+        backing = cache.new_full((pages + 1, slots * 2 + 2, 1, width + 2), 7)
+        backing = torch_npu.npu_format_cast(backing, 2)
+        view = backing[1:, 2::2, :, 1:-1]
+        view.copy_(cache)
+        strided[index] = view
+        backings.append(backing)
+
+    expected = flashinfer.deepseek_v4_1.mega_compressor(*dense)
+    actual = flashinfer.deepseek_v4_1.mega_compressor(*strided)
+    for result, ref in zip((*actual, strided[9]), (*expected, dense[9]), strict=True):
+        torch.testing.assert_close(result.cpu(), ref.cpu(), atol=0, rtol=0)
+    for backing, cache in zip(backings, dense[14:17], strict=True):
+        reference_storage = torch.full(backing.shape, 7, dtype=backing.dtype)
+        reference_storage[1:, 2::2, :, 1:-1].copy_(cache.cpu())
+        assert torch.equal(backing.cpu(), reference_storage)
+
+
+@pytest.mark.real_compile
+@pytest.mark.requires_soc("Ascend910B", "Ascend910C")
 @pytest.mark.parametrize("tokens,graph_capture", [(6, False), (6, True), (129, False)], ids=["eager", "graph", "ring"])
 @torch.no_grad()
 def test_fused_matches_torch_reference(npu_runtime, aot_runtime, tokens, graph_capture):

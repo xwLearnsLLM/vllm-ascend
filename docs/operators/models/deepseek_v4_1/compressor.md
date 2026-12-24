@@ -36,7 +36,7 @@ DeepSeek KV 压缩器。把 hidden state 沿 token 维压缩 `cmp_ratio` 倍：
 - **输出布局**：`[B,S,H]` 输入的 `cmp_kv` 为 `[B, ceil(S/cmp_ratio), D]`；`[T,H]` 输入默认为 `[min(T, T//cmp_ratio+B), D]`，各请求的完整组依次排列。TH 环回推理（`cmp_ratio=2, coff=1, cache_mode=2, grad_enabled=False`）改用 token 对齐的 `[T, D]`：每组写到该组最后一个 token 所在行，其余行清零。
 - **`softmax_score` / `kv`**：FP32 中间量，形状 `[组数, coff*cmp_ratio, D]`（`[B,S,H]` 输入为 `[B, ceil(S/cmp_ratio), coff*cmp_ratio, D]`），仅在 `grad_enabled=True` 时有意义；它们总是按声明形状分配。
 - **原地副作用**：`state_cache` 在 Torch schema 中声明为 `Tensor(a!)`（可变参数）；原地更新对调用方可见，不返回新张量。
-- **空输入（A5）**：仅 `x` 的 `B`/`S`（`[B,S,H]`）或 `T`（`[T,H]`）允许为 0；此时输出为对应空形状、不发射 kernel、`state_cache` 保持不变。`wkv`、`wgate`、`state_cache`、`ape` 等其余张量不能为空。
+- **空输入（A2、A3、A5）**：当 `[B,S,H]` 的 `B` 或 `S` 为 0，或 `[T,H]` 的 `T` 为 0 时，Python 入口完成参数校验后直接返回三个对应形状的空张量，跳过 kernel 调度，`state_cache` 保持不变。`wkv`、`wgate`、`state_cache` 和传入的 `ape` 仍须满足各自的形状要求。
 
 `cmp_kv` 中没有对应完整组的行（token 对齐布局以外的情况）不被 kernel 写入，调用方不应读取；测试侧由 `comparison_mask` 排除。
 

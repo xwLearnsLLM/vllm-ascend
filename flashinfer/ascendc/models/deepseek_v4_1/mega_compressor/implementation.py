@@ -100,7 +100,8 @@ IMPLEMENTATIONS = AscendCImplementation.for_targets(
     ),
     build=BuildConfig(
         device="op_kernel/mega_compressor.cpp",
-        host=("op_host/mega_compressor.cpp",),
+        host=("op_host/mega_compressor.cpp", "op_host/op_api/aclnn_mega_compressor.cpp"),
+        cmake="CMakeLists.txt",
         op_type="FiMegaCompressor",
         tiling="TilingMegaCompressor",
         compile_options=(

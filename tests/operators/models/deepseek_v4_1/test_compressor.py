@@ -760,21 +760,30 @@ EMPTY_CONFIGURATIONS = (
 
 
 @pytest.mark.real_compile
-@pytest.mark.requires_soc("Ascend950")
+@pytest.mark.parametrize(
+    "backend",
+    [
+        pytest.param("ascendc", marks=pytest.mark.requires_soc("Ascend910B", "Ascend910C")),
+        pytest.param(BACKEND, marks=pytest.mark.requires_soc("Ascend950")),
+    ],
+)
 @pytest.mark.parametrize("configuration", EMPTY_CONFIGURATIONS, ids=lambda c: c["name"])
-def test_empty_inputs_skip_the_kernel_and_leave_state_unchanged(npu_runtime, configuration):
+def test_empty_inputs_skip_the_kernel_and_leave_state_unchanged(npu_runtime, configuration, backend, monkeypatch):
     torch, torch_npu = npu_runtime
     import flashinfer
 
     args, options, expected = cases.sample(torch, torch_npu, **configuration)
     state = args[3]
+    state.fill_(7)
     before = state.cpu().clone()
-    outputs = flashinfer.deepseek_v4_1.compressor(*args, **dict(options, backend=BACKEND))
+    monkeypatch.setattr(flashinfer.runtime, "dispatch", lambda *a, **kw: pytest.fail("empty input reached dispatch"))
+    outputs = flashinfer.deepseek_v4_1.compressor(*args, **options, backend=backend)
     torch.npu.synchronize()
-    assert tuple(outputs[0].shape) == tuple(expected[0].shape)
-    assert tuple(outputs[1].shape) == tuple(expected[1].shape)
-    assert tuple(outputs[2].shape) == tuple(expected[2].shape)
-    assert outputs[0].numel() == outputs[1].numel() == outputs[2].numel() == 0
+    for output, reference in zip(outputs, expected, strict=True):
+        assert output.shape == reference.shape
+        assert output.dtype == reference.dtype
+        assert output.device == state.device
+        assert output.numel() == 0
     torch.testing.assert_close(state.cpu(), before, atol=0, rtol=0)
 
 

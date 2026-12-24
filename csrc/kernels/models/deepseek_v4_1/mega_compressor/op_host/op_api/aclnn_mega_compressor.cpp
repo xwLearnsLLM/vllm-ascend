@@ -1,4 +1,8 @@
+#ifdef FI_OP_PACKAGE
+#include "aclnn_fi_mega_compressor.h"
+#else
 #include "aclnn_mega_compressor.h"
+#endif
 
 #include <cmath>
 #include <initializer_list>
@@ -10,6 +14,35 @@
 namespace {
 OP_TYPE_REGISTER(FiMegaCompressor);
 
+#ifdef FI_OP_PACKAGE
+// The generated ABI passes each mutable cache as an input and an aliased output.
+using CacheTensor = const aclTensor;
+
+bool SameCacheView(const aclTensor* input, const aclTensor* output)
+{
+    return output != nullptr && input->GetStorageAddr() == output->GetStorageAddr() &&
+           input->GetViewOffset() == output->GetViewOffset() && input->GetViewShape() == output->GetViewShape() &&
+           input->GetViewStrides() == output->GetViewStrides() && input->GetDataType() == output->GetDataType() &&
+           input->GetStorageShape() == output->GetStorageShape() &&
+           input->GetStorageFormat() == output->GetStorageFormat();
+}
+#else
+using CacheTensor = aclTensor;
+#endif
+
+bool IsBaseFormat(const aclTensor* tensor)
+{
+    const auto format = tensor->GetStorageFormat();
+#ifdef FI_OP_PACKAGE
+    // The Torch adapter labels base-format tensors by rank.
+    const auto rank = tensor->GetViewShape().GetDimNum();
+    if ((rank == 3 && format == op::Format::FORMAT_NCL) || (rank == 4 && format == op::Format::FORMAT_NCHW)) {
+        return true;
+    }
+#endif
+    return format == op::Format::FORMAT_ND;
+}
+
 bool HasDenseStrides(const aclTensor* tensor, size_t firstAxis = 0)
 {
     if (tensor == nullptr) {
@@ -17,8 +50,7 @@ bool HasDenseStrides(const aclTensor* tensor, size_t firstAxis = 0)
     }
     const auto& shape = tensor->GetViewShape();
     const auto& strides = tensor->GetViewStrides();
-    if (tensor->GetStorageFormat() != op::Format::FORMAT_ND || shape.GetDimNum() != strides.size() ||
-        firstAxis > shape.GetDimNum()) {
+    if (!IsBaseFormat(tensor) || shape.GetDimNum() != strides.size() || firstAxis > shape.GetDimNum()) {
         return false;
     }
     int64_t expected = 1;
@@ -63,12 +95,16 @@ bool HasShape(const aclTensor* tensor, std::initializer_list<int64_t> dims)
 
 extern "C" aclnnStatus aclnnFiMegaCompressorGetWorkspaceSize(
     const aclTensor* x, const aclTensor* qr, const aclTensor* wqBNz, const aclTensor* wqBScale, const aclTensor* wW,
-    const aclTensor* sin, const aclTensor* cos, const aclTensor* wkv, const aclTensor* wgate, aclTensor* state,
-    const aclTensor* gamma, const aclTensor* wK, const aclTensor* gammaK, const aclTensor* cacheIndex, aclTensor* key,
-    aclTensor* scale, aclTensor* longKv, const aclTensor* blockTable, const aclTensor* cuSeqlens,
+    const aclTensor* sin, const aclTensor* cos, const aclTensor* wkv, const aclTensor* wgate, CacheTensor* state,
+    const aclTensor* gamma, const aclTensor* wK, const aclTensor* gammaK, const aclTensor* cacheIndex, CacheTensor* key,
+    CacheTensor* scale, CacheTensor* longKv, const aclTensor* blockTable, const aclTensor* cuSeqlens,
     const aclTensor* seqused, const aclTensor* startPos, const aclTensor* ape, int64_t cmpRatio, int64_t coff,
     int64_t cacheMode, bool gradEnabled, double softmaxScale, double normEps, const aclTensor* q,
-    const aclTensor* qDescale, const aclTensor* weights, uint64_t* workspaceSize, aclOpExecutor** outExecutor)
+    const aclTensor* qDescale, const aclTensor* weights,
+#ifdef FI_OP_PACKAGE
+    const aclTensor* stateOut, const aclTensor* keyOut, const aclTensor* scaleOut, const aclTensor* longOut,
+#endif
+    uint64_t* workspaceSize, aclOpExecutor** outExecutor)
 {
     if (workspaceSize == nullptr || outExecutor == nullptr) {
         return ACLNN_ERR_PARAM_NULLPTR;
@@ -103,6 +139,12 @@ extern "C" aclnnStatus aclnnFiMegaCompressorGetWorkspaceSize(
             return ACLNN_ERR_PARAM_NULLPTR;
         }
     }
+#ifdef FI_OP_PACKAGE
+    if (!SameCacheView(state, stateOut) || !SameCacheView(key, keyOut) || !SameCacheView(scale, scaleOut) ||
+        !SameCacheView(longKv, longOut)) {
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+#endif
     const auto& xShape = x->GetViewShape();
     if (xShape.GetDimNum() != 2 || x->GetDataType() != op::DataType::DT_BF16) {
         return ACLNN_ERR_PARAM_INVALID;
@@ -153,7 +195,7 @@ extern "C" aclnnStatus aclnnFiMegaCompressorGetWorkspaceSize(
         }
     }
     for (const auto* tensor : {key, scale, longKv}) {
-        if (tensor->GetStorageFormat() != op::Format::FORMAT_ND) {
+        if (!IsBaseFormat(tensor)) {
             return ACLNN_ERR_PARAM_INVALID;
         }
     }
@@ -186,22 +228,35 @@ extern "C" aclnnStatus aclnnFiMegaCompressorGetWorkspaceSize(
     logicalWeight->SetOriginalShape(wqBNz->GetViewShape());
     logicalWeight->SetStorageShape(wqBNz->GetViewShape());
     logicalWeight->SetStorageFormat(wqBNz->GetStorageFormat());
-    // Keep the physical strides and offset while presenting the logical shape
-    // to the tiler. Both input and output use the exact same view object.
-    const auto cacheView = [executor](const aclTensor* tensor) -> aclTensor* {
-        auto* view = executor->CreateView(tensor, tensor->GetViewShape(), tensor->GetStorageShape(),
-                                          tensor->GetViewStrides(), tensor->GetViewOffset());
+    // Dense operands use their logical dimensions for tiling. Strided caches
+    // require the full storage extent and the same view on both sides of the launch.
+    const auto ndView = [executor](const aclTensor* tensor, const op::Shape& storage) -> aclTensor* {
+        auto* view = executor->CreateView(tensor, tensor->GetViewShape(), storage, tensor->GetViewStrides(),
+                                          tensor->GetViewOffset());
         if (view != nullptr) {
+            view->SetOriginalFormat(op::Format::FORMAT_ND);
+            view->SetStorageFormat(op::Format::FORMAT_ND);
             view->SetOriginalShape(tensor->GetViewShape());
-            view->SetStorageShape(tensor->GetViewShape());
+            view->SetStorageShape(storage);
             view->SetViewStrides(tensor->GetViewStrides());
         }
         return view;
     };
-    auto* stateView = cacheView(state);
-    auto* keyView = cacheView(key);
-    auto* scaleView = cacheView(scale);
-    auto* longView = cacheView(longKv);
+#ifdef FI_OP_PACKAGE
+    // Torch supplies flat storage shapes even for dense tensors. Only rebind
+    // the local parameters, leaving the caller's descriptors intact.
+    for (auto** operand :
+         {&x,      &qr,         &wqBScale,   &wW,        &sin,     &cos,      &wkv, &wgate, &gamma,    &wK,
+          &gammaK, &cacheIndex, &blockTable, &cuSeqlens, &seqused, &startPos, &ape, &q,     &qDescale, &weights}) {
+        if (*operand == nullptr) continue;
+        *operand = ndView(*operand, (*operand)->GetViewShape());
+        if (*operand == nullptr) return ACLNN_ERR_INNER_NULLPTR;
+    }
+#endif
+    auto* stateView = ndView(state, state->GetStorageShape());
+    auto* keyView = ndView(key, key->GetStorageShape());
+    auto* scaleView = ndView(scale, scale->GetStorageShape());
+    auto* longView = ndView(longKv, longKv->GetStorageShape());
     if (!stateView || keyView == nullptr || scaleView == nullptr || longView == nullptr) {
         return ACLNN_ERR_INNER_NULLPTR;
     }

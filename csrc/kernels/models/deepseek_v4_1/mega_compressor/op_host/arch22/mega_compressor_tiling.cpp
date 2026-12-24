@@ -198,9 +198,9 @@ ge::graphStatus PlanKey(gert::TilingContext* context, MegaTiling& plan, int64_t 
 {
     int64_t nb, ns;
     uint64_t keyBlockStride, keySlotStride, scaleBlockStride, scaleSlotStride, longKvBlockStride, longKvSlotStride;
-    const auto& cache = context->GetInputShape(14)->GetStorageShape();
-    const auto& scale = context->GetInputShape(15)->GetStorageShape();
-    const auto& longKv = context->GetInputShape(16)->GetStorageShape();
+    const auto& cache = context->GetInputShape(14)->GetOriginShape();
+    const auto& scale = context->GetInputShape(15)->GetOriginShape();
+    const auto& longKv = context->GetInputShape(16)->GetOriginShape();
     const bool cacheValid = (cache.GetDimNum() == 3 && cache.GetDim(2) == HEAD_DIM) ||
                             (cache.GetDimNum() == 4 && cache.GetDim(2) == 1 && cache.GetDim(3) == HEAD_DIM);
     OP_CHECK_IF(!cacheValid, OP_LOGE(context->GetNodeName(), "kv_cache must be [P,B,128] or [P,B,1,128]"),
@@ -338,7 +338,7 @@ ge::graphStatus TilingMegaCompressor(gert::TilingContext* context)
     for (size_t i = 0; i < 19; ++i) {
         if (!context->GetInputShape(i) || !context->GetInputDesc(i)) return ge::GRAPH_FAILED;
     }
-    const auto& state = context->GetInputShape(9)->GetStorageShape();
+    const auto& state = context->GetInputShape(9)->GetOriginShape();
     const auto* stride = context->GetInputStride(9);
     const auto& cu = context->GetInputShape(18)->GetStorageShape();
     const auto& x = context->GetInputShape(0)->GetStorageShape();
@@ -363,7 +363,7 @@ ge::graphStatus TilingMegaCompressor(gert::TilingContext* context)
     };
     if (!matches(0, {T, 5120}) || !matches(1, {T, 1280}) || !matches(3, {4096}) || !matches(4, {32, 5120}) ||
         !matches(5, {T, 64}) || !matches(6, {T, 64}) || !matches(7, {512, 5120}) || !matches(8, {512, 5120}) ||
-        !matches(9, {N, R, 1024}) || !matches(10, {512}) || !matches(11, {128, 512}) || !matches(12, {128}) ||
+        state.GetDim(2) != 1024 || !matches(10, {512}) || !matches(11, {128, 512}) || !matches(12, {128}) ||
         !matches(13, {T, 2}) || !matches(17, {B}) || !matches(19, {B}) || !matches(20, {B}) || !matches(21, {2, 512}))
         return ge::GRAPH_FAILED;
 

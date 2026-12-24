@@ -225,7 +225,7 @@ __aicore__ inline void PoolVector::InitBuffers(TPipe* pipe)
     pipe->InitBuffer(apeBuf, BUFFER_SIZE_BYTE_32K);
     pipe->InitBuffer(normWeightBuf, constInfo_.headDim * (sizeof(X_T) + sizeof(T)));
     normWeightInputUb_ = normWeightBuf.Get<X_T>();
-    normWeightUb_ = normWeightBuf.Get<T>()[constInfo_.headDim];
+    normWeightUb_ = normWeightBuf.Get<T>()[constInfo_.headDim * sizeof(X_T) / sizeof(T)];
     apeUb = apeBuf.Get<T>();
     PipeBarrier<PIPE_V>();
 }
