@@ -41,10 +41,10 @@ class TestHostAllocation(unittest.TestCase):
                 self.assertEqual(self.bind.call_count, int(cpus == [2]))
                 self.bind.reset_mock()
 
-    def test_only_private_all_pools_use_local_placement(self):
+    def test_private_pool_placement_is_independent_of_copy_mode(self):
         for mode, memfabric, enabled, supported, expected in (
-            ("off", False, True, True, {2, 3, 7}),
-            ("leader", False, True, True, {2, 3, 7}),
+            ("off", False, True, True, {2, 3}),
+            ("leader", False, True, True, {2, 3}),
             ("all", True, True, True, {2, 3, 7}),
             ("all", False, False, True, {2, 3, 7}),
             ("all", False, True, False, {2, 3, 7}),

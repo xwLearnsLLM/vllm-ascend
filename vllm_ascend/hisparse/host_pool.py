@@ -405,7 +405,6 @@ def _allocate_private_pool(size: int, *, memfabric: bool) -> torch.Tensor:
     bind = (
         not memfabric
         and config is not None
-        and config.hisparse_copy_sfa == "all"
         and config.enable_cpu_binding
         and get_current_hardware_profile().supports(HardwareCapability.CLUSTER_CPU_TOPOLOGY)
     )
