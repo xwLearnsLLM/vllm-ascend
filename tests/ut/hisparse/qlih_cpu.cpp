@@ -197,8 +197,46 @@ static void TestSampledEviction() {
   }
 }
 
+static void TestMixedEviction() {
+  // The same scores are reused for each group. A stale high score in an
+  // unused route or past a causal boundary must never protect a victim.
+  constexpr int batch = 4, depth = 128, seq = 4096, pages = 33;
+  int meta[batch * 6]{}, count[batch]{}, inverse[batch * pages]{}, source[batch]{};
+  int tags[batch * depth];
+  uint32_t scratch[batch * depth];
+  std::vector<uint16_t> score(batch * 4 * seq, UINT16_MAX);
+  std::vector<int> plan(batch * 32768);
+  hisparse::demand::Batch fe{batch,        batch,       seq,         4,     depth,  pages,   1,    1,       meta,
+                             score.data(), plan.data(), plan.data(), count, source, inverse, tags, scratch, 4};
+  for (int i = 0; i < batch; ++i) {
+    const int q = i + 1, row = batch - 1 - i;
+    auto* s = meta + 6 * i;
+    s[0] = row;
+    s[1] = depth;
+    s[3] = q;
+    s[4] = s[5] = seq;
+    inverse[i * pages + 1] = seq - depth;
+    for (int j = 0; j < depth; ++j) {
+      tags[row * depth + j] = depth + j;
+      for (int r = 0; r < q; ++r) {
+        const int token = seq - depth + j;
+        if (token <= seq - q + r) score[(i * 4 + r) * seq + token] = j == depth - 1 ? 1 : 10;
+      }
+    }
+    // Token zero within the page is valuable to route zero alone.
+    for (int r = 1; r < q; ++r) score[(i * 4 + r) * seq + seq - depth] = 0;
+  }
+  for (int i = 0; i < batch; ++i) {
+    assert(hisparse::demand::Commit(fe, i));
+    const auto* row = tags + (batch - 1 - i) * depth;
+    for (int j = 0; j < depth - 1; ++j) assert(row[j] == depth + j);
+    assert(row[depth - 1] == -1);
+  }
+}
+
 int main() {
   TestDemandSlots();
+  TestMixedEviction();
   TestSampledEviction();
   TestArch22Merge();
   // DMA updates to the final count must never share a line with scalar length reads.

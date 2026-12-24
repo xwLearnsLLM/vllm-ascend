@@ -1036,6 +1036,10 @@ DEMAND_CASES = [
     (48, [2] * 31 + [3], 16384, 1536, 4),
     (7, [2, 3], 16384, 1536, 2),
     (33, [3, 1, 4], 16384, 1536, 3),
+    (16, [4] * 8, 131072, 1536, 4),
+    (32, [4] * 16, 65536, 1536, 4),
+    (64, [1] * 64, 16384, 512, 1),
+    (32, [4], 1048576, 1536, 4),
 ]
 
 
@@ -1173,8 +1177,31 @@ def test_demand_query_rows(npu, heads, routes, length, reserve, group_size):
             else:
                 assert (free >= reserve).all()
 
+    if routes == [1, 2, 3, 4] and length == 64000:
+        _check_short_demand(step, lengths, resident, meta, out)
     if heads in (7, 32, 64) and b in (2, 5, 15):
         _replay_demand(step, routes, owners, valid, active, meta, tags, out, ref, case)
+
+
+def _check_short_demand(step, lengths, resident, meta, out):
+    # One batch spans resident-only requests, a partly offloaded request
+    # crossing the TopK boundary and a long request that retains its state.
+    lengths[:3].copy_(lengths.new_tensor([1, TOPK, TOPK + 1]))
+    resident[:2].fill_(1)
+    resident[2, TOPK // BLOCK] = 1
+    step()
+    src, dst, sizes, _, _, counts = [t.cpu() for t in out]
+    assert meta[:3, 5].cpu().tolist() == [0, 0, TOPK]
+    assert counts[:3].tolist() == [0, 0, TOPK]
+    assert sizes[:3].tolist() == [0, 0, 0]
+    assert (dst[:3] == -1).all()
+    for row, visible in enumerate((1, TOPK - 1, TOPK, TOPK - 1, TOPK)):
+        ids = src[row, 0]
+        assert torch.equal(ids[:visible].sort().values, torch.arange(visible, dtype=ids.dtype))
+        assert (ids[visible:] == -1).all()
+    assert sizes[3:5].tolist() == [TOPK - 1, TOPK]
+    step()
+    assert out[-1][:3].cpu().tolist() == [0, 0, 0]
 
 
 def _replay_demand(step, routes, owners, valid, ends, meta, tags, out, ref, case):
