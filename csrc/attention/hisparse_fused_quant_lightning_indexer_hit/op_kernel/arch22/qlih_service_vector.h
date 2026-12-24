@@ -742,8 +742,8 @@ __aicore__ inline void LIVectorMtpC8<LIT>::DecodeTopkHitMiss(
     int64_t outputOffset, bool hasLongIndexTag, uint32_t batch,
     uint32_t routeInBatch, uint32_t routeCount, int64_t visibleKeyCount)
 {
-    const int32_t requestState = batch < batchSize_
-        ? requestStateGm.GetValue(batch) : 0;
+    const int32_t requestState = LIT::deferredSlots ? QlihArch22Config::REQUEST_STATE_NON_OFFLOAD
+        : (batch < batchSize_ ? requestStateGm.GetValue(batch) : 0);
     ExtractIndex(indexLocal.template ReinterpretCast<uint32_t>(),
                  pairLocal.template ReinterpretCast<uint32_t>(), constInfo_.sparseCount);
     if (requestState == QlihArch22Config::REQUEST_STATE_NON_OFFLOAD) {
@@ -755,6 +755,7 @@ __aicore__ inline void LIVectorMtpC8<LIT>::DecodeTopkHitMiss(
             FillTopkSuffix(indexLocal, validCount, -1);
             SetWaitFlag<HardEvent::S_MTE3>(HardEvent::S_MTE3);
         }
+        if constexpr (LIT::deferredSlots) return;
         Duplicate(slotLocal, -1, constInfo_.sparseCount);
         SetWaitFlag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
         LIMtpC8ServiceVec::CopyOut(slotOutGm[outputOffset], slotLocal,
@@ -1139,7 +1140,8 @@ __aicore__ inline void LIVectorMtpC8<LIT>::ProcessVec(const LIMtpC8Common::RunIn
                               ? info.actS2Size - cuBaseS2Idx
                               : s2BaseSize_;
     LocalTensor<int32_t> payloadLocal = payloadBuf_.Get<int32_t>();
-    const int32_t requestState = requestStateGm.GetValue(info.bIdx);
+    const int32_t requestState = LIT::deferredSlots ? QlihArch22Config::REQUEST_STATE_NON_OFFLOAD
+                                                     : requestStateGm.GetValue(info.bIdx);
     const bool resident = requestState == QlihArch22Config::REQUEST_STATE_NON_OFFLOAD;
     const bool contiguousCache = UsesContiguousCache(requestState);
     const bool packedSlots = contiguousCache || UsesMixedCache(requestState);
@@ -1201,7 +1203,7 @@ __aicore__ inline void LIVectorMtpC8<LIT>::ProcessVec(const LIMtpC8Common::RunIn
             LocalTensor<float> tmpSortBuf = outQueue_.AllocTensor<float>();
             // Publish the raw score before normalization, padding or source
             // tagging. PublishQlihScoreKeys waits for its DMA before returning.
-            if (inPlace && !resident && static_cast<uint32_t>(cuS1Idx) < scoreRoutes_) {
+            if (inPlace && (LIT::deferredSlots || !resident) && static_cast<uint32_t>(cuS1Idx) < scoreRoutes_) {
                 const uint64_t row = static_cast<uint64_t>(info.bIdx) * scoreRoutes_ + cuS1Idx;
                 PublishQlihScoreKeys(scoreKeysGm_[row * cacheSlotsSize_ + cuBaseS2Idx],
                                      reduceOutInner, tmpSortBuf, static_cast<uint32_t>(cuS2Len));
@@ -1583,8 +1585,7 @@ __aicore__ inline void LIVectorMtpC8<LIT>::ProcessLD()
         LocalTensor<float> outValueUb = ldOutValueBuf_.Get<float>();
         LocalTensor<uint32_t> outIdxUb = ldOutIdxBuf_.Get<uint32_t>();
         if (!constInfo_.returnValue) {
-            const int32_t requestState = requestStateGm.GetValue(bIdx);
-            if (requestState != QlihArch22Config::REQUEST_STATE_NON_OFFLOAD) {
+            if (!LIT::deferredSlots && requestStateGm.GetValue(bIdx) != QlihArch22Config::REQUEST_STATE_NON_OFFLOAD) {
                 SortTopkBySlotIndex(curValueIdxUb, tmpUb, hasLongIndexTag,
                                     LIMtpC8Common::Min<uint32_t>(s2ActSeq, BASE_TOPK));
             }

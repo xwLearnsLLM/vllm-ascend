@@ -1,7 +1,7 @@
-# A5 HiSparse demand-fill experiment
+# A3 and A5 HiSparse demand-fill experiment
 
-Use this branch on Ascend 950 with FP8, 128-token pages, TopK 2048 and one to four query rows per request.
-The existing fused switch selects these kernels on A5. The A3 INT8 implementation and the unfused route retain their own operators.
+Use this branch on Ascend 910C with INT8 or Ascend 950 with FP8, 128-token pages, TopK 2048 and one to four query rows per request.
+The existing fused switch selects the three demand operators on either device. The unfused route keeps its original operators.
 
 ```bash
 --additional-config '{"enable_hisparse_fused": true, "hisparse_empty_slots": 1536}'
@@ -16,7 +16,7 @@ A higher target leaves less space for cached hits.
 | Operator | Reads | Produces |
 | --- | --- | --- |
 | `HisparsePrepareSlots` on AICPU | Core block tables, state rows, physical host tags and page history | Copy-SFA tables, active query ends, a temporary token-to-slot map, empty slot IDs and row metadata |
-| `HisparseQuantLightningIndexerHit` on AI Core | FP8 indexer inputs, active rows, temporary map, empty IDs and row metadata | Per-route TopK IDs, destination slots and Miss counts, a per-request unique copy plan and score keys |
+| `HisparseQuantLightningIndexerHit` on AI Core | INT8 or FP8 indexer inputs, active rows, temporary map, empty IDs and row metadata | Per-route TopK IDs, destination slots and Miss counts, a per-request unique copy plan and score keys |
 | `HisparseEvictSlots` on AICPU | Copy plan, scores, page translation and current physical tags | Updated physical tags for the next visit to this group |
 
 - The native `device_global_indices` holds one physical host row per hot slot. Invalid entries are `-1`.
@@ -32,6 +32,8 @@ A higher target leaves less space for cached hits.
   In both cases FE ranks a token by the maximum key over valid query rows, breaking ties by slot ID.
   When the entire offloaded region fits, FE keeps every valid tag.
   FE never writes KV data or the active Copy-SFA plan.
+- A3 runs the INT8 indexer with FP16 scales, keeping full token IDs. Each AIV gathers the selected slots from 64K-token tiles.
+  It compacts hit and Miss rows with vector masks and sorts only the Miss prefix. Each request merges up to four sorted prefixes.
 - The main stream runs LIH and Copy-SFA. FE starts after LIH. The next group's preparation can reuse the token-to-slot scratch after the previous selector has consumed it.
   The next LIH must wait for both its plan and the previous FE before reusing the shared score buffer.
   FE reuses its own group's empty ID buffer as scratch.

@@ -50,6 +50,8 @@ struct LIType {
     using weightType = W_T; // C8: query/key int8, weights stay bf16
     using outputType = OUT_T;
     static constexpr bool pageAttention = PAGE_ATTENTION;
+    // Demand LI publishes full source IDs. Its slot lookup runs after the final TopK.
+    static constexpr bool deferredSlots = false;
     static constexpr LI_LAYOUT layout = LAYOUT_T;
     static constexpr LI_LAYOUT keyLayout = K_LAYOUT_T;
 };

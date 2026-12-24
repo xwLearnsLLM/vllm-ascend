@@ -30,7 +30,7 @@ void prepare(const Tensor& starts, const Tensor& requests, const Tensor& lengths
   const auto device = starts.device();
   const int64_t b = lengths.numel(), p = states.numel();
   TORCH_CHECK(b > 0 && p >= b && p <= INT32_MAX && page_stride > 0 && page_stride <= INT32_MAX &&
-              requests.numel() > 0, "Invalid A5 HiSparse batch or page stride");
+              requests.numel() > 0, "Invalid HiSparse batch or page stride");
   auto src = storage_span(source, b);
   auto res = storage_span(resident, p);
   auto hot_ids = storage_span(hot, b);
@@ -70,17 +70,22 @@ void hit(const Tensor& weights, const Tensor& qs, const Tensor& query, const Ten
          Tensor top_src, Tensor top_dst, Tensor top_counts, Tensor src, Tensor dst, Tensor counts) {
   const auto device = query.device();
   const int64_t b = table.size(0), t = query.size(0), h = query.size(1);
-  TORCH_CHECK(b > 0 && t > 0 && t <= b * 4 && (h == 32 || h == 64), "Expected A5 H32/H64 and Q1-4");
-  check(query, device, {t, h, 128}, at::ScalarType::Float8_e4m3fn);
-  check(qs, device, {t, h}, at::kFloat);
+  TORCH_CHECK(b > 0 && t > 0 && t <= b * 4 && (h == 32 || h == 64), "Expected H32/H64 and Q1-4");
+#ifdef VLLM_HISPARSE_QLIH_ARCH35
+  constexpr auto qtype = at::ScalarType::Float8_e4m3fn, scale = at::kFloat;
+#else
+  constexpr auto qtype = at::kChar, scale = at::kHalf;
+#endif
+  check(query, device, {t, h, 128}, qtype);
+  check(qs, device, {t, h}, scale);
   TORCH_CHECK(weights.device() == device && weights.scalar_type() == at::kBFloat16 &&
               weights.dim() == 2 && weights.size(0) == t && weights.size(1) == h &&
               weights.stride(1) == 1 && weights.stride(0) >= h, "Expected BF16 index weights");
-  TORCH_CHECK(key.device() == device && ks.device() == device && key.scalar_type() == at::ScalarType::Float8_e4m3fn &&
-              ks.scalar_type() == at::kFloat && key.dim() == 4 && ks.dim() == 3 && key.size(0) == ks.size(0) &&
+  TORCH_CHECK(key.device() == device && ks.device() == device && key.scalar_type() == qtype &&
+              ks.scalar_type() == scale && key.dim() == 4 && ks.dim() == 3 && key.size(0) == ks.size(0) &&
               key.size(1) == 128 && key.size(2) == 1 && key.size(3) == 128 && key.stride(1) == 128 &&
               key.stride(3) == 1 && ks.size(1) == 128 && ks.size(2) == 1 && ks.stride(1) == 1,
-              "Expected page-strided A5 FP8 key and float scales");
+              "Expected page-strided keys and scales matching the quantized query");
   check(table, device, {b, table.size(1)});
   check(ends, device, {b});
   check(lengths, device, {b});

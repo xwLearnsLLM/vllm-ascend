@@ -105,7 +105,7 @@ class QlihFeGroup:
         pool = worker.max_reqs if self.demand else worker.max_reqs + 1
         if tags is not None:
             if tags.shape != (pool, hot_slots) or tags.dtype != torch.int32 or host_pages <= 0:
-                raise ValueError("Invalid A5 HiSparse hot tags or host page count")
+                raise ValueError("Invalid HiSparse hot tags or host page count")
             self.inverse = torch.empty((pool, host_pages), dtype=torch.int32, device=device)
             self.empty = torch.empty((pool, hot_slots), dtype=torch.int32, device=device)
             self.meta = torch.empty((pool, 6), dtype=torch.int32, device=device)
@@ -235,7 +235,7 @@ def bind_qlih_fe(layers: dict[str, Any], reserve: int | None = None) -> Eviction
         if not runtime.is_group_leader:
             continue
         native = ops._load_native()
-        demand = variant == "fp8" and reserve is not None
+        demand = reserve is not None
         required = (
             ("hisparse_prepare_slots", "hisparse_quant_lightning_indexer_hit", "hisparse_evict_slots")
             if demand
@@ -268,7 +268,7 @@ def bind_qlih_fe(layers: dict[str, Any], reserve: int | None = None) -> Eviction
     if worker is None:
         raise RuntimeError("HiSparse QLIH found no bound index group")
     if worker.demand:
-        logger.info("[hisparse] A5 demand fill enabled (%d groups, %d empty slots/request)", groups, reserve)
+        logger.info("[hisparse] %s demand fill enabled (%d groups, %d empty slots/request)", variant, groups, reserve)
         return worker
     label = "A3 INT8" if index_dtype == torch.int8 else "A5"
     logger.info("[hisparse] %s QLIH + asynchronous FE enabled for %d index groups", label, groups)

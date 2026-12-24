@@ -12,12 +12,21 @@ public:
         // The score kernel addresses the original weight rows using weight_stride.
         this->Input("index_weights").ParamType(REQUIRED)
             .DataType({ge::DT_BF16}).Format(denseFormat).IgnoreContiguous();
+#ifdef VLLM_HISPARSE_QLIH_ARCH22
+        this->Input("query_dequant_scale").ParamType(REQUIRED).DataType({ge::DT_FLOAT16}).Format(denseFormat);
+        this->Input("query").ParamType(REQUIRED).DataType({ge::DT_INT8}).Format(denseFormat);
+        this->Input("index_key_dequant_scale").ParamType(REQUIRED)
+            .DataType({ge::DT_FLOAT16}).Format(denseFormat).IgnoreContiguous();
+        this->Input("index_key_cache").ParamType(REQUIRED)
+            .DataType({ge::DT_INT8}).Format(denseFormat).IgnoreContiguous();
+#else
         this->Input("query_dequant_scale").ParamType(REQUIRED).DataType({ge::DT_FLOAT}).Format(denseFormat);
         this->Input("query").ParamType(REQUIRED).DataType({ge::DT_FLOAT8_E4M3FN}).Format(denseFormat);
         this->Input("index_key_dequant_scale").ParamType(REQUIRED)
             .DataType({ge::DT_FLOAT}).Format(denseFormat).IgnoreContiguous();
         this->Input("index_key_cache").ParamType(REQUIRED)
             .DataType({ge::DT_FLOAT8_E4M3FN}).Format(denseFormat).IgnoreContiguous();
+#endif
         this->Input("index_block_table").ParamType(REQUIRED).DataType(ints).Format(denseFormat);
         this->Input("query_ends").ParamType(REQUIRED).DataType(ints).Format(denseFormat);
         this->Input("seq_lens").ParamType(REQUIRED).DataType(ints).Format(denseFormat);
@@ -35,7 +44,11 @@ public:
         this->Output("miss_src_ids").ParamType(REQUIRED).DataType(ints).Format(denseFormat);
         this->Output("miss_dst_slots").ParamType(REQUIRED).DataType(ints).Format(denseFormat);
         this->Output("miss_counts").ParamType(REQUIRED).DataType(ints).Format(denseFormat);
+#ifdef VLLM_HISPARSE_QLIH_ARCH22
+        this->AICore().AddConfig("ascend910_93");
+#else
         this->AICore().AddConfig("ascend950");
+#endif
     }
 };
 OP_ADD(HisparseQuantLightningIndexerHit);

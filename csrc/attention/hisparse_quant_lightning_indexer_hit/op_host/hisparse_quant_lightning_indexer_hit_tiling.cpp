@@ -4,6 +4,9 @@
 #include <limits>
 
 #include "lih_shapes.h"
+#ifdef VLLM_HISPARSE_QLIH_ARCH22
+#include "../../hisparse_fused_quant_lightning_indexer_hit/op_kernel/arch22/qlih_workspace.h"
+#endif
 #include "register/op_impl_registry.h"
 #include "tiling/platform/platform_ascendc.h"
 namespace optiling {
@@ -23,8 +26,12 @@ bool Matches(const gert::Shape &shape, std::initializer_list<int64_t> dims)
 
 bool ReadShapes(gert::TilingContext *context, LihTilingData &data)
 {
+#ifdef VLLM_HISPARSE_QLIH_ARCH22
+    constexpr ge::DataType quantTypes[] = {ge::DT_BF16, ge::DT_FLOAT16, ge::DT_INT8, ge::DT_FLOAT16, ge::DT_INT8};
+#else
     constexpr ge::DataType quantTypes[] = {ge::DT_BF16, ge::DT_FLOAT, ge::DT_FLOAT8_E4M3FN,
                                           ge::DT_FLOAT, ge::DT_FLOAT8_E4M3FN};
+#endif
     for (size_t i = 0; i < INPUT_COUNT; ++i) {
         const auto *desc = context->GetInputDesc(i);
         if (!desc || !context->GetInputShape(i) ||
@@ -98,6 +105,15 @@ ge::graphStatus TileHit(gert::TilingContext *context)
     if (!data || !workspace || !ReadShapes(context, *data) || !ReadAttrs(context, *data))
         return ge::GRAPH_FAILED;
     platform_ascendc::PlatformAscendC platform(context->GetPlatformInfo());
+#ifdef VLLM_HISPARSE_QLIH_ARCH22
+    const uint32_t aic = platform.GetCoreNumAic(), aiv = platform.GetCoreNumAiv();
+    if (!aic || !aiv) return ge::GRAPH_FAILED;
+    data->usedCoreNum = platform.CalcTschBlockDim(std::min(aiv, 2U * aic), aic, aiv);
+    if (!data->usedCoreNum) return ge::GRAPH_FAILED;
+    workspace[0] = platform.GetLibApiWorkSpaceSize() +
+        MtpC8Workspace::LiWorkspaceBytes(data->usedCoreNum, data->indexHeads, SMALL_ROUTES);
+    context->SetBlockDim(data->usedCoreNum);
+#else
     const uint32_t cores = std::min<uint32_t>(platform.GetCoreNumAic(), platform.GetCoreNumAiv() / 2U);
     if (cores == 0U) return ge::GRAPH_FAILED;
     data->usedCoreNum = cores;
@@ -113,6 +129,7 @@ ge::graphStatus TileHit(gert::TilingContext *context)
     // 256 KiB UB minus 32 KiB SIMT DCache and 8 KiB runtime storage.
     if (context->SetLocalMemorySize(UB_BYTES) != ge::GRAPH_SUCCESS)
         return ge::GRAPH_FAILED;
+#endif
     return ge::GRAPH_SUCCESS;
 }
 

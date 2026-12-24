@@ -260,7 +260,8 @@ __aicore__ inline void LIMtpC8Preload<LIT>::GetS1S2ActualSeqLen(uint32_t bIdx, u
     actS2Size = actualSeqLengthsGm.GetValue(bIdx);
     const uint32_t queryEnd = actualSeqLengthsGmQ.GetValue(bIdx);
     const uint32_t queryStart = bIdx == 0U ? 0U : actualSeqLengthsGmQ.GetValue(bIdx - 1U);
-    const int32_t state = requestStateGm.GetValue(bIdx);
+    const int32_t state = LIT::deferredSlots ? QlihArch22Config::REQUEST_STATE_NON_OFFLOAD
+                                             : requestStateGm.GetValue(bIdx);
     if (queryEnd <= queryStart || queryEnd > totalQueries ||
         (bIdx + 1U == constInfo.batchSize && queryEnd != totalQueries) ||
         queryEnd - queryStart > QlihArch22Config::MAX_ROUTES ||

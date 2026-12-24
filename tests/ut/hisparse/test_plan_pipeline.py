@@ -225,6 +225,15 @@ class TestPlanPipeline(unittest.TestCase):
         )
 
     def test_a5_demand_slots_share_only_transient_inverse_and_scores(self):
+        self._check_demand_slots(torch.float8_e4m3fn)
+
+    def test_a3_demand_slots_share_only_transient_inverse_and_scores(self):
+        self.qlih_profile.return_value = get_hardware_profile(AscendDeviceType.A3)
+        for layer in self.layers.values():
+            layer.impl.hisparse_cache.runtime.kv_dtype = torch.int8
+        self._check_demand_slots(torch.int8)
+
+    def _check_demand_slots(self, dtype):
         plans, hits, commits = [], [], []
         for layer in self.layers.values():
             cache = layer.impl.hisparse_cache
@@ -248,13 +257,14 @@ class TestPlanPipeline(unittest.TestCase):
             ops = cache.runtime.cache_ops.fused
             with self.pipe.layer(self.ctx, name, cache, self.metadata[name]) as plan:
                 if not impl.skip_topk:
-                    self._select_qlih(ops, cache, plan)
+                    self._select_qlih(ops, cache, plan, dtype)
                 self.assertEqual(plan.copy_is_first_fill.tolist(), [0])
                 ops.copy_sfa(plan, cache, torch.zeros(4, 8, 512), torch.zeros(4, 8, 64), 0.125)
         self.pipe.finish(failed=False)
         self.assertIsNone(worker.pending)
         self.assertEqual(len(hits), 2)
         for plan, hit, fe in zip(plans, hits, commits, strict=True):
+            self.assertEqual(hit[2].dtype, dtype)
             self.assertEqual(hit[9].dtype, torch.int16)
             self.assertEqual(plan[15].data_ptr(), hit[9].data_ptr())
             self.assertEqual(plan[13].data_ptr(), fe[7].data_ptr())
