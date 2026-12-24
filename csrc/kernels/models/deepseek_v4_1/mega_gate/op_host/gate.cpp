@@ -58,6 +58,7 @@ ge::graphStatus Tiling(gert::TilingContext* c)
     auto p = c->GetTilingData<MegaGatePlan>();
     uint64_t bytes = 0;
     platform_ascendc::PlatformAscendC platform(c->GetPlatformInfo());
+    if (platform.GetSocVersion() != platform_ascendc::SocVersion::ASCEND950) return ge::GRAPH_FAILED;
     if (std::strcmp(FI_STRING(FI_COMPUTE_UNIT), "ascend950") == 0) {
         if (!p || !Prepare35(platform, *p, bytes, m, n, k, t, s, scale, rank,
                              map ? map->GetStorageShape().GetDim(1) : 0, *attrs->GetBool(4), opt))

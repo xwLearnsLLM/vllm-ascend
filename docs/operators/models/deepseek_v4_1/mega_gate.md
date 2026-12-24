@@ -10,8 +10,6 @@ DeepSeek 混合专家模型（MoE）的门控路由算子，完成门控投影�
 
 | 产品 | 是否支持 |
 | --- | :---: |
-| Atlas A2 系列产品 | √ |
-| Atlas A3 系列产品 | √ |
 | Ascend 950PR/950DT 系列产品 | √ |
 
 ## 接口
@@ -339,6 +337,4 @@ print(ids, weights, logical)
 
 | 后端 | 编译方式 | kernel ID |
 | --- | --- | --- |
-| ascendc | AOT | `ascendc/deepseek_v4_1/mega_gate/native/Ascend910B` |
-| ascendc | AOT | `ascendc/deepseek_v4_1/mega_gate/native/Ascend910C` |
 | ascendc | AOT | `ascendc/deepseek_v4_1/mega_gate/native/Ascend950` |

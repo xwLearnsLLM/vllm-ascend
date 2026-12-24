@@ -160,6 +160,13 @@ def _handler(meta, provided):
         bound = inspect.signature(mega_gate).bind(*args, **kwargs)
         bound.apply_defaults()
         arguments = dict(bound.arguments)
+        # Empty inputs bypass backend dispatch, so check the device before that fast path.
+        if not meta:
+            from flashinfer.runtime import current_hardware
+
+            soc = current_hardware().soc_model
+            if soc != "Ascend950":
+                raise RuntimeError(f"Mega Gate requires Ascend950, got {soc}")
         if meta or arguments["x"].numel() == 0:
             result = fake("deepseek_v4_1.mega_gate", arguments)
         else:

@@ -1,10 +1,9 @@
-"""Arch22 and Arch35 MIX Mega Gate."""
+"""Arch35 MIX Mega Gate."""
 
 from flashinfer.ascendc.definition import AscendCImplementation, BuildConfig, NativeBinding
 from flashinfer.jit.aclnn_contract import AttributeParameter
 from flashinfer.jit.recipe import TensorParameter, ShapeConstraint
 from flashinfer.operators.author_api import Support
-from flashinfer.runtime.targets import GENERAL_ASCEND_SOCS
 from flashinfer.operators.models.deepseek_v4_1.mega_gate.operator import (
     DTYPES,
     INPUTS,
@@ -16,8 +15,8 @@ from flashinfer.operators.models.deepseek_v4_1.mega_gate.operator import (
 
 IMPLEMENTATIONS = AscendCImplementation.for_targets(
     operator=OPERATOR,
-    default_target="Ascend910B",
-    support=Support(soc_models=GENERAL_ASCEND_SOCS, dtypes=tuple(sorted(set(DTYPES) | {"none"}))),
+    default_target="Ascend950",
+    support=Support(soc_models=("Ascend950",), dtypes=tuple(sorted(set(DTYPES) | {"none"}))),
     build=BuildConfig(
         device="op_kernel/fi_bf16_mega_gate.cpp",
         host=("op_host/gate.cpp",),

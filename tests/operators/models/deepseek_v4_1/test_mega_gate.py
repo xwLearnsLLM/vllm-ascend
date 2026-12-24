@@ -17,6 +17,7 @@ def gate_runtime(npu_runtime, aot_runtime):
     return npu_runtime
 
 
+@pytest.mark.requires_soc("Ascend950")
 def test_logical_stride_and_out(gate_runtime):
     import flashinfer
     from flashinfer.operators.models.deepseek_v4_1.mega_gate.cases import sample
@@ -36,13 +37,35 @@ def test_logical_stride_and_out(gate_runtime):
     assert (buffer[:, 4:] == -9).all().item()
 
 
+def test_mega_gate_targets():
+    from flashinfer.runtime import get_global_registry
+
+    targets = {d.target_soc for d in get_global_registry().descriptors() if d.op == OP}
+    assert targets == {"Ascend950"}
+
+
+@pytest.mark.parametrize("soc", ["Ascend910B", "Ascend910C"])
+@pytest.mark.parametrize("m", [0, 1])
+def test_unsupported_soc(monkeypatch, soc, m):
+    from types import SimpleNamespace
+
+    import flashinfer.runtime
+    from flashinfer.operators.models.deepseek_v4_1.mega_gate.operator import _handler
+
+    torch = pytest.importorskip("torch")
+    monkeypatch.setattr(flashinfer.runtime, "current_hardware", lambda: SimpleNamespace(soc_model=soc))
+    x = torch.empty(m, 128, dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError, match=f"Mega Gate requires Ascend950, got {soc}"):
+        _handler(False, False)(None, x, x.new_empty(4, 128), 2, False, 0, 1.0, 0)
+
+
 def test_model_namespace():
     import flashinfer
     from flashinfer.deepseek_v4_1 import mega_gate
 
     assert mega_gate is flashinfer.deepseek_v4_1.mega_gate
     assert "mega_gate" in flashinfer.deepseek_v4_1.__all__
-    assert not hasattr(flashinfer.deepseek, "mega_gate")
+    assert not hasattr(getattr(flashinfer, "deepseek", None), "mega_gate")
     assert not hasattr(flashinfer, "mega_gate")
     assert not hasattr(flashinfer.fused_moe, "mega_gate")
 
@@ -60,6 +83,7 @@ def test_meta_empty_and_invalid_pairs():
         flashinfer.deepseek_v4_1.mega_gate(*args, image_bias=x.new_empty(8, dtype=torch.float32))
 
 
+@pytest.mark.requires_soc("Ascend950")
 def test_random_and_mask_priority(gate_runtime):
     import flashinfer
     from flashinfer.operators.models.deepseek_v4_1.mega_gate.cases import sample
@@ -78,6 +102,7 @@ def test_random_and_mask_priority(gate_runtime):
     assert (weights[active] >= 0).all() and (weights[active] <= 1).all()
 
 
+@pytest.mark.requires_soc("Ascend950")
 def test_deterministic_batch_invariance(gate_runtime):
     import flashinfer
 
