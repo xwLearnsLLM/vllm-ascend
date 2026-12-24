@@ -125,6 +125,67 @@ def test_numerical_acceptance(npu_runtime, configuration):
         _check_outputs(torch, cache_args, head_major, expected_head_major)
 
 
+@pytest.mark.parametrize(
+    "tokens,limit", [(6, None), (80, None), (512, None), (6, 28), (20, 28), (80, 28), (100, 28), (904, 28), (6, 16)]
+)
+def test_d192_query_layouts(npu_runtime, tokens, limit):
+    """Check both layouts, incomplete head waves and reuse of the three ready events."""
+    from flashinfer.catlass_dsl.attention.mla_prolog_opt import runner
+
+    torch, torch_npu = npu_runtime
+    args, options, split = cases.sample(torch, torch_npu, model="h6144", tokens=tokens, storage="packed")
+    merged = (torch.cat(split[:2], dim=-1), torch.empty(0, dtype=split[0].dtype), *split[2:])
+    # Limit the actual grid without oversubscribing the device at cross-core barriers.
+    cores = runner._cube_count(args[0].device)
+    blocks = min(cores, limit) if limit else cores
+    with patch.object(runner, "_cube_count", return_value=blocks):
+        for layout, expected in enumerate((split, merged)):
+            args[9].view(torch.uint8).fill_(0x35)
+            outputs = mla_prolog_opt(*args, **options, query_layout=layout, backend=BACKEND)
+            _check_outputs(torch, args, outputs, expected)
+
+
+@pytest.mark.parametrize(
+    "hidden,rank,heads,limit,storage",
+    [
+        (4096, 1024, 56, 28, "nz"),
+        (7168, 1536, 12, 28, "packed"),
+        (1024, 256, 5, 1, "nd"),
+        (1056, 320, 7, 3, "nd"),
+        (512, 256, 5, 32, "nd"),
+    ],
+)
+def test_d192_projection_tiles(npu_runtime, hidden, rank, heads, limit, storage):
+    """Cross Split-K, K tails, two full waves and partial waves with one compiled model."""
+    from flashinfer.catlass_dsl.attention.mla_prolog_opt import runner
+
+    torch, torch_npu = npu_runtime
+    with patch.dict(cases._MODELS, custom=(hidden, rank, heads, 192)):
+        for tokens in (5, 20, 80, 100, 129, 904):
+            args, options, split = cases.sample(torch, torch_npu, model="custom", tokens=tokens, storage=storage)
+            merged = (torch.cat(split[:2], dim=-1), torch.empty(0, dtype=split[0].dtype), *split[2:])
+            blocks = min(runner._cube_count(args[0].device), limit)
+            with patch.object(runner, "_cube_count", return_value=blocks):
+                for layout, expected in enumerate((split, merged)):
+                    args[9].view(torch.uint8).fill_(0x35)
+                    outputs = mla_prolog_opt(*args, **options, query_layout=layout, backend=BACKEND)
+                    _check_outputs(torch, args, outputs, expected)
+
+
+@pytest.mark.parametrize("model,limit", [("dcp", 1), ("dcp", 11), ("dcp", 12), ("dcp", 28), ("ltp", 1), ("ltp", 28)])
+def test_variable_cube_grid(npu_runtime, model, limit):
+    """Exercise the short head pipeline, its final partial wave and the long ring."""
+    from flashinfer.catlass_dsl.attention.mla_prolog_opt import runner
+
+    torch, torch_npu = npu_runtime
+    for tokens in (33, 65, 129, 257):
+        args, options, expected = cases.sample(torch, torch_npu, model=model, tokens=tokens, storage="nz")
+        blocks = min(runner._cube_count(args[0].device), limit)
+        with patch.object(runner, "_cube_count", return_value=blocks):
+            outputs = mla_prolog_opt(*args, **options, backend=BACKEND)
+            _check_outputs(torch, args, outputs, expected)
+
+
 def test_cache_offset_above_4gib(npu_runtime):
     """An INT32 slot number can address a byte beyond the 32-bit range."""
     torch, _ = npu_runtime

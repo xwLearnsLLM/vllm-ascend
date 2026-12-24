@@ -435,10 +435,11 @@ def _mx_tiles(
     cores = tla.arch.block_num()
     first = (tla.arch.block_idx() + cores - tile_offset % cores) % cores
     if tla.const_expr(norm_signal is not None):
-        # Short LTP has 96 heads for 32 Cubes. Each owns one complete first
+        # Each active short LTP Cube owns one complete first
         # panel. Queue its Wuq and scale before waiting for Qnorm on MTE2.
         # The normal ab0 event below covers both that panel and its Q input.
-        _load_next_head_weight(gm_b, gm_sb, first, (l1b, l1sb), None, tile_n)
+        if first < blocks:
+            _load_next_head_weight(gm_b, gm_sb, first, (l1b, l1sb), None, tile_n)
         tla.cross_core_wait_flag(norm_signal, tla.pipes.MTE2)
     full_a = tla.make_tensor_like(full_a_ptr, gm_a, tla.arch.zN)
     full_sa = tla.make_tensor_like(full_sa_ptr, gm_sa, tla.arch.zZMxScale)
@@ -958,7 +959,7 @@ def _absorb_qc_m256(
         tla.make_layout(tla.make_shape(128, 512), tla.make_stride(512, 1), layoutTag=tla.arch.RowMajor),
     )
     out = tla.make_tensor(
-        query.ptr + row_start * span + head * (span // heads),
+        query.ptr + row_start.to(tla.Int64) * tla.Int64(span) + head * (span // heads),
         tla.make_layout(tla.make_shape(rows, 512), tla.make_stride(span, 1), layoutTag=tla.arch.RowMajor),
     )
     b_shape = tla.make_shape(128, 256)
@@ -1063,8 +1064,10 @@ def _bf16_absorb_d192(mm3, weight, query, weight_slots, l1a, l0a, l0b, l0c, flag
     """Keep one head's Wuk in L1, and reuse each Qc row tile for four output panels."""
     ab_ready, l0_ready, l1_avail, l0_avail = flags
     rows = mm3.origin_shape[0]
-    prefetch_wuk = rows == 904
     projection_stride = mm3.origin_shape[1]
+    heads = projection_stride // (192 + _KR)
+    cores = tla.arch.block_num()
+    prefetch_wuk = rows == 904
     query_stride = query.origin_shape[1]
     weight_shape = tla.make_shape(192, 128)
     weight_l1_layout = tla.make_layout_with_tag((192, 128), tla.BFloat16, tla.arch.zN)
@@ -1077,9 +1080,9 @@ def _bf16_absorb_d192(mm3, weight, query, weight_slots, l1a, l0a, l0b, l0c, flag
         weight_slots[0] + 3 * bank_panel_size,
         weight_slots[2] + bank_panel_size,
     )
-    for head in tla.range(tla.arch.block_idx(), 64, tla.arch.block_num()):
+    for head in tla.range(tla.arch.block_idx(), heads, cores):
         w0, w1, w2, w3 = weight_slots
-        if (head // tla.arch.block_num()) % 2 == 1:
+        if (head // cores) % 2 == 1:
             # The upper projection has retired. Its A-slot tails hold a disjoint
             # set of Wuk panels while MTE1 finishes the previous head.
             panel_size = 192 * 128
@@ -1099,11 +1102,11 @@ def _bf16_absorb_d192(mm3, weight, query, weight_slots, l1a, l0a, l0b, l0c, flag
             ),
         )
         gm_query = tla.make_tensor(
-            query.ptr + head * 512,
+            query.ptr + head * (query_stride // heads),
             tla.make_layout(tla.make_shape(rows, 512), tla.make_stride(query_stride, 1), layoutTag=tla.arch.RowMajor),
         )
         if prefetch_wuk:
-            if head < tla.arch.block_num():
+            if (head // cores) % 2 == 0:
                 _load_absorb_weight_panels(weight, head, head_weights)
         else:
             for load_panel in (0, 1, 2, 3):
@@ -1125,8 +1128,9 @@ def _bf16_absorb_d192(mm3, weight, query, weight_slots, l1a, l0a, l0b, l0c, flag
             tla.copy(a0, a1)
             tla.set_flag(l1_avail)
             if prefetch_wuk:
-                if head < tla.arch.block_num() and row + 1 == (rows + 127) // 128:
-                    _load_absorb_weight_panels(weight, head + tla.arch.block_num(), next_weights)
+                # Even waves prefetch their odd partner only if this Cube owns it.
+                if (head // cores) % 2 == 0 and head + cores < heads and row + 1 == (rows + 127) // 128:
+                    _load_absorb_weight_panels(weight, head + cores, next_weights)
             for panel in (0, 1, 2, 3):
                 if tla.const_expr(panel != 0):
                     tla.wait_flag(l0_avail)
@@ -1610,6 +1614,8 @@ def _store_rope_d192(mm3, sin, cos, query_rope, ub_fp, ub_trig):
     aiv = tla.arch.block_idx() * 2 + tla.arch.sub_block_idx()
     nav = tla.arch.block_num() * 2
     rows, width = mm3.origin_shape
+    # Split RoPE has 64 channels per head. Merged RoPE follows the 512 NoPE channels.
+    span = query_rope.origin_shape[1] // 64
     packed = tla.make_tensor(
         tla.recast_ptr(ub_fp.ptr, dtype=tla.BFloat16),
         tla.make_layout(tla.make_shape(64, 64), tla.make_stride(64, 1), layoutTag=tla.arch.RowMajor),
@@ -1617,7 +1623,7 @@ def _store_rope_d192(mm3, sin, cos, query_rope, ub_fp, ub_trig):
     for row in tla.range(aiv, rows, nav):
         rope_row = _simt_row(query_rope, row)
         rotary = tla.make_tensor(
-            mm3.ptr + row * width + 192,
+            mm3.ptr + row.to(tla.Int64) * tla.Int64(width) + 192,
             tla.make_layout(tla.make_shape(64, 64), tla.make_stride(256, 1), layoutTag=tla.arch.RowMajor),
         )
         tla.copy(packed, rotary)
@@ -1635,7 +1641,7 @@ def _store_rope_d192(mm3, sin, cos, query_rope, ub_fp, ub_trig):
             lane = tid % _HALF
             for first_head in tla.range(0, 64, 4):
                 head = first_head + tid // _HALF
-                dst = head * _KR + lane
+                dst = head * span + (span - _KR) + lane
                 even = packed[head, lane * 2].to(tla.Float32)
                 odd = packed[head, lane * 2 + 1].to(tla.Float32)
                 lower = even * ub_trig[0, _KR + lane].to(tla.Float32) - odd * ub_trig[0, lane].to(tla.Float32)
@@ -1701,12 +1707,20 @@ def _rotate_owned_head(
         ub = tla.make_tensor(tla.recast_ptr(ub_fp.ptr, dtype=tla.BFloat16), tla.make_layout(shape, stride))
         sin_ub = tla.make_tensor(ub_trig.ptr, tla.make_layout(shape, stride))
         cos_ub = tla.make_tensor(ub_trig.ptr + trig_rows * _KR, tla.make_layout(shape, stride))
+        # Tiled batches can span more than 2^31 elements in both GM tensors.
+        # Untiled short heads always begin in the first 256 token rows.
+        if tla.const_expr(tile_rows is not None):
+            src_row = first.to(tla.Int64) * tla.Int64(width)
+            dst_row = first.to(tla.Int64) * tla.Int64(out_width)
+        else:
+            src_row = first * width
+            dst_row = first * out_width
         src = tla.make_tensor(
-            mm3.ptr + first * width + head * (head_dim + _KR) + head_dim,
+            mm3.ptr + src_row + head * (head_dim + _KR) + head_dim,
             tla.make_layout(shape, tla.make_stride(width, 1), layoutTag=tla.arch.RowMajor),
         )
         dst = tla.make_tensor(
-            query_rope.ptr + (first * out_width + head * span + span - _KR),
+            query_rope.ptr + dst_row + head * span + (span - _KR),
             tla.make_layout(shape, tla.make_stride(out_width, 1), layoutTag=tla.arch.RowMajor),
         )
         tla.copy(ub, src)
@@ -1769,37 +1783,84 @@ def _nz_from_storage(storage):
 
 
 @tla.jit
-def _dispatch(tensors, scratch, events, rows, family, cube):
+def _dispatch(tensors, scratch, events, rows, family, cores, geometry, cube):
     """All cores follow the same runtime branch, including both sides of each barrier."""
     if tla.const_expr(family == _LTP):
+        # The unrolled short schedule consumes exactly three complete head waves.
+        flex = cores * 3 != 96
         if rows <= 64:
-            _schedule(tensors, scratch, events, cube, ltp_m=64, split_cq=True, coarse_cq=True)
+            _schedule(tensors, scratch, events, cube, ltp_m=64, split_cq=True, coarse_cq=True, flex=flex)
         elif rows <= 128:
-            _schedule(tensors, scratch, events, cube, ltp_m=128, split_cq=True, coarse_cq=True)
+            _schedule(tensors, scratch, events, cube, ltp_m=128, split_cq=True, coarse_cq=True, flex=flex)
         elif rows <= 256:
-            _schedule(tensors, scratch, events, cube, ltp_m=256, split_cq=True)
+            _schedule(tensors, scratch, events, cube, ltp_m=256, split_cq=True, flex=flex)
         else:
             _schedule(tensors, scratch, events, cube, ltp_m=256, ring=True)
     elif tla.const_expr(family == _DCP):
+        # With at most one Cube per head, a second M tile only reloads the weights.
+        # Keep the two-tile option for larger grids to distribute work across Cubes.
+        flex = cores < 12
+        # Split-K generates 2 * (1536 / N + 576 / 192) input tiles for T <= 128.
+        # Widen MM1 from N128 to N192 only when it removes a wave.
+        wide_dcp = (22 - 1) // cores < (30 - 1) // cores
         if rows <= 64:
-            _schedule(tensors, scratch, events, cube, dcp_m=32, split_cq=True, coarse_cq=True)
+            _schedule(
+                tensors,
+                scratch,
+                events,
+                cube,
+                dcp_m=64 if cores <= 12 else 32,
+                split_cq=True,
+                coarse_cq=not wide_dcp,
+                wide_dcp=wide_dcp,
+                flex=flex,
+            )
         elif rows <= 128:
-            _schedule(tensors, scratch, events, cube, dcp_m=64, split_cq=True, coarse_cq=True)
+            _schedule(
+                tensors,
+                scratch,
+                events,
+                cube,
+                dcp_m=128 if cores <= 12 else 64,
+                split_cq=True,
+                coarse_cq=not wide_dcp and cores > 12,
+                wide_dcp=wide_dcp,
+                flex=flex,
+            )
         elif rows <= 256:
-            _schedule(tensors, scratch, events, cube, dcp_m=128, split_cq=True)
+            _schedule(tensors, scratch, events, cube, dcp_m=128, split_cq=True, flex=flex)
         else:
             _schedule(tensors, scratch, events, cube, dcp_m=256, ring=True)
     elif tla.const_expr(family == _D192):
-        if rows <= 8:
-            _schedule(tensors, scratch, events, cube, short_d192=True)
+        hidden, rank, heads = geometry
+        flex = cores * 2 != heads
+        # Split-K needs two equal sets of K512 panels and complete N256 tiles.
+        # Smaller or unaligned projections can use the regular Decode schedule.
+        if rows <= 8 and hidden % 1024 == 0 and rank % 256 == 0:
+            _schedule(tensors, scratch, events, cube, short_d192=True, flex=flex, geometry=geometry)
         elif rows <= 64:
-            _schedule(tensors, scratch, events, cube, decode_d192=True)
+            _schedule(tensors, scratch, events, cube, flex=flex, geometry=geometry, decode_d192=True)
         elif rows <= 80:
-            _schedule(tensors, scratch, events, cube, decode_d192=True, decode_tuned=True, decode_slot=80 * 256)
+            _schedule(
+                tensors,
+                scratch,
+                events,
+                cube,
+                flex=flex,
+                geometry=geometry,
+                decode_d192=True,
+                decode_tuned=True,
+                decode_slot=80 * 256,
+            )
         elif rows <= 128:
-            _schedule(tensors, scratch, events, cube, decode_d192=True, decode_tuned=True)
+            _schedule(tensors, scratch, events, cube, flex=flex, geometry=geometry, decode_d192=True, decode_tuned=True)
         else:
-            _schedule(tensors, scratch, events, cube, long_d192=True)
+            # One Wuk owner per head leaves most Cubes idle on narrow projections.
+            # Split across the four N128 panels and row tiles when they fit in one wave.
+            if tla.const_expr(heads * 4 <= cores):
+                _schedule(tensors, scratch, events, cube)
+            else:
+                _schedule(tensors, scratch, events, cube, long_d192=True, geometry=geometry)
     else:
         _schedule(tensors, scratch, events, cube)
 
@@ -1813,9 +1874,12 @@ def _schedule(
     *,
     ltp_m=0,
     dcp_m=0,
+    wide_dcp=False,
     split_cq=False,
     coarse_cq=False,
     ring=False,
+    flex=False,
+    geometry=None,
     short_d192=False,
     decode_d192=False,
     decode_tuned=False,
@@ -1894,11 +1958,16 @@ def _schedule(
     cq_partial = partial if split_cq or short_d192 else None
     staged_heads = ltp_m != 0
     input_m = 256 if dcp_m >= 128 or ltp_m == 256 else _TM
-    cq_tile_n = 256 if short_d192 else (192 if dcp_m == 256 else _TN)
+    cq_tile_n = 256 if short_d192 else (192 if dcp_m == 256 or wide_dcp else _TN)
     ltp_ring = staged_heads and ring
-    released = release_flags if ring else None
+    released = release_flags if ring or flex else None
+    # Paired L0 transfers always read both halves. A partial K tile must
+    # instead use the regular valid-extent load in that projection.
+    d192_heads = geometry[2] if geometry is not None else 0
+    pair_input = geometry is None or geometry[0] % (256 if long_d192 else 512) == 0
+    pair_up = geometry is None or geometry[1] % 256 == 0
     reuse_d192 = long_d192 or decode_d192
-    wide_input = input_m == 256 and not ltp_ring
+    wide_input = (input_m == 256 and not ltp_ring) or wide_dcp
     absorb_m64 = staged_heads and ltp_m == 64
     up_second = second if staged_heads or reuse_d192 else None
     up_second_free = second_free if absorb_m64 or ltp_m == 128 or reuse_d192 else None
@@ -1971,8 +2040,8 @@ def _schedule(
                 256,
                 dq_n,
                 tile_m=256,
-                pair_ready=up_second,
-                pair_free=up_second_free,
+                pair_ready=up_second if pair_input else None,
+                pair_free=up_second_free if pair_input else None,
             )
         else:
             cq_tiles = ((mm1.origin_shape[0] + input_m - 1) // input_m) * (
@@ -2011,10 +2080,12 @@ def _schedule(
                 split_k=split_cq or short_d192,
                 tile_m=input_m,
                 inner_k=cq_inner,
-                pair_ready=second if coarse_panel and staged_heads else (up_second if dual_cq or decode_d192 else None),
+                pair_ready=second
+                if coarse_panel and staged_heads
+                else (up_second if dual_cq or (decode_d192 and pair_input) else None),
                 pair_free=second_free
                 if coarse_panel and staged_heads
-                else (up_second_free if dual_cq or decode_d192 else None),
+                else (up_second_free if dual_cq or (decode_d192 and pair_input) else None),
             )
         if tla.const_expr(publish_cq):
             # Mark inactive Cq Cubes immediately. The wait on FIX leaves their
@@ -2053,8 +2124,8 @@ def _schedule(
                 256,
                 kv_n,
                 tile_m=256,
-                pair_ready=up_second,
-                pair_free=up_second_free,
+                pair_ready=up_second if pair_input else None,
+                pair_free=up_second_free if pair_input else None,
             )
         elif tla.const_expr(split_cq or input_m == 256):
             _mx_tiles(
@@ -2109,8 +2180,8 @@ def _schedule(
                 small_q,
                 small_q_scale,
                 512,
-                pair_ready=up_second if decode_d192 else None,
-                pair_free=up_second_free if decode_d192 else None,
+                pair_ready=up_second if decode_d192 and pair_input else None,
+                pair_free=up_second_free if decode_d192 and pair_input else None,
             )
         if tla.const_expr(not publish_cq):
             tla.sync_all()
@@ -2168,6 +2239,7 @@ def _schedule(
                     b_next_ready,
                     retire,
                 ),
+                released=released,
                 tile_m=16,
                 next_head_weight=next_head_weight,
             )
@@ -2300,7 +2372,7 @@ def _schedule(
                 l0c,
                 mx3,
                 0,
-                not decode_tuned,
+                not decode_tuned and pair_up,
                 small_q,
                 small_q_scale,
                 256,
@@ -2320,12 +2392,13 @@ def _schedule(
                     b_next_ready,
                     retire,
                 ),
+                released=released,
                 tile_m=_TM,
-                next_head_weight=next_decode_weight,
+                next_head_weight=next_decode_weight if pair_up else None,
                 cache_first_panels=5,
                 decode_absorb_slot=decode_slot,
-                pair_ready=up_second,
-                pair_free=up_second_free,
+                pair_ready=up_second if pair_up else None,
+                pair_free=up_second_free if pair_up else None,
             )
         elif tla.const_expr(decode_d192):
             _mx_tiles(
@@ -2347,7 +2420,7 @@ def _schedule(
                 l0c,
                 mx3,
                 0,
-                not decode_tuned,
+                not decode_tuned and pair_up,
                 small_q,
                 small_q_scale,
                 256,
@@ -2367,9 +2440,10 @@ def _schedule(
                     b_next_ready,
                     retire,
                 ),
+                released=released,
                 tile_m=_TM,
-                pair_ready=up_second,
-                pair_free=up_second_free,
+                pair_ready=up_second if pair_up else None,
+                pair_free=up_second_free if pair_up else None,
             )
         else:
             if tla.const_expr(long_d192):
@@ -2398,8 +2472,8 @@ def _schedule(
                     256,
                     256,
                     tile_m=256,
-                    pair_ready=up_second,
-                    pair_free=up_second_free,
+                    pair_ready=up_second if pair_up else None,
+                    pair_free=up_second_free if pair_up else None,
                     cache_first_panels=3,
                 )
             elif (
@@ -2527,9 +2601,11 @@ def _schedule(
             cq_partial if not short_d192 else None,
             vectors,
         )
-        if tla.const_expr(ring):
-            tile_rows = ltp_m if staged_heads else dcp_m
-            head_count = 96 if staged_heads else 12
+        if tla.const_expr(ring or flex):
+            # Follow the same block order as the Cube, including incomplete waves.
+            # Short D192 and Decode have one M tile and one N tile per head.
+            tile_rows = (16 if short_d192 else _TM) if d192_heads else (ltp_m if staged_heads else dcp_m)
+            head_count = d192_heads if d192_heads else (96 if staged_heads else 12)
             core = tla.arch.block_idx()
             cores = tla.arch.block_num()
             jobs = (rows + tile_rows - 1) // tile_rows * head_count
@@ -2558,6 +2634,7 @@ def _schedule(
                     row0,
                     take,
                     tile_rows // 2,
+                    head_dim=192 if d192_heads else 128,
                 )
                 if block + 3 * cores < jobs:
                     if slot == 0:
@@ -2566,23 +2643,36 @@ def _schedule(
                         _head_ready_vector(released[1])
                     else:
                         _head_ready_vector(released[2])
-        elif tla.const_expr(short_d192):
+        elif tla.const_expr(short_d192 or decode_d192):
             head = tla.arch.block_idx()
-            _wait_head(ready[0])
-            _rotate_owned_head(mm3, sin, cos, query_rope, rope_fp, rope_trig, head, 2, 64, trig_rows=8, head_dim=192)
-            _wait_head(ready[1])
-            _rotate_owned_head(
-                mm3, sin, cos, query_rope, rope_fp, rope_trig, head + 32, 2, 64, trig_rows=8, head_dim=192
-            )
-        elif tla.const_expr(decode_d192):
-            head = tla.arch.block_idx()
+            trig_rows = 8 if short_d192 else 64
             _wait_head(ready[0])
             _rotate_owned_head(
-                mm3, sin, cos, query_rope, rope_fp, rope_trig, head, vectors, 64, trig_rows=64, head_dim=192
+                mm3,
+                sin,
+                cos,
+                query_rope,
+                rope_fp,
+                rope_trig,
+                head,
+                vectors,
+                d192_heads,
+                trig_rows=trig_rows,
+                head_dim=192,
             )
             _wait_head(ready[1])
             _rotate_owned_head(
-                mm3, sin, cos, query_rope, rope_fp, rope_trig, head + 32, vectors, 64, trig_rows=64, head_dim=192
+                mm3,
+                sin,
+                cos,
+                query_rope,
+                rope_fp,
+                rope_trig,
+                head + tla.arch.block_num(),
+                vectors,
+                d192_heads,
+                trig_rows=trig_rows,
+                head_dim=192,
             )
         elif tla.const_expr(staged_heads):
             head = tla.arch.block_idx()
@@ -2653,7 +2743,7 @@ def _schedule(
                 )
         else:
             tla.sync_all()
-            if tla.const_expr(long_d192):
+            if tla.const_expr(long_d192 and d192_heads == 64):
                 _store_rope_d192(mm3, sin, cos, query_rope, rope_fp, rope_trig)
             else:
                 _store_rope(mm3, sin, cos, weight_uk, query_rope, rope_fp, rope_trig)
@@ -2683,6 +2773,8 @@ def _mla_prolog_kernel(
     query_norm: tla.Tensor,
     scale_mx: tla.Tensor,
     cache: tla.Tensor,
+    hidden: tla.Constexpr[int],
+    cores: tla.Constexpr[int],
     family: tla.Constexpr[int],
     rank: tla.Constexpr[int],
     projection_width: tla.Constexpr[int],
@@ -2920,10 +3012,11 @@ def _mla_prolog_kernel(
         up_second_free,
         consumer_events,
     )
+    geometry = (hidden, rank, projection_width // (192 + _KR))
     with tla.cube():
-        _dispatch(tensors, scratch, events, rows, family, True)
+        _dispatch(tensors, scratch, events, rows, family, cores, geometry, True)
     with tla.vector():
-        _dispatch(tensors, scratch, events, rows, family, False)
+        _dispatch(tensors, scratch, events, rows, family, cores, geometry, False)
 
 
 mla_prolog_kernel = tla.kernel(_mla_prolog_kernel, core_ratio=tla.arch.C1V2)

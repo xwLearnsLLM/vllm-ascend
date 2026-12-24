@@ -370,18 +370,14 @@ def run(
     _BOUND.clear()
     block_num = _cube_count(device)
     family = _GENERIC
-    if block_num == 32 and (hidden, low_rank, head_dim, kv_dim) == (7168, 1536, 128, 512):
+    if (hidden, low_rank, head_dim, kv_dim) == (7168, 1536, 128, _KV):
         family = {12: _DCP, 96: _LTP}.get(heads, _GENERIC)
-    if (
-        block_num == 32
-        and int(query_layout) == 0
-        and (hidden, low_rank, heads, head_dim, kv_dim) == (6144, 2048, 64, 192, 512)
-    ):
+    elif head_dim == 192 and kv_dim == _KV:
         family = _D192
     # Split-K changes the row widths. Pass flat dynamic storage and recover the
     # logical row views in the matching device branch.
     split_cq = family in (_DCP, _LTP) and tokens <= 256
-    split_h_cq = family == _D192 and tokens <= 8
+    split_h_cq = family == _D192 and tokens <= 8 and hidden % 1024 == 0 and low_rank % 256 == 0
     mm1 = _ws("mm1", (tokens * low_rank * (2 if split_cq or split_h_cq else 1),), torch.float32, device)
     mm2 = _ws("mm2", (tokens * (_KV + _KR) * (2 if split_cq else 1),), torch.float32, device)
     mm3 = _ws("mm3", (tokens, heads * (head_dim + _KR)), torch.bfloat16, device)
@@ -465,6 +461,8 @@ def run(
         artifact = tla.compile(
             mla_prolog_kernel,
             *bound,
+            hidden,
+            block_num,
             family,
             low_rank,
             mm3.shape[1],
