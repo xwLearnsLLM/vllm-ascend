@@ -145,7 +145,10 @@ def _selector(case, cache):
 
     dtype = torch.float8_e4m3fn if case["fp8"] else torch.int8
     worker = EvictionStream(
-        cache.device, cache.size(0) - 1, case["metadata"][2], dtype,
+        cache.device,
+        cache.size(0) - 1,
+        case["metadata"][2],
+        dtype,
         score_routes=max(MAX_ROUTES, max(case["q_values"])),
     )
     worker.epochs[:-1].fill_(1)
@@ -248,7 +251,7 @@ def _expected_steady_row(old_row, *, length, capacity, selected, incoming, slots
     return expected
 
 
-def _assert_topk_members(case, reference, actual, request, route):
+def _assert_topk_members(case, reference, actual, request, route, *, packed=True):
     """Permit only cutoff changes explained by C8 rounding or the long-source tag."""
     expected = reference[route, : actual.numel()]
     expected_ids, actual_ids = set(expected.tolist()), set(actual.tolist())
@@ -257,7 +260,12 @@ def _assert_topk_members(case, reference, actual, request, route):
     added, removed = actual_ids - expected_ids, expected_ids - actual_ids
     if len(expected_ids) == len(actual_ids) and added and removed:
         scores, margin = _c8_source_scores(case, request, route, sorted(added | removed))
-        if not case["fp8"] and case["states"][request] != -3 and case["actual_key"][request] > PACKED_SOURCE_CAPACITY:
+        if (
+            packed
+            and not case["fp8"]
+            and case["states"][request] != -3
+            and case["actual_key"][request] > PACKED_SOURCE_CAPACITY
+        ):
             scores = {
                 source: struct.unpack(
                     "<f",
@@ -1009,3 +1017,115 @@ def test_a5_qlih_split_slot_tag_boundaries(npu):
         for tensor, value in zip(outputs[:3], (-1, -1, 0), strict=True):
             assert (tensor.cpu() == value).all()
         assert int(outputs[-1][0]) == 0
+
+
+@pytest.mark.parametrize("length", [64000, 131200])
+def test_a3_demand_mixed_query_rows(npu, length):
+    """Check cold, reused and overflowing slots across both tile and 17-bit boundaries."""
+    if npu[1]:
+        pytest.skip("requires A3 INT8")
+    device = npu[0]
+    routes = [1, 2, 3, 4]
+    b, h = len(routes), 5 * TOPK
+    case = build_device_case(npu, 32, routes, [-1] * b, length - BLOCK, cache_capacity=h)
+    case["weights"].abs_()
+    ref = native_topk(case)
+    q, qs, k, ks, w = _quantized_inputs(case)
+    ends, lengths, _ = case["metadata"]
+    starts = torch.cat((ends.new_zeros(1), ends))
+    owners = torch.arange(b, device=device, dtype=torch.int32)
+    requests = ends.new_tensor([i for i, count in enumerate(routes) for _ in range(count)])
+    pages = length // BLOCK
+    source = torch.arange(1, b * pages + 1, device=device, dtype=torch.int32).view(b, pages)
+    resident = torch.zeros_like(source)
+    resident[:, -1] = 1
+    hot = torch.arange(1, b * (h // BLOCK) + 1, device=device, dtype=torch.int32).view(b, -1)
+    tags = ends.new_full((b, h), -1)
+    inverse = ends.new_empty((b, b * pages + 1))
+    slots = torch.empty((b, length), dtype=torch.int16, device=device)
+    tables = ends.new_empty((3, b, pages))
+    meta, empty = ends.new_empty((b, 6)), torch.empty_like(tags)
+    history = (ends.new_empty((b + 1, h // BLOCK)), ends.new_full((b + 1,), -1), ends.new_empty(b + 1))
+    valid, active = ends.new_empty(1), torch.empty_like(ends)
+    scores = torch.empty((b, 4, length), dtype=torch.uint16, device=device)
+    out = make_outputs(case)
+    ops = torch.ops._C_ascend
+
+    def step():
+        ops.hisparse_prepare_slots(
+            starts,
+            requests,
+            lengths,
+            owners,
+            source,
+            resident,
+            hot,
+            *history,
+            tables,
+            valid,
+            active,
+            tags,
+            inverse,
+            slots,
+            empty,
+            meta,
+            1,
+        )
+        ops.hisparse_quant_lightning_indexer_hit(
+            w,
+            qs,
+            q,
+            ks,
+            k,
+            case["block_table"],
+            active,
+            lengths,
+            valid,
+            slots,
+            empty,
+            meta,
+            scores,
+            *out,
+        )
+        ops.hisparse_evict_slots(meta, scores, *out[3:], tables[0], inverse, tags, empty, 1536, 4)
+
+    for stage in ("cold", "reuse", "spill"):
+        before = tags.cpu()
+        step()
+        src, dst, sizes, moves, targets, counts = [x.cpu().reshape(x.size(0), -1) for x in out]
+        offset = 0
+        for i, rows in enumerate(routes):
+            base = (1 + i * pages) * BLOCK
+            mapping = torch.full((length,), -2, dtype=torch.int32)
+            mapping[-BLOCK:] = -1
+            live = torch.where(before[i] >= 0)[0]
+            mapping[before[i, live].long() - base] = live.int()
+            selected = src[offset : offset + rows].long()
+            slots_before = mapping[selected]
+            union = selected[slots_before == -2].unique(sorted=True)
+            count = int(counts[i, 0])
+            assert count == len(union)
+            if stage == "reuse":
+                assert count == 0
+            if stage == "spill":
+                assert count > 0 and len(live) == h
+            assert torch.equal(moves[i, :count], union)
+            chosen = targets[i, :count]
+            assert len(chosen.unique()) == count and ((chosen >= 0) & (chosen < h)).all()
+            assert not torch.isin(chosen, slots_before[slots_before >= 0]).any()
+            mapping[union] = chosen
+            assert torch.equal(mapping[selected], dst[offset : offset + rows])
+            for j in range(rows):
+                row = offset + j
+                assert len(src[row].unique()) == TOPK
+                assert (src[row] >= 0).all() and (src[row] < length - rows + j + 1).all()
+                _assert_topk_members(case, ref, src[row], i, row, packed=False)
+                expected = selected[j][slots_before[j] == -2].sort().values
+                assert sizes[row, 0] == len(expected)
+                assert torch.equal(selected[j, : len(expected)], expected)
+            if stage == "reuse":
+                # Force overflow with both hits and misses. These filler tags are real offloaded tokens.
+                tags[i].copy_(torch.arange(h, dtype=torch.int32, device=device) + base)
+            offset += rows
+        if stage != "reuse":
+            assert ((tags.cpu() < 0).sum(1) >= 1536).all()
