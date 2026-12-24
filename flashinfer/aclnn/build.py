@@ -11,6 +11,7 @@ whatever records a version here has to be what checks it there.
 
 import argparse
 import hashlib
+import importlib.metadata
 import json
 import os
 from pathlib import Path
@@ -43,12 +44,13 @@ def torch_npu_version():
     Every comparison against a recorded version has to come from here too, or a
     build and the run that checks it could read the string from two sources.
     """
-    import importlib.metadata
-
     return importlib.metadata.version("torch_npu")
 
 
 def torch_abi():
+    if (abi := os.getenv("FLASHINFER_CPU_BUILD_CXX11_ABI")) is not None:
+        return dict(torch=importlib.metadata.version("torch"), torch_npu=torch_npu_version(), cxx11_abi=abi == "1")
+
     import torch
 
     return dict(torch=torch.__version__, torch_npu=torch_npu_version(), cxx11_abi=torch.compiled_with_cxx11_abi())
@@ -98,10 +100,17 @@ def bundle_adapter(output_dir, *, directory=None):
 
 def _compile(source, library, includes, extra_sources=(), *, cann_root=None, compiler=None):
     import sysconfig
-    import torch
-    from torch.utils.cpp_extension import include_paths, library_paths
 
     from .._cxx import cxx_standard
+
+    if "FLASHINFER_CPU_BUILD_CXX11_ABI" in os.environ:
+        root = Path(importlib.metadata.distribution("torch").locate_file("torch"))
+        torch_includes = [root / "include", root / "include/torch/csrc/api/include"]
+        torch_libs = [root / "lib"]
+    else:
+        from torch.utils.cpp_extension import include_paths, library_paths
+
+        torch_includes, torch_libs = include_paths(), library_paths()
 
     cann = Path(cann_root or os.environ["ASCEND_HOME_PATH"]).resolve(strict=True)
     npu = torch_npu_root()
@@ -116,15 +125,15 @@ def _compile(source, library, includes, extra_sources=(), *, cann_root=None, com
         "-fPIC",
         "-fvisibility=hidden",
         "-shared",
-        "-D_GLIBCXX_USE_CXX11_ABI=" + str(int(torch.compiled_with_cxx11_abi())),
+        "-D_GLIBCXX_USE_CXX11_ABI=" + str(int(torch_abi()["cxx11_abi"])),
         str(source),
         *map(str, extra_sources),
         "-o",
         str(library),
     ]
-    for include in [*includes, *include_paths(), npu / "include", cann / "include", sysconfig.get_path("include")]:
+    for include in [*includes, *torch_includes, npu / "include", cann / "include", sysconfig.get_path("include")]:
         command += ["-I", str(include)]
-    for directory in [*library_paths(), npu / "lib", cann / "lib64"]:
+    for directory in [*torch_libs, npu / "lib", cann / "lib64"]:
         command += ["-L", str(directory)]
     command += [
         "-ltorch",
@@ -146,8 +155,7 @@ def build_package_call(source, destination, source_root, *, cann_root=None, comp
 
 
 def build_adapter(output_dir, *, source_root=None):
-    import torch
-
+    abi = torch_abi()
     root = Path(source_root) if source_root else Path(__file__).resolve().parents[2]
     source = root / "csrc/aclnn_torch_adapter/adapter.cpp"
     if not source.is_file():
@@ -163,8 +171,8 @@ def build_adapter(output_dir, *, source_root=None):
             library=library.name,
             submission="torch_npu_task_queue",
             sha256=hashlib.sha256(library.read_bytes()).hexdigest(),
-            torch_version=torch.__version__,
-            torch_npu_version=torch_npu_version(),
+            torch_version=abi["torch"],
+            torch_npu_version=abi["torch_npu"],
             source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
             call_header_sha256=hashlib.sha256((source.parent / "call.h").read_bytes()).hexdigest(),
         )

@@ -170,6 +170,9 @@ def publish_bundled_vendors():
     vendors colliding.
     """
     global _published
+    # A CPU wheel build targets an explicit SoC and has no local device.
+    if "FLASHINFER_CPU_BUILD_CXX11_ABI" in os.environ:
+        return []
     if _published is not None:
         return _published
     _published = []

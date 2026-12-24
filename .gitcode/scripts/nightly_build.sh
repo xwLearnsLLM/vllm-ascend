@@ -7,7 +7,8 @@ case "$SOC:$(uname -m)" in
   *) echo "Unexpected build target: $SOC / $(uname -m)"; exit 2 ;;
 esac
 test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
-day=$(TZ=Asia/Shanghai date +%Y%m%d)
+# POSIX TZ offsets are west of UTC. Use Beijing time even without tzdata.
+day=$(TZ=UTC-8 date +%Y%m%d)
 git submodule update --init -- 3rdparty/catlass
 test -f 3rdparty/catlass/CMakeLists.txt
 export TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYTHONFAULTHANDLER=1
@@ -22,7 +23,8 @@ source /opt/fi-cann/cann/set_env.sh
 test "$(realpath "$ASCEND_HOME_PATH")" = "$(realpath /opt/fi-cann/cann)"
 echo "Nightly build $day $SOC $ASCEND_HOME_PATH"
 source .gitcode/scripts/setup_cann_env.sh
-python -B -m flashinfer.aot.wheels --soc "$SOC" --output-dir build/raw
+# Both pinned Torch CPU wheels use the C++11 ABI.
+FLASHINFER_CPU_BUILD_CXX11_ABI=1 python -B -m flashinfer.aot.wheels --soc "$SOC" --output-dir build/raw
 python -B .gitcode/scripts/nightly_wheel.py "$family" "$day"
 set -- dist/*.whl
 [[ $# == 1 && -f $1 && $1 == dist/flashinfer_ascend_${family}-*-py3-none-*_"$(uname -m)".whl ]]
