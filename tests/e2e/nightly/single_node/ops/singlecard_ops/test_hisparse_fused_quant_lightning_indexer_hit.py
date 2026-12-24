@@ -690,7 +690,9 @@ def pad_index_storage(tensor, padding, guard):
     values = tensor.view(torch.uint8) if is_fp8 else tensor
     block_elements = values[0].numel()
     backing = values.new_full((len(values) + 1, block_elements + padding), guard)
-    view = backing[1:, :block_elements].view(values.shape)
+    # A view of a single row can canonicalize its stride to the logical
+    # width. Set the page pitch explicitly even for BS1 with MTP0.
+    view = backing[1:].as_strided(values.shape, (block_elements + padding, *values.stride()[1:]))
     view.copy_(values)
     assert view.stride(0) == block_elements + padding
     assert view.storage_offset() == view.stride(0)
