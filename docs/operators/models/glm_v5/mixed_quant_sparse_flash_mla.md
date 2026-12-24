@@ -40,16 +40,16 @@ flashinfer.glm_v5.mixed_quant_sparse_flash_mla(
 
 ## 参数说明
 
-输入须位于同一张 NPU 上。除 `ori_kv`、`cmp_kv` 的首轴外，所有输入均须连续。`B` 为请求数，`T` 为全部请求的 Query token 总数。每个请求的 Query 长度 `S1` 由相邻偏移量之差给出。GLM 5.4 的短序列场景覆盖 `S1=1～20` 的每一个整数，也支持 `S1=1024、4096、8192` 的 Prefill。`S2` 为有效 KV 长度，受各自页表容量约束，最大为 `128*8192=1048576`。
+输入须位于同一张 NPU 上。除 `ori_kv`、`cmp_kv` 的首轴外，所有输入均须连续。`B` 为请求数，`T` 为全部请求的 Query token 总数。每个请求的 Query 长度 `S1` 由相邻偏移量之差给出。单请求支持 `S1=1～65536`，变长批次允许个别请求为空。`B=1～20`、`S1=1～20` 和 Prefill `S1=1024、4096、8192` 是模型性能采样点，不是接口上限。更大的批次和更长的请求按同一规则执行，实际规模受可用显存和 INT32 行号范围约束。`S2` 为有效 KV 长度，受各自页表容量约束，最大为 `128*8192=1048576`。
 
 | 参数 | 类型、形状及约束 |
 | --- | --- |
-| `query` | BF16，TND `[T,64,576]`，`1 ≤ B ≤ 50`，`1 ≤ T ≤ B*8192`。RoPE 已由调用方编码。 |
+| `query` | BF16，TND `[T,64,576]`，`B` 和 `T` 均为正数且小于 `2**31`。RoPE 已由调用方编码。 |
 | `ori_kv`、`cmp_kv` | 各自的分页缓存 `[P,128,1,656]`，`1 ≤ P < 2**25`，`uint8` 或保留相同原始字节的 `float8_e4m3fn` 视图。 |
 | `ori_block_table`、`cmp_block_table` | INT32 `[B,W]`，`1 ≤ W ≤ 8192`。两路页数和页表宽度可以不同。 |
 | `cmp_sparse_indices` | INT32 `[T,2048]` 或 `[T,1,2048]`，每行是请求内的逻辑 token 下标。 |
 | `ori_lengths`、`cmp_lengths` | INT32 `[B]`，各路有效 KV 长度在对应的 `[0,128*W]` 内。 |
-| `cu_seqlens_q` | 可选 INT32 `[B+1]`，从 `0` 到 `T` 非递减，允许单个请求为空，任意相邻差不超过 8192。省略时各请求等长，`T=B*S1` 且 `1 ≤ S1 ≤ 8192`。 |
+| `cu_seqlens_q` | 可选 INT32 `[B+1]`，从 `0` 到 `T` 非递减，允许单个请求为空。省略时各请求等长，`T=B*S1`。 |
 | `return_softmax_lse` | 设为 `True` 时保存每行每个头的 log-sum-exp。 |
 | `softmax_scale` | QK 分数的缩放因子，须为可表示成 FP32 的有限数，默认 `1/24`。 |
 | `out` | 可选的 `(attention_out, softmax_lse)` 连续输出缓冲区，形状和类型见下表。 |
@@ -76,7 +76,9 @@ flashinfer.glm_v5.mixed_quant_sparse_flash_mla(
 
 [Runner](../../../../flashinfer/catlass_dsl/models/glm_v5/mixed_quant_sparse_flash_mla/runner.py) 通过 [索引解析核](../../../../flashinfer/catlass_dsl/models/glm_v5/mixed_quant_sparse_flash_mla/kernels.py) 读取实时长度、偏移与两路页表。第一个块固定为右对齐的 ORI 窗口，随后按原槽位处理 CMP。两路始终使用同一个 [Online 注意力主核](../../../../flashinfer/catlass_dsl/models/glm_v5/quant_sparse_flash_attention/kernels.py)，通过 `PreparedLaunch` 在同一 TorchNPU 流提交。设置 `FLASHINFER_NPU_JIT_DISABLE=1` 会拒绝该实现。
 
-每次处理至多 8192 行 Query，跨段时仍按整个请求的右端点计算因果掩码。设备端以 128 个槽为一块做 Online Softmax。设上一步的最大值、分母、分子为 `m, d, n`，当前块有效分数为 `x`：
+**分核**：支持 1～36 个 Cube 核的配置，无需传入核数。每次调用读取设备核数及可用的设备、当前流配额。索引解析核按 Vector 核数分配任务；注意力主核每个混合块使用 1 个 Cube 和 2 个 Vector，按实际任务数和可用核数取较小值。28/56、32/64 配置下，主核最多分别启动 28、32 个块。ACL Graph 在捕图时确定分核，调整配额后需重新捕图。
+
+**分段**：每次处理至多 8192 行 Query，单请求 65536 行分 8 段执行。变长时在设备端按全局行号二分查找 `cu_seqlens_q`，跨段仍按整个请求的右端点计算因果掩码。设备端以 128 个槽为一块做 Online Softmax。设上一步的最大值、分母、分子为 `m, d, n`，当前块有效分数为 `x`：
 
 ```text
 m_new = max(m, max(x))

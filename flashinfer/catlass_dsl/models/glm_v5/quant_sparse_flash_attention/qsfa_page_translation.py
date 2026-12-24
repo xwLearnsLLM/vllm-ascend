@@ -7,7 +7,6 @@ from .qsfa_launch import launch_args
 from .qsfa_phys64 import (
     NPU_ARCH,
     VL,
-    _cube_cores,
     _signal_pipe,
     _vector_layout,
     _vector_tensor,
@@ -60,6 +59,24 @@ def _translate_tile(
         tla.local_mem_bar(tla.params.MemType.VEC_STORE, tla.params.MemType.VEC_LOAD)
 
 
+@tla.jit
+def _request_index(cu, query, batch, span):
+    # Use global token positions, even when this launch starts mid-request.
+    seq = tla.as_numeric(0)
+    if span > 0:
+        seq = query // span
+    else:
+        # Find the first end strictly greater than query, skipping empty requests.
+        hi = batch - 1
+        while seq < hi:
+            mid = seq + (hi - seq) // 2
+            if cu[mid + 1] <= query:
+                seq = mid + 1
+            else:
+                hi = mid
+    return seq
+
+
 @tla.kernel
 def qsfa_translate_paged_topk(
     indices: tla.Tensor,
@@ -88,13 +105,7 @@ def qsfa_translate_paged_topk(
         last_seq = tla.as_numeric(-1)
         for task in tla.range(tla.arch.block_idx(), rows, tla.arch.block_num()):
             query = first + task
-            seq = tla.as_numeric(0)
-            if q_span > 0:
-                seq = query // q_span
-            else:
-                for b in tla.range(1, batch):
-                    if query >= cu[b]:
-                        seq = b
+            seq = _request_index(cu, query, batch, q_span)
             visible = lengths[seq]
             if tla.const_expr(causal):
                 end = (seq + 1) * q_span if q_span > 0 else cu[seq + 1]
@@ -104,7 +115,10 @@ def qsfa_translate_paged_topk(
             layout = _vector_layout(TOPK, 1)
             if seq != last_seq:
                 lay = _vector_layout(width, 1)
-                tla.copy(tla.make_tensor(table, lay), tla.make_tensor(block_table.ptr + seq * width, lay))
+                tla.copy(
+                    tla.make_tensor(table, lay),
+                    tla.make_tensor(block_table.ptr + seq.to(tla.Int64) * width.to(tla.Int64), lay),
+                )
                 last_seq = seq
             tla.copy(tla.make_tensor(logical, layout), tla.make_tensor(indices.ptr + task * TOPK, layout))
             _signal_pipe(m2v)
@@ -119,7 +133,7 @@ def qsfa_translate_paged_topk(
             _signal_pipe(s2v)
 
 
-def resolve(indices, table, cu, lengths, q_span, pages, causal, first=0, topk=None):
+def resolve(indices, table, cu, lengths, q_span, pages, causal, first=0, topk=None, *, vector_cores):
     rows = indices.shape[0]
     out = indices.new_empty((rows, TOPK + TRAILER))
     tensors = (indices, table, cu, lengths, topk if topk is not None else lengths, out)
@@ -128,5 +142,5 @@ def resolve(indices, table, cu, lengths, q_span, pages, causal, first=0, topk=No
     executor, args = launch_args(
         _cache, key, qsfa_translate_paged_topk, tensors, scalars, (causal, topk is not None), NPU_ARCH
     )
-    executor(*args, block_num=min(rows, 2 * _cube_cores(indices.device)))
+    executor(*args, block_num=min(rows, vector_cores))
     return out

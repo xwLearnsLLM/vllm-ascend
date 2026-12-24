@@ -21,7 +21,7 @@ from flashinfer.runtime import (
 )
 from tests.operators.conftest import check_public_case, public_cases
 
-from ._paged_kv import pitched_pool
+from ._paged_kv import check_long_partition, pitched_pool
 
 # Keep the reviewed support contract independent of the implementation declaration.
 OP = "glm_v5.quant_sparse_flash_attention"
@@ -96,12 +96,13 @@ def test_glm_v5_public_namespace():
     assert not hasattr(flashinfer.attention, "quant_sparse_flash_attention")
 
 
-def test_qsfa_registry(monkeypatch):
+@pytest.mark.parametrize("cores", (1, 28, 32, 36))
+def test_qsfa_registry(monkeypatch, cores):
     monkeypatch.setenv("FLASHINFER_NPU_JIT_DISABLE", "0")
     monkeypatch.setenv("FLASHINFER_NPU_TUNING_DB", "")
-    selected = dispatch(SMOKE_SIGNATURE, HardwareSignature("Ascend950", 32), backend="catlass_dsl")
+    selected = dispatch(SMOKE_SIGNATURE, HardwareSignature("Ascend950", cores), backend="catlass_dsl")
     assert selected.kernel_id == KERNEL_ID and selected.backend == Backend.CATLASS_DSL
-    assert dispatch(SMOKE_SIGNATURE, HardwareSignature("Ascend950", 32), backend="auto").kernel_id == KERNEL_ID
+    assert dispatch(SMOKE_SIGNATURE, HardwareSignature("Ascend950", cores), backend="auto").kernel_id == KERNEL_ID
     registry = get_global_registry()
     descriptor = registry.get(selected.kernel_id)
     assert descriptor.capability.to_dict() == EXPECTED_CAPABILITY.to_dict()
@@ -113,11 +114,11 @@ def test_qsfa_registry(monkeypatch):
         in descriptor.graph_replay.validation_tests
     )
     with pytest.raises(DispatchError):
-        dispatch(SMOKE_SIGNATURE, HardwareSignature("Ascend910C", 32), backend="catlass_dsl")
+        dispatch(SMOKE_SIGNATURE, HardwareSignature("Ascend910C", cores), backend="catlass_dsl")
 
     monkeypatch.setenv("FLASHINFER_NPU_JIT_DISABLE", "1")
     with pytest.raises(DispatchError, match="FLASHINFER_NPU_JIT_DISABLE"):
-        dispatch(SMOKE_SIGNATURE, HardwareSignature("Ascend950", 32), backend="catlass_dsl")
+        dispatch(SMOKE_SIGNATURE, HardwareSignature("Ascend950", cores), backend="catlass_dsl")
 
 
 def test_qsfa_fake_tensor():
@@ -147,6 +148,43 @@ def test_qsfa_fake_tensor():
             f(q, torch.empty((3, 128, 1, 1312), dtype=kv.dtype)[..., ::2], ids, table, lengths)
         with pytest.raises(ValueError, match="contiguous"):
             f(q.transpose(0, 1).contiguous().transpose(0, 1), kv, ids, table, lengths)
+        # Single-request 64K shape inference must not allocate the actual 9+ GB buffers.
+        long_q = q.new_empty((65536, 64, 576))
+        long_ids = ids.new_empty((65536, 2048))
+        assert f(long_q, kv, long_ids, table[:1], lengths[:1])[0].shape == (65536, 64, 512)
+
+
+@pytest.mark.real_compile
+@pytest.mark.requires_soc("Ascend950")
+def test_long_query_large_batch(device_runtime):
+    torch, _ = device_runtime
+    check_long_partition(torch, flashinfer.glm_v5.quant_sparse_flash_attention, csa=False)
+
+
+def test_sparse_attention_core_budgets():
+    from types import SimpleNamespace
+
+    from flashinfer.catlass_dsl.models.glm_v5._attention_cores import attention_cores
+
+    device = SimpleNamespace(index=0)
+    props = SimpleNamespace(cube_core_num=36, vector_core_num=72)
+    npu = SimpleNamespace(get_device_properties=lambda _: props)
+    assert attention_cores(npu, device) == (36, 72)
+    npu.current_stream = lambda _: 1
+    limits = {}
+    npu.get_stream_limit = lambda _: limits
+    for count in range(1, 37):
+        limits.update(cube_core_num=count, vector_core_num=2 * count)
+        assert attention_cores(npu, device) == (count, 2 * count)
+    # Device and stream budgets are independent. Mixed blocks need two AIVs.
+    npu.get_device_limit = lambda _: {"cube_core_num": 32, "vector_core_num": 64}
+    assert attention_cores(npu, device) == (32, 64)
+    limits.update(cube_core_num=32, vector_core_num=56)
+    assert attention_cores(npu, device) == (28, 56)
+    props.cube_core_num = 28
+    props.vector_core_num = 56
+    limits.update(cube_core_num=32, vector_core_num=64)
+    assert attention_cores(npu, device) == (28, 56)
 
 
 @pytest.mark.parametrize("configuration", public_cases(OP, backend=BACKEND))

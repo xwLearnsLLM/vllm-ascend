@@ -54,17 +54,17 @@ def infer(arguments, _layouts):
         if _dtype(kv) not in KV_DTYPES:
             raise ValueError(f"{name} must contain packed FP8/BF16/FP32 bytes (uint8 or float8_e4m3fn view)")
     for name, table in (("ori_block_table", ori_table), ("cmp_block_table", cmp_table)):
-        if table.ndim != 2 or not 1 <= table.shape[0] <= 50 or not 1 <= table.shape[1] <= 8192:
-            raise ValueError(f"{name} must be [B,W] with 1 <= B <= 50 and 1 <= W <= 8192")
+        if table.ndim != 2 or table.shape[0] < 1 or not 1 <= table.shape[1] <= 8192:
+            raise ValueError(f"{name} must be [B,W] with B >= 1 and 1 <= W <= 8192")
 
     tokens = query.shape[0]
     batch = ori_table.shape[0]
     offsets = arguments.get("cu_seqlens_q")
-    if cmp_table.shape[0] != batch or not 0 < tokens <= batch * 8192:
-        raise ValueError("both page tables must share B and 1 <= T <= B*8192")
+    if cmp_table.shape[0] != batch or not 0 < tokens < 2**31 or batch >= 2**31:
+        raise ValueError("both page tables must share B; B and T must be positive int32 values")
     if offsets is None:
         if tokens % batch:
-            raise ValueError("both page tables must share B and equal query lengths require T=B*S1, 1 <= S1 <= 8192")
+            raise ValueError("both page tables must share B and equal query lengths require T=B*S1")
     elif tuple(offsets.shape) != (batch + 1,) or _dtype(offsets) != "int32" or not offsets.is_contiguous():
         raise ValueError("cu_seqlens_q must be contiguous int32 [B+1]")
     elif offsets.device != query.device:

@@ -9,7 +9,6 @@ import builtins
 from dataclasses import dataclass
 
 import torch
-import torch_npu
 from catlass import tla
 
 from flashinfer.catlass_dsl.models.glm_v5._paged_kv import gather_pages
@@ -472,18 +471,6 @@ def _single_query_insert_nz(dst, src, rows, dst_rows, src_rows, cols):
 
 NPU_ARCH = "--npu-arch 3510"
 _DUMMY_CACHE = {}
-_DEV_PROP = {}
-
-
-def _cube_cores(device):
-    key = str(device)
-    cores = _DEV_PROP.get(key)
-    if cores is None:
-        cores = int(torch_npu.npu.get_device_properties(device).cube_core_num)
-        if cores < 1:
-            raise RuntimeError("NPU device reports no available Cube cores")
-        _DEV_PROP[key] = cores
-    return cores
 
 
 def _dummy(device, dtype):

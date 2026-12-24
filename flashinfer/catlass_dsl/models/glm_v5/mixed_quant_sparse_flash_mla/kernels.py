@@ -6,7 +6,7 @@ from catlass import tla
 
 from ..quant_sparse_flash_attention import qsfa_phys64 as base
 from ..quant_sparse_flash_attention.qsfa_launch import launch_args
-from ..quant_sparse_flash_attention.qsfa_page_translation import TRAILER, _translate_tile
+from ..quant_sparse_flash_attention.qsfa_page_translation import TRAILER, _request_index, _translate_tile
 
 _cache = {}
 
@@ -46,13 +46,7 @@ def resolve_model(
         previous = tla.as_numeric(-1)
         for row in tla.range(tla.arch.block_idx(), rows, tla.arch.block_num()):
             logical = first + row
-            sequence = tla.as_numeric(0)
-            if span > 0:
-                sequence = logical // span
-            else:
-                for request in tla.range(1, batch):
-                    if logical >= cu[request]:
-                        sequence = request
+            sequence = _request_index(cu, logical, batch, span)
             end = (sequence + 1) * span if span > 0 else cu[sequence + 1]
             rel = logical + 1 - end
             olen = base._clamp_row_count(ov[sequence], ow * 128)
@@ -65,9 +59,15 @@ def resolve_model(
             page = (start // 1024) * 8
             page = page if page <= ow - kept else ow - kept
             window_end = oend - page * 128
-            tla.copy(base._vector_tensor(otu, kept, 1), base._vector_tensor(ot.ptr + sequence * ow + page, kept, 1))
+            tla.copy(
+                base._vector_tensor(otu, kept, 1),
+                base._vector_tensor(ot.ptr + sequence.to(tla.Int64) * ow.to(tla.Int64) + page, kept, 1),
+            )
             if sequence != previous:
-                tla.copy(base._vector_tensor(ctu, cw, 1), base._vector_tensor(ct.ptr + sequence * cw, cw, 1))
+                tla.copy(
+                    base._vector_tensor(ctu, cw, 1),
+                    base._vector_tensor(ct.ptr + sequence.to(tla.Int64) * cw.to(tla.Int64), cw, 1),
+                )
                 previous = sequence
             tla.copy(base._vector_tensor(ids + 128, slots, 1), base._vector_tensor(idx.ptr + row * 2048, slots, 1))
             base._signal_pipe(read)
@@ -107,7 +107,7 @@ def resolve_model(
             base._signal_pipe(free)
 
 
-def resolve(ot, ct, idx, ol, cl, cu, first, span, opages, cpages):
+def resolve(ot, ct, idx, ol, cl, cu, first, span, opages, cpages, *, vector_cores):
     rows = idx.shape[0]
     slots = min(2048, ct.shape[1] * 128)
     desc = torch.empty((rows, slots + 128 + TRAILER), dtype=torch.int32, device=idx.device)
@@ -115,5 +115,5 @@ def resolve(ot, ct, idx, ol, cl, cu, first, span, opages, cpages):
     launch, args = launch_args(
         _cache, (), resolve_model, (ot, ct, idx, desc, ol, cl, cu), tuple(map(tla.Int32, values)), (), base.NPU_ARCH
     )
-    launch(*args, block_num=min(rows, 2 * base._cube_cores(idx.device)))
+    launch(*args, block_num=min(rows, vector_cores))
     return desc

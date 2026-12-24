@@ -1,6 +1,7 @@
 """Adapt the public QSFA contract to the single-pool CATLASS DSL kernels."""
 
 from flashinfer import config
+from flashinfer.catlass_dsl.models.glm_v5._attention_cores import attention_cores
 from flashinfer.runtime.targets import canonical_soc_model
 
 
@@ -47,6 +48,7 @@ class Runner:
         with torch.npu.device(query.device):
             offsets, span = query_partition(cu_seqlens_q, kv_lengths, query.shape[0])
             pool = base_kv(kv).view(torch.uint8)
+            cube_cores, vector_cores = attention_cores(torch.npu, query.device)
             for start in range(0, len(query), CHUNK_ROWS):
                 part = slice(start, start + CHUNK_ROWS)
                 desc = resolve(
@@ -59,9 +61,19 @@ class Runner:
                     sparse_mode == 3,
                     start,
                     topk_lengths,
+                    vector_cores=vector_cores,
                 )
                 stats = softmax_lse[0, part] if return_softmax_lse else None
-                attend(query[part], pool, desc, attention_out[part], stats, softmax_scale, sinks=sinks)
+                attend(
+                    query[part],
+                    pool,
+                    desc,
+                    attention_out[part],
+                    stats,
+                    softmax_scale,
+                    cube_cores=cube_cores,
+                    sinks=sinks,
+                )
             if return_softmax_lse and sinks is not None:
                 if span:
                     offsets = model_offsets(batch, span, query.device)

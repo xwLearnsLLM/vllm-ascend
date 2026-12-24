@@ -21,7 +21,7 @@ from flashinfer.runtime import (
 )
 from tests.operators.conftest import check_public_case, public_cases
 
-from ._paged_kv import pitched_pool
+from ._paged_kv import check_long_partition, pitched_pool
 
 # Keep the reviewed support contract independent of the implementation declaration.
 OP = "glm_v5.mixed_quant_sparse_flash_mla"
@@ -127,12 +127,13 @@ def test_same_named_qsmla_schemas_coexist():
         assert all(x is y for x, y in zip(supplied, outputs))
 
 
-def test_registered_and_scoped_to_ascend950(monkeypatch):
+@pytest.mark.parametrize("cores", (1, 28, 32, 36))
+def test_registered_and_scoped_to_ascend950(monkeypatch, cores):
     monkeypatch.setenv("FLASHINFER_NPU_JIT_DISABLE", "0")
     monkeypatch.setenv("FLASHINFER_NPU_TUNING_DB", "")
-    selected = dispatch(SMOKE_SIGNATURE, HardwareSignature("Ascend950", 32), backend="catlass_dsl")
+    selected = dispatch(SMOKE_SIGNATURE, HardwareSignature("Ascend950", cores), backend="catlass_dsl")
     assert selected.kernel_id == KERNEL_ID and selected.backend == Backend.CATLASS_DSL
-    assert dispatch(SMOKE_SIGNATURE, HardwareSignature("Ascend950", 32), backend="auto").kernel_id == KERNEL_ID
+    assert dispatch(SMOKE_SIGNATURE, HardwareSignature("Ascend950", cores), backend="auto").kernel_id == KERNEL_ID
     registry = get_global_registry()
     descriptor = registry.get(selected.kernel_id)
     assert descriptor.capability.to_dict() == EXPECTED_CAPABILITY.to_dict()
@@ -143,10 +144,10 @@ def test_registered_and_scoped_to_ascend950(monkeypatch):
         in descriptor.graph_replay.validation_tests
     )
     with pytest.raises(DispatchError):
-        dispatch(SMOKE_SIGNATURE, HardwareSignature("Ascend910C", 32), backend="catlass_dsl")
+        dispatch(SMOKE_SIGNATURE, HardwareSignature("Ascend910C", cores), backend="catlass_dsl")
     monkeypatch.setenv("FLASHINFER_NPU_JIT_DISABLE", "1")
     with pytest.raises(DispatchError, match="FLASHINFER_NPU_JIT_DISABLE"):
-        dispatch(SMOKE_SIGNATURE, HardwareSignature("Ascend950", 32), backend="catlass_dsl")
+        dispatch(SMOKE_SIGNATURE, HardwareSignature("Ascend950", cores), backend="catlass_dsl")
 
 
 def test_fake_and_metadata_contract():
@@ -179,6 +180,11 @@ def test_fake_and_metadata_contract():
             f(q, pool, bad, table, table, ids, lengths, lengths)
         with pytest.raises(ValueError, match="contiguous"):
             f(q, pool, other_pool, table, table, ids, lengths, lengths[:1].expand_as(lengths))
+        # Single-request 64K shape inference must not allocate the actual 9+ GB buffers.
+        long_q = q.new_empty((65536, 64, 576))
+        long_ids = ids.new_empty((65536, 2048))
+        result = f(long_q, pool, other_pool, table[:1], table[:1], long_ids, lengths[:1], lengths[:1])
+        assert result[0].shape == (65536, 64, 512)
 
 
 def _check_precision(torch, inputs, outputs, *, lse, scale, cu=None):
@@ -193,6 +199,13 @@ def _check_precision(torch, inputs, outputs, *, lse, scale, cu=None):
         assert error.max().item() < limit, (fp64, error.max().item())
         torch.testing.assert_close(stats, stats_ref.double(), atol=cases.TOLERANCES[1][0], rtol=cases.TOLERANCES[1][1])
     assert torch.isfinite(y).all() and torch.isfinite(stats).all()
+
+
+@pytest.mark.real_compile
+@pytest.mark.requires_soc("Ascend950")
+def test_long_query_large_batch(device_runtime):
+    torch, _ = device_runtime
+    check_long_partition(torch, flashinfer.glm_v5.mixed_quant_sparse_flash_mla, csa=True)
 
 
 @pytest.mark.parametrize("configuration", public_cases(OP, backend=BACKEND))

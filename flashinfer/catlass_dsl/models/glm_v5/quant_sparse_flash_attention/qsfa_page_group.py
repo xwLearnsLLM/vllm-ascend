@@ -1,13 +1,12 @@
 # Adapted from aaaakai/QuantSparseFlashAttention@4de4acabfa10/operator/qsfa_page_group.py.
 """Batch four adjacent rows into each paged-index translation DMA."""
 
-import torch
 from catlass import tla
 
 from .qsfa_launch import launch_args
 from .qsfa_page_translation import SEG, TOPK, TRAILER, _translate_tile
 from .qsfa_page_translation import resolve as resolve_single
-from .qsfa_phys64 import NPU_ARCH, _cube_cores, _signal_pipe, _vector_layout, static_range
+from .qsfa_phys64 import NPU_ARCH, _signal_pipe, _vector_layout, static_range
 
 _GROUP = 4
 _cache = {}
@@ -44,7 +43,8 @@ def qsfa_translate_groups(
             if seq != last_seq:
                 table_layout = _vector_layout(width, 1)
                 tla.copy(
-                    tla.make_tensor(table, table_layout), tla.make_tensor(block_table.ptr + seq * width, table_layout)
+                    tla.make_tensor(table, table_layout),
+                    tla.make_tensor(block_table.ptr + seq.to(tla.Int64) * width.to(tla.Int64), table_layout),
                 )
                 last_seq = seq
             layout = _vector_layout(_GROUP * TOPK, 1)
@@ -63,10 +63,12 @@ def qsfa_translate_groups(
             _signal_pipe(s2v)
 
 
-def resolve(indices, table, cu, lengths, q_span, pages, causal, first=0, topk=None):
+def resolve(indices, table, cu, lengths, q_span, pages, causal, first=0, topk=None, *, vector_cores):
     rows = indices.shape[0]
     if topk is not None or q_span <= 0 or q_span % _GROUP or rows < 256:
-        return resolve_single(indices, table, cu, lengths, q_span, pages, causal, first, topk)
+        return resolve_single(
+            indices, table, cu, lengths, q_span, pages, causal, first, topk, vector_cores=vector_cores
+        )
     out = indices.new_empty((rows, TOPK + TRAILER))
     scalars = tuple(map(tla.Int32, (rows, q_span, table.shape[1], pages, first)))
     executor, args = launch_args(
@@ -78,7 +80,5 @@ def resolve(indices, table, cu, lengths, q_span, pages, causal, first=0, topk=No
         (causal,),
         NPU_ARCH,
     )
-    props = torch.npu.get_device_properties(indices.device)
-    vector_cores = getattr(props, 'vector_core_num', 2 * _cube_cores(indices.device))
-    executor(*args, block_num=min(rows // _GROUP, int(vector_cores)))
+    executor(*args, block_num=min(rows // _GROUP, vector_cores))
     return out

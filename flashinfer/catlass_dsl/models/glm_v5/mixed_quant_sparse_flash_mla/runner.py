@@ -1,6 +1,7 @@
 """Dispatch the GLM window and sparse banks on the current NPU stream."""
 
 from flashinfer import config
+from flashinfer.catlass_dsl.models.glm_v5._attention_cores import attention_cores
 from flashinfer.runtime.targets import canonical_soc_model
 
 
@@ -58,11 +59,16 @@ class Runner:
             q, ot, ct, idx, ol, cl = (
                 t if torch_npu.get_npu_format(t) in (0, 2) else torch_npu.npu_format_cast(t, 2) for t in inputs
             )
-            cu, span = query_partition(cu_seqlens_q, ol, len(q), max_span=8192)
+            cu, span = query_partition(cu_seqlens_q, ol, len(q))
             ori = base_kv(ori_kv).view(torch.uint8)
             cmp = base_kv(cmp_kv).view(torch.uint8)
+            cube_cores, vector_cores = attention_cores(torch.npu, query.device)
             for start in range(0, len(q), CHUNK_ROWS):
                 part = slice(start, start + CHUNK_ROWS)
-                desc = resolve(ot, ct, idx[part], ol, cl, cu, start, span, len(ori), len(cmp))
+                desc = resolve(
+                    ot, ct, idx[part], ol, cl, cu, start, span, len(ori), len(cmp), vector_cores=vector_cores
+                )
                 stats = softmax_lse[0, part] if return_softmax_lse else None
-                attend(q[part], ori, desc, attention_out[part], stats, softmax_scale, history=cmp)
+                attend(
+                    q[part], ori, desc, attention_out[part], stats, softmax_scale, cube_cores=cube_cores, history=cmp
+                )

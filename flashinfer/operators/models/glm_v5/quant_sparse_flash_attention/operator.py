@@ -42,6 +42,8 @@ def infer(arguments, layouts):
     if table.ndim != 2 or table.shape[0] < 1 or not 1 <= table.shape[1] <= 8192 or _dtype(table) != "int32":
         raise ValueError("block_table must be int32 [B,W] with 1 <= W <= 8192")
     tokens, batch = q.shape[0], table.shape[0]
+    if max(tokens, batch) >= 2**31:
+        raise ValueError("B and T must fit in int32")
     if tuple(indices.shape) not in ((tokens, 2048), (tokens, 1, 2048)) or _dtype(indices) != "int32":
         raise ValueError("sparse_indices must be int32 [T,2048] or [T,1,2048]")
     if tuple(lengths.shape) != (batch,) or _dtype(lengths) != "int32":

@@ -73,7 +73,7 @@ def online_attention_kernel(
             base._signal_pipe(sync.bc_v2m)
 
 
-def attend(q, ori, desc, out, stats, scale, *, history=None, sinks=None):
+def attend(q, ori, desc, out, stats, scale, *, cube_cores, history=None, sinks=None):
     """Write directly into the public outputs. Scalar pitches stay dynamic across launches."""
     device = q.device
     cmp = history if history is not None else base._dummy(device, torch.uint8)
@@ -89,4 +89,4 @@ def attend(q, ori, desc, out, stats, scale, *, history=None, sinks=None):
         tla.Int64(cmp.stride(0)),
     )
     launch, args = launch_args(_cache, options, online_attention_kernel, tensors, scalars, options, base.NPU_ARCH)
-    launch(*args, block_num=min(len(q), base._cube_cores(device)))
+    launch(*args, block_num=min(len(q), cube_cores))
