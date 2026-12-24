@@ -55,6 +55,7 @@ enum Field {
   FirstRow,
   RowLimit,
   RefillPlan,
+  QueryPlan,
   StateIndex
 };
 

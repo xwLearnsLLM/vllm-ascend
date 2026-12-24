@@ -45,7 +45,8 @@ extern "C" __global__ __aicore__ void hisparse_resolve_plan(
   params[SwapHost] = reinterpret_cast<uintptr_t>(swap_host);
   params[SwapDevice] = reinterpret_cast<uintptr_t>(swap_device);
   params[SwapCounts] = reinterpret_cast<uintptr_t>(swap_counts);
-  params[RefillPlan] = t.overlap ? reinterpret_cast<uintptr_t>(refillPlan) : 0;
+  params[RefillPlan] = t.planMode == 1 ? reinterpret_cast<uintptr_t>(refillPlan) : 0;
+  params[QueryPlan] = t.planMode == 2 ? reinterpret_cast<uintptr_t>(refillPlan) : 0;
   params[Stats] = reinterpret_cast<uintptr_t>(stats);
   params[Rows] = t.rows;
   params[NumStates] = t.numStates;
@@ -73,11 +74,16 @@ extern "C" __global__ __aicore__ void hisparse_resolve_plan(
     for (int base = 0; base < work; base += blocks) {
       plan_team::run(pipe, params, storage, base + AscendC::GetBlockIdx());
     }
-    if (t.overlap) {
+    if (t.planMode == 1) {
       // Peers own token intervals, but cutoff ties can place their results
       // in the same 32-column group. Publish the bitmap after every writer.
       AscendC::SyncAll<true>();
       asc_vf_call<plan_team::publish_refill_bitmap>(dim3(kThreads), params, int(AscendC::GetBlockIdx()), blocks);
+    } else if (t.planMode == 2) {
+      // All token partitions and all inactive rows are complete before in-place packing.
+      AscendC::SyncAll<true>();
+      asc_vf_call<plan_team::publish_copy_plan>(dim3(kThreads), params, (LocalWords)storage.GetPhyAddr(),
+                                                int(AscendC::GetBlockIdx()), blocks);
     }
   }
 }

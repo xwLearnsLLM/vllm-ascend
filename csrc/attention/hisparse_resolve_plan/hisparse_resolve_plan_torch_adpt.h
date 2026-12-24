@@ -36,8 +36,9 @@ inline void resolve_plan(const at::Tensor& logical, const at::Tensor& starts, co
   if (refill_plan) {
     check(*refill_plan, at::kInt);
     TORCH_CHECK(refill_plan->dim() == 2 && refill_plan->size(0) == logical.size(0) &&
-                    refill_plan->size(1) == logical.size(1) + 8 && host_rows <= INT32_MAX - 1,
-                "Expected one packed C8 refill plan per query with signed Host indices");
+                    (refill_plan->size(1) == 2 || refill_plan->size(1) == logical.size(1) + 8) &&
+                    host_rows <= INT32_MAX - 1,
+                "Expected [T, 2] CopySFA counts or a packed C8 refill plan");
   }
   // A single unused word selects the legacy Gather path.
   const auto plan = refill_plan ? *refill_plan : at::empty({1}, logical.options());
@@ -56,6 +57,11 @@ inline void resolve_plan(const at::Tensor& logical, const at::Tensor& starts, co
                   attention_block_stride <= INT32_MAX &&
                   (hot_rows / page - 1) * attention_block_stride + page - 1 <= INT32_MAX,
               "HiSparse resolve plan requires int32-addressable attention rows");
+  // Copy mode uses -2 - row as a temporary miss tag. Reserve -1 for padding.
+  if (refill_plan && refill_plan->size(1) == 2) {
+    TORCH_CHECK((hot_rows / page - 1) * attention_block_stride + page - 1 < INT32_MAX,
+                "CopySFA packed row IDs must be less than INT32_MAX");
+  }
   TORCH_CHECK(physical.sizes() == logical.sizes() && attention.sizes() == logical.sizes() &&
                   swap_host.sizes() == logical.sizes() && swap_device.sizes() == logical.sizes() &&
                   swap_counts.dim() == 1 && swap_counts.size(0) == logical.size(0) && stats.dim() == 1 &&

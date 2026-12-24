@@ -1844,3 +1844,120 @@ def test_hisparse_resolve_residency_coop_multigroup_matches_reference(group_coun
     torch.testing.assert_close(tags.cpu(), exp_tags)
     torch.testing.assert_close(lru.cpu(), exp_lru)
     torch.testing.assert_close(stats.cpu(), exp_stats)
+
+
+@_a5_only
+@pytest.mark.e2e_coverage(
+    arch="", feature="", parallel="", deploy="", hardware="A5", quantization="", graph_mode="eager"
+)
+@pytest.mark.parametrize("heads,union,team", [(32, 0, 2), (32, 300, 4), (64, 1024, 2), (32, 1025, 4), (64, 2051, 2)])
+def test_resolve_plan_copy_sfa_shared_mtp_misses(heads, union, team):
+    """One real resolve, four independent C8 layers, one graph-padding row."""
+    ns = torch.ops._C_ascend
+    topk, capacity, pitch, rows = 2048, 8192, 576, 5
+    nblocks = 1 + capacity // 128
+    host_rows = nblocks * 128
+    f8 = torch.float8_e4m3fn
+
+    def npu(x):
+        return torch.as_tensor(x, dtype=torch.int32, device="npu")
+
+    # All queries hit the initial Hot prefix. Shared cold rows must be counted
+    # on every referencing query, but only appear once in the swap chunks.
+    logical = torch.full((rows, topk), -1, dtype=torch.int32)
+    expected = torch.zeros(rows, 2, dtype=torch.int32)
+    for row in range(4):
+        common = union // 5
+        cold = list(range(topk, topk + common)) + list(range(topk + common + row, topk + union, 4))
+        valid = topk - 31 if row == 3 else topk
+        logical[row, :valid] = torch.tensor(list(range(valid - len(cold))) + cold)
+        expected[row] = torch.tensor([len(cold), valid])
+    cached = torch.full((1, capacity), -1, dtype=torch.int32)
+    cached[0, :topk] = torch.arange(topk)
+    tags = torch.where(cached < 0, -1, cached + 128)
+    lru = torch.arange(capacity, dtype=torch.int16).view(1, -1).npu()
+    pages = npu(torch.arange(1, nblocks).view(1, -1))
+    physical, indices, src, dst = [torch.empty_like(logical, device="npu") for _ in range(4)]
+    counts = npu([-1] * rows)
+    query_plan = torch.empty(rows, 2, device="npu", dtype=torch.int32)
+    summary = torch.empty(team * (16 + 2 * (capacity // 32)), device="npu", dtype=torch.int32)
+    ns.hisparse_resolve_plan(
+        npu(logical),
+        npu([0, 4]),
+        npu([0]),
+        pages,
+        torch.zeros_like(pages),
+        pages,
+        npu([4]),
+        None,
+        None,
+        npu([0, 0, 0, 0, -1]),
+        npu(tags),
+        npu(cached),
+        lru,
+        physical,
+        indices,
+        src,
+        dst,
+        counts,
+        torch.zeros(2, dtype=torch.int64, device="npu"),
+        host_rows,
+        nblocks * 128,
+        pitch,
+        1,
+        summary,
+        team,
+        query_plan,
+    )
+    torch.testing.assert_close(query_plan.cpu(), expected)
+    assert counts.cpu().tolist() == [min(union, topk), max(0, union - topk), 0, 0, 0]
+    host_ids = src.cpu().flatten()[:union].long()
+    targets = dst.cpu().flatten()[:union].long()
+    assert host_ids.sort().values.tolist() == list(range(128 + topk, 128 + topk + union))
+    assert len(targets.unique()) == union
+    slot = physical.cpu()
+    packed = torch.where(slot < 0, -1, slot // 128 * pitch + slot % 128)
+    for i, (misses, valid) in enumerate(expected.tolist()):
+        assert (indices[i, valid:].cpu() == -1).all()
+        got = indices[i, :valid].cpu()
+        torch.testing.assert_close(got[:misses], packed[i, valid - misses : valid])
+        torch.testing.assert_close(got[misses:], packed[i, : valid - misses])
+
+    host = allocate_mapped_host((host_rows, 1, C8_ROW_BYTES), torch.int8)
+    registration = host._hisparse_registration
+    try:
+        mapped = ns.hisparse_mapped_host_view(host.view(f8), registration.address_of(host))
+        rng = torch.Generator().manual_seed(27000)
+        q = torch.randn((rows, heads, 576), generator=rng).bfloat16()
+        nope, rope = q.npu().split([512, 64], dim=-1)
+        scale = 576**-0.5
+        for layer in range(4):
+            # Exactly representable FP8 values, scale 1/8, different KV for each layer.
+            v = torch.randint(-8, 9, (host_rows, 512), generator=rng).float()
+            r = torch.randn((host_rows, 64), generator=rng).bfloat16()
+            payload = torch.cat(
+                [v.to(f8).view(torch.int8), r.view(torch.int8), torch.full((host_rows, 4), 0.125).view(torch.int8)], 1
+            )
+            host[:, 0].copy_(payload)
+            expected_kv = torch.full((nblocks, pitch, C8_ROW_BYTES), -91, dtype=torch.int8)
+            expected_kv[1 : 1 + topk // 128, :128] = payload[128 : 128 + topk].view(-1, 128, C8_ROW_BYTES)
+            hbm = expected_kv.npu()
+            expected_kv[targets // 128, targets % 128] = payload[host_ids]
+            out = (
+                ns.hisparse_fused_scatter_copy_quant_sparse_flash_attention(
+                    nope, rope, hbm[:, :128].view(f8), mapped, indices, query_plan, src, dst, counts, scale
+                )
+                .cpu()
+                .float()
+            )
+            assert torch.equal(hbm.cpu(), expected_kv), (layer, heads, union)
+            ref = torch.zeros_like(out)
+            for row in range(4):
+                ids = logical[row, : expected[row, 1]].long() + 128
+                values = v[ids] * 0.125
+                keys = torch.cat([values, r[ids].float()], 1)
+                ref[row] = ((q[row].float() @ keys.T) * scale).softmax(-1) @ values
+            torch.testing.assert_close(out, ref, atol=0.002, rtol=0.02)
+    finally:
+        torch.npu.synchronize()
+        registration.close()

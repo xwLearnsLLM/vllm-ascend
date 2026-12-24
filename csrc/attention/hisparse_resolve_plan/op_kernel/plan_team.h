@@ -1302,7 +1302,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void commit_refills(Params 
                                    : ((tie >> (col & 31)) & 1U ? aboveCount + tieRank : aboveRank);
         const int packed = value < 0 ? -1 : (value >> 7) * blockStride + (value & 127);
         asc_stcg(physical + col, value);
-        asc_stcg(attention + dest, packed);
+        asc_stcg(attention + dest, params[QueryPlan] && route != -1 && packed >= 0 ? -2 - packed : packed);
         if (hasPlan) {
           asc_stcg(plan + dest, value < 0 ? -1 : route);
           if (value >= 0 && route != -1) {
@@ -1319,9 +1319,11 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void commit_refills(Params 
         const int i = row * kTopK + col;
         int value = scratch[i];
         int route = -1;
+        bool miss = false;
         if (value < -1) {
           const int taggedId = -2 - value;
           const int assignment = tokenOwner[taggedId & SlotMask];
+          miss = params[QueryPlan] && assignment < 0;
           const int j = missOffset - 1 - assignment;
           const int slot = assignment < 0 ? victims[j] : snapshot[assignment] & SlotMask;
           value = local_physical_row(scratch + HotPages, slot, 0);
@@ -1347,7 +1349,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void commit_refills(Params 
                                    : ((tie >> (col & 31)) & 1U ? aboveCount + tieRank : aboveRank);
         const int packed = value < 0 ? -1 : (value >> 7) * blockStride + (value & 127);
         asc_stcg(physical + col, value);
-        asc_stcg(attention + dest, packed);
+        asc_stcg(attention + dest, miss && packed >= 0 ? -2 - packed : packed);
         if (hasPlan) {
           asc_stcg(plan + dest, value < 0 ? -1 : route);
           if (value >= 0 && route != -1) {
@@ -1410,6 +1412,46 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void publish_refill_bitmap(
       word |= asc_shfl_down(word, 2 * kRefillMaskWords, 32);
       word |= asc_shfl_down(word, kRefillMaskWords, 32);
       if (tid < kRefillTailWords) asc_stcg(out + tid, tid < kRefillMaskWords ? int32_t(word) : int32_t{0});
+    }
+  }
+}
+
+// Publish [miss_count, valid_count] per query, independently of the deduplicated
+// swap chunks. A shared miss belongs to every referencing query, including readers.
+// Only the packed Attention view is reordered. Core's physical rows retain TopK order.
+__simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void publish_copy_plan(
+    Params params, LocalWords scratch, int block, int blocks) {
+  constexpr int width = kTopK / kThreads;
+  static_assert(kTopK % kThreads == 0 && kTopK < 65536);
+  const int tid = threadIdx.x;
+  for (int row = block; row < int(params[Rows]); row += blocks) {
+    GlobalRows indices = (GlobalRows)params[AttentionIndices] + row * params[AttentionStride];
+    GlobalRows counts = (GlobalRows)params[QueryPlan] + 2 * row;
+    int values[width];
+    int local = 0;
+#pragma unroll
+    for (int i = 0; i < width; ++i) {
+      const int v = asc_ldcg(indices + tid * width + i);
+      values[i] = v;
+      local += (v < -1 ? 65536 : 0) + (v != -1);
+    }
+    // The scan also ensures all loads finish before any in-place scatter.
+    int total = 0;
+    int prefix = exclusive_scan(scratch, local, tid, total);
+    const int misses = total >> 16, valid = total & 65535;
+    if (tid == 0) {
+      asc_stcg(counts, misses);
+      asc_stcg(counts + 1, valid);
+    }
+    if (!misses) continue;  // Resolve already placed padding last.
+#pragma unroll
+    for (int i = 0; i < width; ++i) {
+      const int v = values[i];
+      if (v == -1) continue;
+      const int earlierMisses = prefix >> 16;
+      const int dest = v < -1 ? earlierMisses : misses + (prefix & 65535) - earlierMisses;
+      asc_stcg(indices + dest, v < -1 ? -2 - v : v);
+      prefix += v < -1 ? 65537 : 1;
     }
   }
 }

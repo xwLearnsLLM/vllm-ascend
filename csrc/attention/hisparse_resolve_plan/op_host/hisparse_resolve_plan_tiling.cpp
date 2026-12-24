@@ -123,9 +123,10 @@ ge::graphStatus TileHisparseResolvePlan(gert::TilingContext* context) {
   HisparseResolvePlanTilingData data;
   const auto* plan = context->GetOutputShape(RefillPlan);
   const bool overlap = matrix(plan, rows, kTopK + 8);
-  OP_CHECK_IF(!overlap && (!plan || plan->GetOriginShape().GetShapeSize() != 1),
-              OP_LOGE(name, "Expected a packed C8 plan or one unused word."), return ge::GRAPH_FAILED);
-  data.set_overlap(overlap);
+  const bool copy = matrix(plan, rows, 2);
+  OP_CHECK_IF(!overlap && !copy && (!plan || plan->GetOriginShape().GetShapeSize() != 1),
+              OP_LOGE(name, "Expected signed C8 routes, CopySFA counts or one unused word."), return ge::GRAPH_FAILED);
+  data.set_planMode(copy ? 2 : overlap ? 1 : 0);
   data.set_rows(rows);
   data.set_numStates(states);
   data.set_sourceCols(source->GetOriginShape().GetDim(1));

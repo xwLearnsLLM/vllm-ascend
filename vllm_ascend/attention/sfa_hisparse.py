@@ -22,6 +22,7 @@ from vllm.v1.hisparse.runtime import HiSparsePrefillStagingPlan
 from vllm.v1.hisparse.runtime import build_hisparse_prefill_staging_plan as build_core_prefill_plan
 from vllm.v1.worker.workspace import current_workspace_manager
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.context_parallel.common_cp import get_cp_max_num_reqs
 from vllm_ascend.attention.sfa_v1 import (
     AscendSFAImpl,
@@ -229,6 +230,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
     """Keep HiSparse residency decisions on device, with an SFA layout bridge."""
 
     _use_resolve_plan = False
+    _copy_sfa_mode = "off"
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -286,6 +288,16 @@ class AscendHiSparseImpl(AscendSFAImpl):
             and self.num_heads <= 64
             and get_current_hardware_profile().supports(HardwareCapability.HISPARSE_C8_OVERLAP)
         )
+        self._copy_sfa_mode = get_ascend_config().hisparse_copy_sfa
+        if self._copy_sfa_mode != "off":
+            if not (
+                eligible
+                and self.c8_cache_dtype == torch.float8_e4m3fn
+                and self.num_heads in (32, 64)
+                and getattr(runtime.index_group, "_uses_resolve_plan", False)
+            ):
+                raise ValueError("HiSparse CopySFA requires Ascend 950 FP8 ResolvePlan and 32 or 64 local heads")
+            logger.info_once("[HiSparse] CopySFA decode mode=%s", self._copy_sfa_mode, scope="process")
         if not eligible:
             AscendHiSparseCacheHandle.disable_group(self.hisparse_cache)
         elif (
@@ -824,6 +836,22 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 cache.runtime.cache_ops.plan_inputs = (
                     None if metadata.num_prefills else (metadata.query_start_loc, metadata.seq_lens, cache.slot_mapping)
                 )
+            copy_mode = self._copy_sfa_mode if not metadata.num_prefills else "off"
+            if copy_mode != "off":
+                if overlap is None:
+                    raise RuntimeError("HiSparse CopySFA requires an active mapped C8 index group")
+                if cache.runtime.is_group_leader or copy_mode == "all":
+                    output = overlap.copy_sfa(
+                        decode_query,
+                        decode_rope,
+                        physical_cache,
+                        self.scale,
+                        request_ids,
+                        logical[:num_decode],
+                        valid_rows,
+                        prefetch_followers=copy_mode == "leader",
+                    )
+                    return self._pad_sparse_output(output, ql_nope)
             lengths = None
             if self.enable_sparse_sfa_c8:
                 query_lengths, key_length = cache.runtime.cache_ops.attention_lengths
@@ -852,7 +880,8 @@ class AscendHiSparseImpl(AscendSFAImpl):
                     block_size=metadata.block_size,
                     num_valid_rows=valid_rows,
                 )
-                if overlap is not None:
+                # In leader mode Core has waited for this layer's Gather. Use plain C8 SFA.
+                if overlap is not None and copy_mode == "off":
                     overlap_inputs = overlap.all_hit_inputs(num_decode)
             output = self._attention_physical(
                 decode_query,
@@ -899,6 +928,10 @@ class AscendHiSparseImpl(AscendSFAImpl):
         if not outputs:
             return torch.zeros_like(ql_nope)
         result = torch.cat(outputs, dim=0) if len(outputs) > 1 else outputs[0]
+        return self._pad_sparse_output(result, ql_nope)
+
+    @staticmethod
+    def _pad_sparse_output(result, ql_nope):
         if result.shape[0] < ql_nope.shape[0]:
             result = torch.cat((result, torch.zeros_like(ql_nope[result.shape[0] :])), dim=0)
         return result

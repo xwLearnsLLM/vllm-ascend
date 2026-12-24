@@ -94,6 +94,41 @@ class AscendHiSparseCacheHandle:
         assert host is not None
         return plan[:rows], host
 
+    def copy_sfa(self, query, rope, kv, scale, request_ids, logical, valid_rows, *, prefetch_followers):
+        """One Resolve per group. Each layer consumes its own mapped Host and HBM caches."""
+        runtime = self.cache.runtime
+        group = runtime.index_group
+        shared = group.shared_topk
+        rows = query.shape[0]
+        # _step_rows advances Core's speculative step. Never call it twice on the leader.
+        section = runtime._step_rows(rows)
+        if runtime.is_group_leader:
+            indices, plan, host = self.resolve_residency(
+                request_ids,
+                logical,
+                runtime.hot.block_size,
+                valid_rows,
+                prefetch_followers=prefetch_followers and bool(group.followers),
+                copy_sfa_rows=section,
+            )
+        else:
+            # Followers execute on the leader's compute stream. No staged Gather or event.
+            indices = shared.physical_topk_indices[section]
+            plan = group.leader.cache_ops.workspace.first_refs[: 2 * rows].view(rows, 2)
+            host = runtime.cache_ops.overlap_host_cache
+        return torch.ops._C_ascend.hisparse_fused_scatter_copy_quant_sparse_flash_attention(
+            query,
+            rope,
+            kv,
+            host,
+            indices,
+            plan,
+            shared.swap_host_physical_rows[section],
+            shared.swap_device_physical_rows[section],
+            shared.swap_counts[section],
+            scale,
+        )
+
     def resolve_residency(
         self,
         request_ids: torch.Tensor,
@@ -102,6 +137,7 @@ class AscendHiSparseCacheHandle:
         num_valid_rows: torch.Tensor,
         *,
         prefetch_followers: bool = False,
+        copy_sfa_rows: slice | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Resolve the leader and optionally emit a compact refill list for its followers."""
         cache = self.cache
@@ -112,10 +148,11 @@ class AscendHiSparseCacheHandle:
         assert host is not None
         rows, topk = logical_topk.shape
         group = runtime.index_group
-        shared_rows = runtime._step_rows(rows)
+        shared_rows = runtime._step_rows(rows) if copy_sfa_rows is None else copy_sfa_rows
         shared = group.shared_topk
         physical = shared.physical_topk_indices[shared_rows]
-        plan_width = topk + HOST_PLAN_BITMAP_WORDS
+        # CopySFA needs only [miss_count, valid_count] and the existing shared swap chunks.
+        plan_width = topk + HOST_PLAN_BITMAP_WORDS if copy_sfa_rows is None else 2
         plan = ops.workspace.first_refs[: rows * plan_width].view(rows, plan_width)
         host_block_table = get_host_block_table(cache)
         assert host_block_table is not None

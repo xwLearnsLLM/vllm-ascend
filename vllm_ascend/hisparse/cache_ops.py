@@ -265,7 +265,10 @@ class HiSparseNPUOps:
             _check_tensor(stats, "stats", device, (torch.int64,), shape=(2,))
         if overlap_plan is not None:
             _check_tensor(overlap_plan, "overlap_plan", device, (torch.int32,), ndim=2)
-            if topk > 2048 or topk % 8 or overlap_plan.shape != (rows, topk + HOST_PLAN_BITMAP_WORDS):
+            if overlap_plan.shape == (rows, 2):
+                if self.plan_inputs is None or topk != 2048 or swap_counts is None or attention_indices is None:
+                    raise ValueError("CopySFA requires HisparseResolvePlan, TopK 2048 and compact swap outputs")
+            elif topk > 2048 or topk % 8 or overlap_plan.shape != (rows, topk + HOST_PLAN_BITMAP_WORDS):
                 raise ValueError("HiSparse overlap requires aligned TopK <= 2048 and a TopK + 8 bitmap plan")
         if (
             len({tensor is not None for tensor in (swap_counts, swap_host_physical_rows, swap_device_physical_rows)})

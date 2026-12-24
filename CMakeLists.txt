@@ -290,6 +290,10 @@ if(EXISTS "${ASCEND_HOME_PATH}/include/hixl/hixl.h")
   endif()
 endif()
 
+if(SOC_VERSION MATCHES "ascend950")
+  add_subdirectory(csrc/attention/hisparse_fused_scatter_copy_quant_sparse_flash_attention)
+endif()
+
 if(SOC_VERSION MATCHES "ascend950|ascend960")
   install(TARGETS vllm_ascend_C DESTINATION ${VLLM_ASCEND_INSTALL_PATH})
 else()
