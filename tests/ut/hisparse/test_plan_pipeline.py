@@ -257,7 +257,8 @@ class TestPlanPipeline(unittest.TestCase):
             ops = cache.runtime.cache_ops.fused
             with self.pipe.layer(self.ctx, name, cache, self.metadata[name]) as plan:
                 if not impl.skip_topk:
-                    self._select_qlih(ops, cache, plan, dtype)
+                    heads = 8 if not hits else 64
+                    self._select_qlih(ops, cache, plan, dtype, heads)
                 self.assertEqual(plan.copy_is_first_fill.tolist(), [0])
                 ops.copy_sfa(plan, cache, torch.zeros(4, 8, 512), torch.zeros(4, 8, 64), 0.125)
         self.pipe.finish(failed=False)
@@ -274,6 +275,7 @@ class TestPlanPipeline(unittest.TestCase):
             self.assertEqual(hit[12].data_ptr(), fe[1].data_ptr())
             self.assertEqual(fe[-2], 317)
         self.assertEqual([fe[-1] for fe in commits], [4, 1])
+        self.assertEqual([hit[2].shape[1] for hit in hits], [8, 64])
         self.assertEqual(hits[0][9].data_ptr(), hits[1][9].data_ptr())
         self.assertEqual(hits[0][12].data_ptr(), hits[1][12].data_ptr())
         self.assertNotEqual(commits[0][7].data_ptr(), commits[1][7].data_ptr())
@@ -351,16 +353,16 @@ class TestPlanPipeline(unittest.TestCase):
         self.assertEqual(worker.epochs.tolist(), [2, 0, 0, 1, 0, 0, 0, 0, -1])
 
     @staticmethod
-    def _select_qlih(ops, cache, plan, dtype=torch.float8_e4m3fn):
+    def _select_qlih(ops, cache, plan, dtype=torch.float8_e4m3fn, heads=32):
         tokens = plan.num_decode_tokens
         return ops.lim_select(
             plan,
             cache,
-            torch.zeros(tokens, 32, 128, dtype=torch.uint8).view(dtype),
-            torch.zeros(tokens, 32, dtype=torch.bfloat16),
-            _make_c8_indexer(32, dtype),
+            torch.zeros(tokens, heads, 128, dtype=torch.uint8).view(dtype),
+            torch.zeros(tokens, heads, dtype=torch.bfloat16),
+            _make_c8_indexer(heads, dtype),
             SimpleNamespace(block_table=torch.zeros(plan.num_decodes, 16, dtype=torch.int32)),
-            torch.ones(tokens, 32),
+            torch.ones(tokens, heads),
         )
 
     def test_int8_split_selector_checks_bound_caches_and_dispatches_all_query_lengths(self):

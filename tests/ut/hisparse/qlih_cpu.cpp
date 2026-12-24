@@ -132,6 +132,29 @@ static void TestDemandSlots() {
   hot[0]++;
   prepare();
   assert(meta[2] == depth && meta[8] == 0);
+  // FULL graphs can replay with an unbound last request even when Q > 0.
+  states[1] = -1;
+  assert(hisparse_slots::Prepare(b, d));
+  assert(valid == 1 && ends[1] == 4 && ends[2] == 4);
+  for (int i = 1; i < rows; ++i) {
+    assert(meta[i * 6] == -1);
+    for (int j = 1; j < 6; ++j) assert(meta[i * 6 + j] == 0);
+  }
+  assert(!hisparse::demand::Commit(fe, 1));  // Stale copy count.
+  count[1] = 0;
+  assert(hisparse::demand::Commit(fe, 1));
+  states[1] = 0;
+  ids[4] = -1;
+  assert(hisparse_slots::Prepare(b, d) && valid == 1);
+  ids[4] = 1;
+  starts[3] = 6;
+  assert(!hisparse_slots::Prepare(b, d));
+  starts[3] = 5;
+  starts[0] = 1;
+  assert(!hisparse_slots::Prepare(b, d));
+  starts[0] = 0;
+  prepare();
+  assert(meta[8] == depth);  // Rebinding must clear the old request's tags.
   source[1] = source[0];
   assert(hisparse_slots::Prepare(b, d));
   assert(!hisparse_slots::PrepareRow(b, d, 0));

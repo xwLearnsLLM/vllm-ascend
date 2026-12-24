@@ -47,7 +47,7 @@ bool ReadShapes(gert::TilingContext *context, LihTilingData &data)
     const int64_t b = shape(INDEX_TABLE).GetDim(0), columns = shape(INDEX_TABLE).GetDim(1);
     const int64_t t = shape(QUERY).GetDim(0), h = shape(QUERY).GetDim(1), n = shape(KEY).GetDim(0);
     const int64_t depth = shape(EMPTY_SLOTS).GetDim(1), pitch = shape(SLOTS).GetDim(1);
-    if (b < 1 || b > INT32_MAX / 4 || t < 1 || t > 4 * b || (h != 32 && h != 64) ||
+    if (b < 1 || b > INT32_MAX / 4 || t < 1 || t > 4 * b || h < 1 || h > 64 ||
         columns < 1 || columns > (1 << 21) / BLOCK_SIZE || pitch < 128 || pitch > (1 << 21) ||
         pitch % 128 || n < 1 || n > INT32_MAX || depth < 128 || depth > PLAN_CAPACITY || depth % 128)
         return false;
@@ -71,9 +71,15 @@ bool ReadShapes(gert::TilingContext *context, LihTilingData &data)
     data.batchSize = static_cast<uint32_t>(b);
     data.totalQueryRows = static_cast<uint32_t>(t);
     data.sourceCapacity = static_cast<uint32_t>(s);
-    data.indexHeads = static_cast<uint32_t>(h);
+    // The two native Cube layouts are shared by both devices. Only smaller
+    // or uneven TP shards need an aligned, zero-weight suffix.
+    data.inputHeads = static_cast<uint32_t>(h);
+    data.indexHeads = h <= 32 ? 32U : 64U;
+    data.scaleBytes = quantTypes[1] == ge::DT_FLOAT ? 4U : 2U;
+    const uint64_t bytes = uint64_t(t) * data.indexHeads * (HEAD_DIM + 2U + data.scaleBytes);
+    data.packBytes = data.inputHeads == data.indexHeads ? 0 : ((bytes + 511U) & ~511ULL);
     data.maxBlockNumPerBatch = static_cast<uint32_t>(columns);
-    data.queryTileSize = h == 32 ? 4U : 2U;
+    data.queryTileSize = data.indexHeads == 32 ? 4U : 2U;
     data.depth = static_cast<uint32_t>(depth);
     data.slotPitch = static_cast<uint32_t>(pitch);
     return true;
@@ -89,7 +95,7 @@ bool ReadAttrs(gert::TilingContext *context, LihTilingData &data)
     constexpr int64_t maxStride = std::numeric_limits<uint32_t>::max();
     if (!key || !scale || !weight ||
         *key < BLOCK_SIZE * HEAD_DIM || *key > maxStride || *scale < BLOCK_SIZE || *scale > maxStride ||
-        *weight < data.indexHeads || *weight > maxStride)
+        *weight < data.inputHeads || *weight > maxStride)
         return false;
     data.keyStride = static_cast<uint32_t>(*key);
     data.scaleStride = static_cast<uint32_t>(*scale);
@@ -130,6 +136,7 @@ ge::graphStatus TileHit(gert::TilingContext *context)
     if (context->SetLocalMemorySize(UB_BYTES) != ge::GRAPH_SUCCESS)
         return ge::GRAPH_FAILED;
 #endif
+    workspace[0] += data->packBytes;
     return ge::GRAPH_SUCCESS;
 }
 

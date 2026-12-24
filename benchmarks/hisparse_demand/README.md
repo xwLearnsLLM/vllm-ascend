@@ -38,6 +38,34 @@ A higher target leaves less space for cached hits.
   The next LIH must wait for both its plan and the previous FE before reusing the shared score buffer.
   FE reuses its own group's empty ID buffer as scratch.
 
+## Check both devices
+
+The public operators, tensor shapes, eviction policy and tests are identical on both devices.
+The indexer accepts **1 to 64 local query heads** per TP rank, head dimension 128 and one to four queries per request (MTP0–3, including mixed batches).
+These are indexer heads. Copy-SFA has its own attention head constraints.
+A3 takes INT8 queries and keys with FP16 scales. A5 takes FP8 E4M3FN with FP32 scales.
+Both use BF16 weights. H32 and H64 read inputs directly. For other widths the operator packs each query, weight and scale row to H32 or H64 with zero suffixes before scoring.
+Packing uses private workspace and one internal barrier.
+
+Choose the target for the local device in a fresh checkout with CANN, PyTorch, torch_npu and pytest.
+Run the checks on an idle device. No vLLM installation is required.
+
+```bash
+# A3
+bash benchmarks/hisparse_demand/build.sh all ascend910_93
+# A5
+bash benchmarks/hisparse_demand/build.sh all ascend950
+
+# After building the local target
+bash benchmarks/hisparse_demand/run.sh check
+# Optional subset
+bash benchmarks/hisparse_demand/run.sh check --case 0 5 12
+```
+
+The matrix checks native TopK membership with rounding tolerance at the cutoff, sorted Miss prefixes,
+unique per-request copy plans, hit protection during overflow and the resulting free slot count.
+Graph cases replay partial, idle and full batches without reallocating buffers.
+
 ## Reproduce on an idle A5
 
 Use a dedicated checkout in a CANN environment with `torch_npu` and the CANN `cann_ops_transformer` QLIv2 API.

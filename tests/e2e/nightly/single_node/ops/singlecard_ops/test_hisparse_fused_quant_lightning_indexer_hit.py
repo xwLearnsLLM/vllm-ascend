@@ -1019,19 +1019,57 @@ def test_a5_qlih_split_slot_tag_boundaries(npu):
         assert int(outputs[-1][0]) == 0
 
 
-@pytest.mark.parametrize("length", [64000, 131200])
-def test_a3_demand_mixed_query_rows(npu, length):
-    """Check cold, reused and overflowing slots across both tile and 17-bit boundaries."""
-    if npu[1]:
-        pytest.skip("requires A3 INT8")
+# Index heads, queries per request, page-aligned extent, reserve, group size.
+# Include odd row counts, multiple waves of AIV work and both sides of 17 bits.
+DEMAND_CASES = [
+    (32, [1, 2, 3, 4], 64000, 1536, 4),
+    (32, [1, 2, 3, 4], 131200, 1536, 4),
+    (64, [4] * 6, 65536, 1536, 4),
+    (32, [4] * 15, 65536, 1536, 4),
+    (32, [1] * 32, 32768, 0, 1),
+    (64, [1, 4, 2, 3, 1], 16384, 512, 1),
+    (16, [3] * 5, 32768, 1536, 1),
+    (8, [2] * 2, 16384, 1024, 4),
+    (4, [1], 16384, 1536, 1),
+    (1, [4], 16384, 128, 4),
+    (24, [1, 2, 3, 4] * 4, 16384, 0, 1),
+    (48, [2] * 31 + [3], 16384, 1536, 4),
+    (7, [2, 3], 16384, 1536, 2),
+    (33, [3, 1, 4], 16384, 1536, 3),
+]
+
+
+def _demand_reference(case):
+    # CANN QLI accepts a subset of shard widths. Give the extra heads a real
+    # query but zero weight, independently of the kernel's byte packing.
+    q, w = case["query"], case["weights"]
+    extra = (32 if q.size(1) <= 32 else 64) - q.size(1)
+    if extra:
+        case = dict(
+            case,
+            query=torch.cat((q, q[:, :1].expand(-1, extra, -1)), dim=1),
+            weights=torch.cat((w, w.new_zeros((len(w), extra))), dim=1),
+        )
+    return native_topk(case).cpu()
+
+
+@pytest.mark.parametrize("heads,routes,length,reserve,group_size", DEMAND_CASES)
+def test_demand_query_rows(npu, heads, routes, length, reserve, group_size):
+    """Compare TopK, the copy plan and tags across cold, warm and full hot buffers."""
     device = npu[0]
-    routes = [1, 2, 3, 4]
-    b, h = len(routes), 5 * TOPK
-    case = build_device_case(npu, 32, routes, [-1] * b, length - BLOCK, cache_capacity=h)
+    b, h = len(routes), (1 + max(routes)) * TOPK
+    case = build_device_case(npu, heads, routes, [-1] * b, length - BLOCK, cache_capacity=h)
     case["weights"].abs_()
-    ref = native_topk(case)
-    q, qs, k, ks, w = _quantized_inputs(case)
     ends, lengths, _ = case["metadata"]
+    # Vary the visible tail without changing the resident last page.
+    case["actual_key"] = [length - (i * 17 % BLOCK) for i in range(b)]
+    lengths.copy_(ends.new_tensor(case["actual_key"]))
+    ref = _demand_reference(case)
+    q, qs, k, ks, w = _quantized_inputs(case)
+    w = pad_index_storage(w, 8, 4)
+    if heads in (8, 64):
+        k = pad_index_storage(k, 96, 0x7E if case["fp8"] else 127)
+        ks = pad_index_storage(ks, 9, 4)
     starts = torch.cat((ends.new_zeros(1), ends))
     owners = torch.arange(b, device=device, dtype=torch.int32)
     requests = ends.new_tensor([i for i, count in enumerate(routes) for _ in range(count)])
@@ -1087,7 +1125,7 @@ def test_a3_demand_mixed_query_rows(npu, length):
             scores,
             *out,
         )
-        ops.hisparse_evict_slots(meta, scores, *out[3:], tables[0], inverse, tags, empty, 1536, 4)
+        ops.hisparse_evict_slots(meta, scores, *out[3:], tables[0], inverse, tags, empty, reserve, group_size)
 
     for stage in ("cold", "reuse", "spill"):
         before = tags.cpu()
@@ -1118,7 +1156,8 @@ def test_a3_demand_mixed_query_rows(npu, length):
             for j in range(rows):
                 row = offset + j
                 assert len(src[row].unique()) == TOPK
-                assert (src[row] >= 0).all() and (src[row] < length - rows + j + 1).all()
+                visible = case["actual_key"][i] - rows + j + 1
+                assert (src[row] >= 0).all() and (src[row] < visible).all()
                 _assert_topk_members(case, ref, src[row], i, row, packed=False)
                 expected = selected[j][slots_before[j] == -2].sort().values
                 assert sizes[row, 0] == len(expected)
@@ -1128,4 +1167,42 @@ def test_a3_demand_mixed_query_rows(npu, length):
                 tags[i].copy_(torch.arange(h, dtype=torch.int32, device=device) + base)
             offset += rows
         if stage != "reuse":
-            assert ((tags.cpu() < 0).sum(1) >= 1536).all()
+            free = (tags.cpu() < 0).sum(1)
+            if stage == "spill":
+                assert (free == reserve).all()
+            else:
+                assert (free >= reserve).all()
+
+    if heads in (7, 32, 64) and b in (2, 5, 15):
+        _replay_demand(step, routes, owners, valid, active, meta, tags, out, ref, case)
+
+
+def _replay_demand(step, routes, owners, valid, ends, meta, tags, out, ref, case):
+    """Replay the same graph with a partial batch, an idle DP rank and a full batch."""
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        step()
+
+    bound = owners.clone()
+    for live in (len(routes) - 1, 0, len(routes)):
+        owners.copy_(bound)
+        owners[live:].fill_(-1)
+        before = tags[live:].cpu()
+        for tensor in out:
+            tensor.fill_(-313)
+        graph.replay()
+        torch.npu.synchronize()
+        assert valid.item() == live
+        end = sum(routes[:live])
+        assert (ends[live:].cpu() == end).all()
+        assert (meta[live:, 0].cpu() == -1).all() and (meta[live:, 1:].cpu() == 0).all()
+        assert torch.equal(tags[live:].cpu(), before)
+        src, dst, sizes, _, _, counts = out
+        assert (src[end:].cpu() == -1).all() and (dst[end:].cpu() == -1).all()
+        assert (sizes[end:].cpu() == 0).all() and (counts[live:].cpu() == 0).all()
+        offset = 0
+        for i, rows in enumerate(routes[:live]):
+            for row in range(offset, offset + rows):
+                _assert_topk_members(case, ref, src[row, 0].cpu(), i, row, packed=False)
+            offset += rows

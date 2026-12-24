@@ -52,7 +52,7 @@ inline void CopyRow(int32_t *dst, int64_t width, const Table &input, int64_t row
     std::fill(dst + input.width, dst + width, kNullBlock);
 }
 
-// A5 only. The native tags are Host physical rows, never logical token IDs.
+// The native tags are Host physical rows, never logical token IDs.
 // Only tags survive between steps. All scratch below is in current batch order.
 struct Demand {
     int depth;
@@ -75,7 +75,7 @@ inline bool PrepareRow(const Batch &b, const Demand &d, int64_t i)
     auto *meta = d.meta + i * 6;
     const int row = meta[0], length = meta[4];
     if (row < 0) return true;
-    if (row < 0 || row >= b.capacity || length <= 0 || length > d.pitch) return false;
+    if (row >= b.capacity || length <= 0 || length > d.pitch) return false;
     for (int64_t j = 0; j < b.rows; ++j) {
         if (j != i && row == d.meta[j * 6]) return false;
     }
@@ -137,6 +137,7 @@ inline bool Prepare(const Batch &b, const Demand &d)
 {
     const int64_t plane = b.capacity * b.width;
     const int32_t tokens = b.starts[b.rows];
+    if (b.starts[0] != 0 || tokens < 0 || tokens > b.tokenRows) return false;
     const int64_t budget = std::min(b.hot.width, kMaxHotPages);
     int32_t valid = 0;
     for (int64_t i = 0; i < b.rows; ++i) {
@@ -144,21 +145,18 @@ inline bool Prepare(const Batch &b, const Demand &d)
         if (begin < 0 || begin > b.starts[i + 1] || b.lengths[i] < 0) {
             return false;
         }
-        const bool active = begin < tokens;
-        const int64_t token = std::min<int64_t>(begin, b.tokenRows - 1);
-        const int32_t req = std::max(b.requestIds[token], 0);
-        if (req >= b.capacity || b.states[req] >= b.capacity) {
-            return false;
-        }
-        const int32_t state = b.states[req];
-        const bool bound = active && state >= 0;
+        const int32_t req = begin < tokens ? b.requestIds[begin] : -1;
+        if (req >= b.capacity) return false;
+        const int32_t state = req < 0 ? -1 : b.states[req];
+        if (state >= b.capacity) return false;
+        const bool bound = state >= 0;
         valid += bound;
         const int32_t row = std::max(state, 0);
         auto *source = b.tables + i * b.width;
         auto *resident = source + plane;
         auto *hot = resident + plane;
         const int64_t pages = (static_cast<int64_t>(b.lengths[i]) + kBlockSize - 1) / kBlockSize;
-        const int64_t limit = std::min(pages, b.resident.width);
+        const int64_t limit = bound ? std::min(pages, b.resident.width) : 0;
         const auto *src = b.resident.data + row * b.resident.stride;
         int32_t misses = 0;
         for (int64_t j = 0; j < limit; ++j) {
@@ -185,7 +183,8 @@ inline bool Prepare(const Batch &b, const Demand &d)
         meta[0] = bound ? row : -1;
         meta[1] = reset;  // Scratch until the row worker publishes capacity.
         meta[3] = bound ? b.starts[i + 1] - begin : 0;
-        meta[4] = b.lengths[i];
+        meta[4] = bound ? b.lengths[i] : 0;
+        if (!bound) meta[2] = meta[5] = 0;
         if (bound && (meta[3] < 1 || meta[3] > 4 || meta[3] > meta[4] || valid != i + 1)) return false;
         // Use the unpublished output for scratch so this task needs no heap.
         b.ends[i] = misses;

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include "lih_tiling.h"
+#include "lih_rows.h"
 #include "../../hisparse_fused_quant_lightning_indexer_hit/op_kernel/arch22/qlih_score.h"
 #include "../../hisparse_fused_quant_lightning_indexer_hit/op_kernel/qlih_arch22_plan.h"
 
@@ -265,18 +265,8 @@ __aicore__ inline void Run(TPipe &pipe, const LihTilingData &t, GM_ADDR weights,
 {
     const auto end = Ints(ends);
     const auto info = Ints(meta);
-    int active = Ints(valid).GetValue(0);
-    int last = 0;
-    bool ok = active >= 0 && uint32_t(active) <= t.batchSize;
-    for (int i = 0; ok && i < active; ++i) {
-        int e = end.GetValue(i);
-        int length = Ints(lengths).GetValue(i);
-        ok = e > last && e - last <= 4 && uint32_t(e) <= t.totalQueryRows && length >= e - last &&
-             uint32_t(length) <= t.sourceCapacity && uint32_t(length) <= t.slotPitch &&
-             length == info.GetValue(i * 6 + 4) && e - last == info.GetValue(i * 6 + 3);
-        last = e;
-    }
-    if (!ok) active = 0;
+    const auto rows = qlih::demand::ReadRows(t, valid, ends, lengths, meta);
+    const int active = rows.active;
     if (active) {
         QlihTilingData data{};
         data.usedCoreNum = t.usedCoreNum;
@@ -294,7 +284,7 @@ __aicore__ inline void Run(TPipe &pipe, const LihTilingData &t, GM_ADDR weights,
         LIMtpC8Preload<ScoreType> li;
         li.Init(query, key, weights, qs, ks, nullptr, nullptr, ends, lengths,
                 nullptr, nullptr, nullptr, nullptr, table, nullptr, src, dst, scores, nullptr,
-                workspace, &data, active, last, &pipe);
+                workspace, &data, active, rows.last, &pipe);
         li.Process();
     }
     if ASCEND_IS_AIV {

@@ -954,7 +954,11 @@ class AscendHiSparseFusedOps:
         if query_scale is None:
             raise ValueError("Ascend HiSparse fused LIM requires the indexer's query dequant scale")
         n_head = indexer.n_head
-        if n_head not in _LIM_QUERY_HEADS:
+        demand = getattr(self.qlih_fe, "demand", False) is True
+        if demand:
+            if not 1 <= n_head <= 64:
+                raise ValueError(f"Ascend HiSparse QLIH requires 1 to 64 index heads, got {n_head}")
+        elif n_head not in _LIM_QUERY_HEADS:
             raise ValueError(f"Ascend HiSparse fused LIM requires 32 or 64 index heads, got {n_head}")
         native = self._load_native()
         tokens, rows = plan.num_decode_tokens, plan.shared_rows
@@ -1023,7 +1027,7 @@ class AscendHiSparseFusedOps:
             miss_dst_slots=self.miss_dst[requests, 0],
             miss_counts=self.miss_counts[: plan.num_decodes],
         )
-        if getattr(self.qlih_fe, "demand", False) is True:
+        if demand:
             lim_args["source_table"] = plan.source_table
         else:
             lim_args.update(

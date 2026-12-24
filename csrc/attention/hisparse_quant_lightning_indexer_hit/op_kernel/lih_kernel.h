@@ -4,7 +4,7 @@
 #include "../../hisparse_fused_quant_lightning_indexer_hit/op_kernel/arch35/qli_v2_score_cube.h"
 #include "../../hisparse_fused_quant_lightning_indexer_hit/op_kernel/arch35/qli_v2_score_vector.h"
 #include "../../hisparse_fused_quant_lightning_indexer_hit/op_kernel/arch35/qli_v2_ld.h"
-#include "lih_tiling.h"
+#include "lih_rows.h"
 #include "lih_slots.h"
 #include "lih_allocate.h"
 
@@ -45,7 +45,7 @@ public:
     Inputs x;
     LihTilingData t;
 
-    __aicore__ inline void Run(AscendC::TPipe *pipe, int valid, GM_ADDR weights, GM_ADDR qScale,
+    __aicore__ inline void Run(AscendC::TPipe *pipe, QueryRows rows, GM_ADDR weights, GM_ADDR qScale,
         GM_ADDR query, GM_ADDR kScale, GM_ADDR key, GM_ADDR table, GM_ADDR scores, GM_ADDR ws)
     {
         aiv = g_coreType == AscendC::AIV;
@@ -54,15 +54,7 @@ public:
         tile = t.queryTileSize;
         pipe->InitBuffer(buffer, UB_BYTES);
         arena = buffer.Get<uint8_t>();
-        uint32_t maxQ = 0;
-        const uint32_t active = valid >= 0 && uint32_t(valid) <= t.batchSize ? valid : 0;
-        uint32_t last = 0;
-        for (uint32_t b = 0; b < active; ++b) {
-            uint32_t end = x.ends[b];
-            if (end <= last || end > t.totalQueryRows || end - last > SMALL_ROUTES) return;
-            if (end - last > maxQ) maxQ = end - last;
-            last = end;
-        }
+        const uint32_t active = rows.active, last = rows.last, maxQ = rows.maxQ;
         requestShards = active > 1U && maxQ > 1U;
         groups = SMALL_ROUTES / tile;
         pairEnabled = t.indexHeads == 32U && !requestShards;

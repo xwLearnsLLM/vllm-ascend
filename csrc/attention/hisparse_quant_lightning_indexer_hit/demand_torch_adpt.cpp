@@ -70,7 +70,8 @@ void hit(const Tensor& weights, const Tensor& qs, const Tensor& query, const Ten
          Tensor top_src, Tensor top_dst, Tensor top_counts, Tensor src, Tensor dst, Tensor counts) {
   const auto device = query.device();
   const int64_t b = table.size(0), t = query.size(0), h = query.size(1);
-  TORCH_CHECK(b > 0 && t > 0 && t <= b * 4 && (h == 32 || h == 64), "Expected H32/H64 and Q1-4");
+  TORCH_CHECK(b > 0 && b <= INT32_MAX / 4 && t > 0 && t <= b * 4 && h >= 1 && h <= 64,
+              "HiSparse QLIH expects 1-64 index heads and 1-4 queries per request");
 #ifdef VLLM_HISPARSE_QLIH_ARCH35
   constexpr auto qtype = at::ScalarType::Float8_e4m3fn, scale = at::kFloat;
 #else
