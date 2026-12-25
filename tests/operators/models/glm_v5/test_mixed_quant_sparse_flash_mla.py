@@ -21,7 +21,7 @@ from flashinfer.runtime import (
 )
 from tests.operators.conftest import check_public_case, public_cases
 
-from ._paged_kv import check_long_partition, pitched_pool
+from ._paged_kv import check_eager_dispatch, check_long_partition, pitched_pool
 
 # Keep the reviewed support contract independent of the implementation declaration.
 OP = "glm_v5.mixed_quant_sparse_flash_mla"
@@ -203,9 +203,9 @@ def _check_precision(torch, inputs, outputs, *, lse, scale, cu=None):
 
 @pytest.mark.real_compile
 @pytest.mark.requires_soc("Ascend950")
-def test_long_query_large_batch(device_runtime):
+def test_long_query_large_batch(device_runtime, monkeypatch):
     torch, _ = device_runtime
-    check_long_partition(torch, flashinfer.glm_v5.mixed_quant_sparse_flash_mla, csa=True)
+    check_long_partition(torch, flashinfer.glm_v5.mixed_quant_sparse_flash_mla, monkeypatch, csa=True)
 
 
 @pytest.mark.parametrize("configuration", public_cases(OP, backend=BACKEND))
@@ -347,7 +347,7 @@ def test_capture_replays_new_values(device_runtime, span, kv_length, lse, supply
 @pytest.mark.requires_soc("Ascend950")
 @pytest.mark.parametrize("pads", [(0, 0), (37, 128 * 656)], ids=["compact", "strided"])
 def test_npugraph_ex_reuses_capture(device_runtime, monkeypatch, pads):
-    """Checkpoint the graph pool after both the resolver and the attention kernel."""
+    """Checkpoint the graph pool after a single fused CSA launch."""
     from flashinfer.catlass_dsl._launcher import PreparedLaunch
 
     torch, _ = device_runtime
@@ -381,7 +381,7 @@ def test_npugraph_ex_reuses_capture(device_runtime, monkeypatch, pads):
         compiled = torch.compile(attention, backend="npugraph_ex", fullgraph=True, dynamic=False, options=options)
         assert torch.equal(compiled(*args), eager)
         captured = [(kernel, blocks) for capture, kernel, blocks in launches if capture]
-        assert warmed and captured == warmed
+        assert len(warmed) == 1 and captured == warmed
         launches.clear()
         args[0].neg_()
         args[4].copy_(args[4].flip((1,)))
@@ -389,6 +389,17 @@ def test_npugraph_ex_reuses_capture(device_runtime, monkeypatch, pads):
         assert not launches  # Replay must not enter the Python launcher again.
         assert torch.equal(replayed, attention(*args))
         assert not torch.equal(replayed, eager)
+
+
+@pytest.mark.real_compile
+@pytest.mark.requires_soc("Ascend950")
+def test_eager_dispatch_without_adapter(device_runtime, monkeypatch):
+    torch, _ = device_runtime
+    live = cases.device_inputs(torch, cases.make_inputs(torch, batch=2), "npu")
+    q, ori, _, table, _, indices, lengths, _ = live
+    # Warmup aliases both banks; the next call must take all eight live arguments.
+    warm = (q, ori, ori, table, table, indices, lengths, lengths)
+    check_eager_dispatch(device_runtime, flashinfer.glm_v5.mixed_quant_sparse_flash_mla, warm, live, monkeypatch)
 
 
 @pytest.mark.real_compile
@@ -490,6 +501,89 @@ def test_cmp_terminator_changes_on_replay(device_runtime):
             assert all(torch.equal(e, g) for e, g in zip(eager, outputs))
             _check_precision(torch, inputs, outputs, lse=True, scale=None)
             assert bool(outputs[0].count_nonzero()) == bool(count)
+
+
+@pytest.mark.real_compile
+@pytest.mark.requires_soc("Ascend950")
+def test_window_page_boundaries_with_dense_history(device_runtime):
+    """The CMP prefix never proves that a left-padded or cross-page ORI chunk is dense."""
+    torch, _ = device_runtime
+    lengths = [0, 1, 31, 32, 33, 96, 97, 127, 128, 129, 159, 160, 161, 223, 224, 225, 255, 256, 257]
+    inputs = cases.make_inputs(torch, batch=len(lengths), span=1, kv_length=2305)
+    _, _, _, ori_table, cmp_table, ids, ori_lengths, _ = inputs
+    ori_lengths.copy_(torch.tensor(lengths, dtype=torch.int32))
+    ori_table[:, :3] = torch.tensor([7, 2, 15], dtype=torch.int32)
+    ori_table[-2:, 1] = -1
+    ids.copy_(torch.arange(2048, dtype=torch.int32).expand_as(ids))
+    # Exercise an invalid physical page, a hole and a terminator after a full tile.
+    cmp_table[0, 1] = -1
+    ids[1, 128] = 2305
+    ids[2, 128] = -1
+    args = cases.device_inputs(torch, inputs, "npu")
+    outputs = flashinfer.glm_v5.mixed_quant_sparse_flash_mla(*args, return_softmax_lse=True)
+    _check_precision(torch, inputs, outputs, lse=True, scale=None)
+
+
+@pytest.mark.real_compile
+@pytest.mark.requires_soc("Ascend950")
+def test_cross_row_ori_and_history(device_runtime):
+    """Drain into a new ORI tile, including when the entire next history is empty."""
+    torch, _ = device_runtime
+    inputs = cases.make_inputs(torch, batch=1, span=193, kv_length=2305)
+    ids, ori_lengths = inputs[5:7]
+    ori_lengths.fill_(181)
+    counts = torch.tensor([0, 1, 129, 0, 2048, 128, 257])[torch.arange(len(ids)) % 7]
+    slots = torch.arange(2048, dtype=torch.int32)
+    ids.copy_(torch.where(slots < counts[:, None], slots, -1))
+    ids[4::7, 127] = 2305  # invalid but not a terminator
+    args = cases.device_inputs(torch, inputs, "npu")
+    outputs = flashinfer.glm_v5.mixed_quant_sparse_flash_mla(*args, return_softmax_lse=True)
+    _check_precision(torch, inputs, outputs, lse=True, scale=None)
+
+
+@pytest.mark.real_compile
+@pytest.mark.requires_soc("Ascend950")
+def test_warm_launch_rebinds_both_kv_pitches(device_runtime, monkeypatch):
+    """Both KV pitches, scalar scale and CMP slot count can change after warmup."""
+    from flashinfer.catlass_dsl.models.glm_v5.quant_sparse_flash_attention import qsfa_launch
+
+    torch, _ = device_runtime
+    op = flashinfer.glm_v5.mixed_quant_sparse_flash_mla
+
+    def pitched(inputs, a, b):
+        q, ori, cmp, *rest = cases.device_inputs(torch, inputs, "npu")
+        return (q, pitched_pool(ori, a), pitched_pool(cmp, b), *rest)
+
+    first = pitched(cases.make_inputs(torch, batch=1, span=6, kv_length=257), 37, 53)
+    warm = op(*first, softmax_scale=0.03125, return_softmax_lse=True)
+    inputs = cases.make_inputs(torch, batch=3, span=2, kv_length=2305)
+    second = pitched(inputs, 103, 128 * 656)
+
+    def unexpected(_):
+        pytest.fail("a new pitch must not rebuild the dynamic ABI")
+
+    monkeypatch.setattr(qsfa_launch, "bind_tensor", unexpected)
+    actual = op(*second, softmax_scale=0.0625, return_softmax_lse=True)
+    assert warm[0].data_ptr() != actual[0].data_ptr()
+    _check_precision(torch, inputs, actual, lse=True, scale=0.0625)
+
+
+@pytest.mark.real_compile
+@pytest.mark.requires_soc("Ascend950")
+def test_fused_window_and_history_different_widths(device_runtime):
+    """The largest CMP table must not overwrite the short ORI table or the stop position."""
+    torch, _ = device_runtime
+    inputs = list(cases.make_inputs(torch, batch=3, span=17, kv_length=1048576))
+    inputs[3] = inputs[3][:, :2].contiguous()
+    inputs[6] = torch.tensor([13, 193, 256], dtype=torch.int32)
+    ids = inputs[5]
+    ids[:, 0] = 1048400
+    ids[:, 1] = -1
+    ids[:, 2] = 33  # The first -1 must end CMP even when the next slot is valid.
+    cu = torch.tensor([0, 1, 1, 51], dtype=torch.int32)
+    args = cases.device_inputs(torch, inputs, "npu")
+    actual = flashinfer.glm_v5.mixed_quant_sparse_flash_mla(*args, cu_seqlens_q=cu.npu(), return_softmax_lse=True)
+    _check_precision(torch, inputs, actual, lse=True, scale=None, cu=cu)
 
 
 # ---------------------------------------------------------------------------

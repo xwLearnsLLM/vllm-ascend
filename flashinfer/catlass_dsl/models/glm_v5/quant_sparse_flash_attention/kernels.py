@@ -1,4 +1,4 @@
-"""One device pipeline for GLM QSFA and CSA. Inputs are already masked physical rows."""
+"""QSFA: logical sparse indices to attention outputs in one mixed launch."""
 
 import torch
 from catlass import tla
@@ -7,86 +7,61 @@ from flashinfer.catlass_dsl.models.glm_v5._paged_kv import with_page_stride
 
 from . import qsfa_phys64 as base
 from .qsfa_launch import launch_args
-from .qsfa_page_translation import TRAILER
-from .qsfa_online_pipeline import _online_tiles, _pipeline_buffers
+from .qsfa_online_pipeline import online_attention
+from .qsfa_page_translation import CONTROL_WORDS, TOPK, PagedRows
 
-# Keep descriptors below 69 MiB and all query offsets inside a signed 32-bit launch.
-CHUNK_ROWS = 8192
 _cache = {}
+_SCALARS = (tla.Float32,) + (tla.Int32,) * 5 + (tla.Int64,)
 
 
 @tla.kernel
 def online_attention_kernel(
     q: tla.Tensor,
-    ori: tla.Tensor,
-    cmp: tla.Tensor,
+    kv: tla.Tensor,
     indices: tla.Tensor,
+    table: tla.Tensor,
+    lengths: tla.Tensor,
+    cu: tla.Tensor,
+    topk: tla.Tensor,
     sinks: tla.Tensor,
     out: tla.Tensor,
     lse: tla.Tensor,
+    control: tla.Tensor,
     scale: tla.Float32,
     rows: tla.Int32,
+    batch: tla.Int32,
+    span: tla.Int32,
     width: tla.Int32,
-    ori_pitch: tla.Int64,
-    cmp_pitch: tla.Int64,
-    csa: tla.Constexpr[bool],
+    num_pages: tla.Int32,
+    pitch: tla.Int64,
+    causal: tla.Constexpr[bool],
+    has_topk: tla.Constexpr[bool],
     has_sinks: tla.Constexpr[bool],
     want_lse: tla.Constexpr[bool],
 ):
-    ori = with_page_stride(ori, ori_pitch)
-    cmp = with_page_stride(cmp, cmp_pitch)
-    sync, bufs, resolved, weights, q_l1, free = _pipeline_buffers()
-    for task in tla.range(tla.arch.block_idx(), rows, tla.arch.block_num()):
-        # Both Cube and Vector read the live trip count; holes inside a tile never move.
-        tiles = indices[(task + 1) * width - TRAILER]
-        active = tiles * base.KV_BLOCK
-        prefix = base._mode2_query_prefix(bufs, base.KV_SLOTS - 1, False)
-        base._mode2_fetch_query(sync, q_l1, prefix, q, task)
-        base._mode2_install_query(sync, bufs, prefix)
-        with tla.vector():
-            src = tla.recast_ptr(indices.ptr + task * width, dtype=tla.UInt32)
-            tla.copy(base._vector_tensor(resolved, active, 1), base._vector_tensor(src, active, 1))
-            base._signal_pipe(sync.phy_m2v)
-            base._signal_pipe(sync.phy_vs)
-        _online_tiles(
-            sync,
-            bufs,
-            q_l1,
-            cmp if tla.const_expr(csa) else ori,
-            resolved,
-            weights,
-            out,
-            lse,
-            sinks,
-            scale,
-            task,
-            tiles,
-            free,
-            has_sinks,
-            want_lse,
-            ori,
-            csa,
-        )
-        with tla.cube():
-            tla.set_flag(sync.q_l0a_free)
-        with tla.vector():
-            base._signal_pipe(sync.bc_v2m)
-
-
-def attend(q, ori, desc, out, stats, scale, *, cube_cores, history=None, sinks=None):
-    """Write directly into the public outputs. Scalar pitches stay dynamic across launches."""
-    device = q.device
-    cmp = history if history is not None else base._dummy(device, torch.uint8)
-    sink = sinks if sinks is not None else base._dummy(device, torch.float32)
-    lse = stats if stats is not None else base._dummy(device, torch.float32)
-    tensors = (q, ori, cmp, desc, sink, out, lse)
-    options = (history is not None, sinks is not None, stats is not None)
-    scalars = (
-        tla.Float32(scale),
-        tla.Int32(len(q)),
-        tla.Int32(desc.shape[1]),
-        tla.Int64(ori.stride(0)),
-        tla.Int64(cmp.stride(0)),
+    kv = with_page_stride(kv, pitch)
+    pages = PagedRows(indices, table, lengths, cu, batch, span, width, num_pages, TOPK, topk=topk)
+    online_attention(
+        q, kv, kv, pages, control, sinks, out, lse, scale, rows, False, causal, has_topk, has_sinks, want_lse
     )
-    launch, args = launch_args(_cache, options, online_attention_kernel, tensors, scalars, options, base.NPU_ARCH)
+
+
+def attend(q, kv, indices, table, lengths, cu, span, topk, sinks, out, stats, scale, *, causal, cube_cores):
+    if len(q) == 0:
+        return
+    sink = sinks if sinks is not None else base._dummy(q.device, torch.float32)
+    lse = stats if stats is not None else sink
+    control = indices.new_empty((len(q), CONTROL_WORDS))
+    tensors = (q, kv, indices, table, lengths, cu, topk if topk is not None else lengths, sink, out, lse, control)
+    scalars = (scale, len(q), len(table), span, table.shape[1], len(kv), kv.stride(0))
+    options = (causal, topk is not None, sinks is not None, stats is not None)
+    launch, args = launch_args(
+        _cache,
+        online_attention_kernel,
+        tensors,
+        scalars,
+        options,
+        base.NPU_ARCH,
+        scalar_types=_SCALARS,
+    )
     launch(*args, block_num=min(len(q), cube_cores))

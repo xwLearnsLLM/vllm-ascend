@@ -3,6 +3,7 @@
 from math import isfinite
 
 from flashinfer.operators import Invocation, OperatorDefinition, OutputSpec
+from flashinfer.operators.models.glm_v5._attention_dispatch import SparseAttention
 from flashinfer.operators.models.glm_v5._kv_layout import has_contiguous_pages
 from flashinfer.runtime import InferenceSpec, QuantSpec
 
@@ -93,7 +94,7 @@ def infer(arguments, layouts):
     )
 
 
-OPERATOR = OperatorDefinition(
+_CONTRACT = OperatorDefinition(
     name="quant_sparse_flash_attention",
     domain="glm_v5",
     model="glm_v5",
@@ -107,3 +108,30 @@ OPERATOR = OperatorDefinition(
     infer=infer,
     description="TND BF16 MLA with paged per-token FP8 KV and inline FP32 scales on Ascend950.",
 )
+
+_dispatch = SparseAttention(_CONTRACT)
+
+
+def quant_sparse_flash_attention(
+    query,
+    kv,
+    sparse_indices,
+    block_table,
+    kv_lengths,
+    *,
+    cu_seqlens_q=None,
+    topk_lengths=None,
+    sinks=None,
+    softmax_scale=DEFAULT_SCALE,
+    sparse_mode=3,
+    return_softmax_lse=False,
+    out=None,
+    backend=None,
+    kernel_id=None,
+):
+    tensors = (query, kv, sparse_indices, block_table, kv_lengths, cu_seqlens_q, topk_lengths, sinks)
+    attrs = dict(softmax_scale=softmax_scale, sparse_mode=sparse_mode, return_softmax_lse=return_softmax_lse)
+    return _dispatch(tensors, attrs, out, backend, kernel_id)
+
+
+OPERATOR = _dispatch.definition(quant_sparse_flash_attention)

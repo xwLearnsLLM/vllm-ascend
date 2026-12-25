@@ -6,10 +6,6 @@ from itertools import pairwise
 import torch
 
 
-def model_offsets(batch, span, device):
-    return torch.arange(0, (batch + 1) * span, span, device=device, dtype=torch.int32)
-
-
 def query_partition(cu, lengths, rows):
     if cu is None:
         # The resolver derives uniform boundaries from shape. The unused cu binding aliases lengths.

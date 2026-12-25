@@ -1,4 +1,4 @@
-"""Adapt the public QSFA contract to the single-pool CATLASS DSL kernels."""
+"""Adapt the public QSFA contract to one CATLASS DSL mixed kernel."""
 
 from flashinfer import config
 from flashinfer.catlass_dsl.models.glm_v5._attention_cores import attention_cores
@@ -35,46 +35,30 @@ class Runner:
         try:
             from flashinfer.catlass_dsl.models.glm_v5._paged_kv import base_kv
 
-            from .kernels import CHUNK_ROWS, attend
-            from .qsfa_page_group import resolve
-            from .qsfa_empty_lse import mask_empty_spans
-            from .qsfa_uniform_partition import model_offsets, query_partition
+            from .kernels import attend
+            from .qsfa_uniform_partition import query_partition
         except ModuleNotFoundError as error:
             if error.name != "catlass":
                 raise
             raise RuntimeError("Install the catlass-dsl extra to run quant_sparse_flash_attention") from error
 
-        batch = block_table.shape[0]
         with torch.npu.device(query.device):
             offsets, span = query_partition(cu_seqlens_q, kv_lengths, query.shape[0])
-            pool = base_kv(kv).view(torch.uint8)
-            cube_cores, vector_cores = attention_cores(torch.npu, query.device)
-            for start in range(0, len(query), CHUNK_ROWS):
-                part = slice(start, start + CHUNK_ROWS)
-                desc = resolve(
-                    sparse_indices[part],
-                    block_table,
-                    offsets,
-                    kv_lengths,
-                    span,
-                    pool.shape[0],
-                    sparse_mode == 3,
-                    start,
-                    topk_lengths,
-                    vector_cores=vector_cores,
-                )
-                stats = softmax_lse[0, part] if return_softmax_lse else None
-                attend(
-                    query[part],
-                    pool,
-                    desc,
-                    attention_out[part],
-                    stats,
-                    softmax_scale,
-                    cube_cores=cube_cores,
-                    sinks=sinks,
-                )
-            if return_softmax_lse and sinks is not None:
-                if span:
-                    offsets = model_offsets(batch, span, query.device)
-                mask_empty_spans(softmax_lse, offsets, None, kv_lengths, block_table, sparse_mode)
+            pool = base_kv(kv)
+            cube_cores, _ = attention_cores(torch.npu, query.device)
+            attend(
+                query,
+                pool,
+                sparse_indices,
+                block_table,
+                kv_lengths,
+                offsets,
+                span,
+                topk_lengths,
+                sinks,
+                attention_out,
+                softmax_lse if return_softmax_lse else None,
+                softmax_scale,
+                causal=sparse_mode == 3,
+                cube_cores=cube_cores,
+            )

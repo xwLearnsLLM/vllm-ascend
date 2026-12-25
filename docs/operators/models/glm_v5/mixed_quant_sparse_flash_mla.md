@@ -77,11 +77,15 @@ flashinfer.glm_v5.mixed_quant_sparse_flash_mla(
 | `ascendc/glm_v5/mixed_quant_sparse_flash_mla/native/Ascend910B` | `aot` | `not_capturable`（待图回放验收后更新） |
 | `ascendc/glm_v5/mixed_quant_sparse_flash_mla/native/Ascend910C` | `aot` | `not_capturable`（仅交叉编译，A3 真机待验证） |
 
-[Runner](../../../../flashinfer/catlass_dsl/models/glm_v5/mixed_quant_sparse_flash_mla/runner.py) 通过 [索引解析核](../../../../flashinfer/catlass_dsl/models/glm_v5/mixed_quant_sparse_flash_mla/kernels.py) 读取实时长度、偏移与两路页表。第一个块固定为右对齐的 ORI 窗口，随后按原槽位处理 CMP。两路始终使用同一个 [Online 注意力主核](../../../../flashinfer/catlass_dsl/models/glm_v5/quant_sparse_flash_attention/kernels.py)，通过 `PreparedLaunch` 在同一 TorchNPU 流提交。设置 `FLASHINFER_NPU_JIT_DISABLE=1` 会拒绝该实现。
+[Runner](../../../../flashinfer/catlass_dsl/models/glm_v5/mixed_quant_sparse_flash_mla/runner.py) 通过 `PreparedLaunch` 向当前 TorchNPU 流提交一次 [融合核](../../../../flashinfer/catlass_dsl/models/glm_v5/mixed_quant_sparse_flash_mla/kernels.py)。核内读取实时长度、偏移与两路页表，先处理右对齐的 ORI 窗口，再按原槽位处理 CMP，沿用同一行的 Online Softmax 状态。设置 `FLASHINFER_NPU_JIT_DISABLE=1` 会拒绝该实现。
 
-**分核**：支持 1～36 个 Cube 核的配置，无需传入核数。每次调用读取设备核数及可用的设备、当前流配额。索引解析核按 Vector 核数分配任务；注意力主核每个混合块使用 1 个 Cube 和 2 个 Vector，按实际任务数和可用核数取较小值。28/56、32/64 配置下，主核最多分别启动 28、32 个块。ACL Graph 在捕图时确定分核，调整配额后需重新捕图。
+**Host 分发**：A5 上的普通 eager 调用会按张量的形状、类型、步长、物理格式及算子参数复用已验证的 Runner 和输出规格，不需要预加载 ACLNN adapter。每次仍绑定当前输入并分配新输出。`ori_lengths` 和 `cmp_lengths` 可以传同一个张量，也可以在后续调用改为独立张量。`out=`、编译和捕图通过已注册的 Torch 算子调用同一设备核。设置 `FLASHINFER_NPU_DISABLE_FASTPATH=1` 可关闭专用分发。
 
-**分段**：每次处理至多 8192 行 Query，单请求 65536 行分 8 段执行。变长时在设备端按全局行号二分查找 `cu_seqlens_q`，跨段仍按整个请求的右端点计算因果掩码。设备端以 128 个槽为一块做 Online Softmax。设上一步的最大值、分母、分子为 `m, d, n`，当前块有效分数为 `x`：
+**分核**：支持 1～36 个 Cube 核的配置，无需传入核数。每次调用读取设备核数及可用的设备、当前流配额。每个混合块使用 1 个 Cube 和 2 个 Vector，启动块数为 `min(T, 可用 Cube 数, 可用 Vector 数 // 2)`。各块从自己的块号开始，按启动块数为步长处理 Query 行。28/56、32/64 配置下，主核最多分别启动 28、32 个块。ACL Graph 在捕图时确定分核，调整配额后需重新捕图。
+
+**核内流水**：长 Query 使用 64 位地址偏移，不再按 8192 行拆分提交。Cube 搬入 Q 的同时，Vector 读取逻辑索引和页表，变长时按全局行号二分查找 `cu_seqlens_q`。物理索引保留在 UB，仅通过每行 32 字节的控制区通知 Cube 需要处理多少块。当前行最后一块 KV 完成打包后，Vector 复用原始 KV 缓冲区预取下一行索引和页表，与当前行的收尾计算重叠。详见[共享流水实现](../../../../flashinfer/catlass_dsl/models/glm_v5/quant_sparse_flash_attention/qsfa_online_pipeline.py)。
+
+**分块计算**：设备端以 128 个槽为一块做 Online Softmax。设上一步的最大值、分母、分子为 `m, d, n`，当前块有效分数为 `x`：
 
 ```text
 m_new = max(m, max(x))
@@ -91,11 +95,11 @@ d_new = r * d + sum(p)         # FP32
 n_new = r * n + BF16(p) @ V    # BF16 输入，FP32 累加
 ```
 
-分母为正时，最后输出 `BF16(n/d)` 和可选的 `m + log(d)`；空行按输出说明处理。没有虚拟项时，最大值初始化为最小有限 FP32 值，分母、分子均为零。索引解析核记录最后一个有效块的位置，主核只跳过全无效的尾块，不压紧中间空槽，也不按物理地址重排。预取下一块 KV 不改变当前块的舍入顺序。
+分母为正时，最后输出 `BF16(n/d)` 和可选的 `m + log(d)`；空行按输出说明处理。没有虚拟项时，最大值初始化为最小有限 FP32 值，分母、分子均为零。Vector 确定最后一个有效块的位置，计算时只跳过全无效的尾块，不压紧中间空槽，也不按物理地址重排。预取下一块 KV 不改变当前块的舍入顺序。
 
 ### ACL Graph
 
-支持 `torch.npu.NPUGraph` 和 `torch.compile(..., backend="npugraph_ex", fullgraph=True, dynamic=False)`。捕图和 eager 使用相同的索引解析核、注意力核和分核策略。捕图时由 [算子捕图适配层](../../../../flashinfer/catlass_dsl/models/glm_v5/_capture.py) 用零拷贝 DLPack 视图为提交队列保留张量，避免图内临时空间上的流事件阻止内存池保存状态。
+支持 `torch.npu.NPUGraph` 和 `torch.compile(..., backend="npugraph_ex", fullgraph=True, dynamic=False)`。捕图和 eager 使用相同的融合核和分核策略。捕图时由 [算子捕图适配层](../../../../flashinfer/catlass_dsl/models/glm_v5/_capture.py) 用零拷贝 DLPack 视图为提交队列保留张量，避免图内临时空间上的流事件阻止内存池保存状态。
 
 使用 `torch.compile` 直接传入首轴非连续的 KV 时，设置 `options={"clone_input": False}`，并在预热、捕图和回放时保持 KV 地址和步长不变。否则当前 `npugraph_ex` 默认会在算子外把输入复制成连续张量，改变预热时的布局。原生 `torch.npu.NPUGraph` 不需要该选项。改变页步长后应重新捕图。
 

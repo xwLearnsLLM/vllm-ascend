@@ -3,6 +3,7 @@
 from math import isfinite
 
 from flashinfer.operators import Invocation, OperatorDefinition, OutputSpec
+from flashinfer.operators.models.glm_v5._attention_dispatch import SparseAttention
 from flashinfer.operators.models.glm_v5._kv_layout import has_contiguous_pages
 from flashinfer.runtime import InferenceSpec, QuantSpec
 
@@ -135,7 +136,7 @@ def infer(arguments, _layouts):
     )
 
 
-OPERATOR = OperatorDefinition(
+_CONTRACT = OperatorDefinition(
     name="mixed_quant_sparse_flash_mla",
     domain="glm_v5",
     model="glm_v5",
@@ -152,3 +153,40 @@ OPERATOR = OperatorDefinition(
         "for GLM V5 CSA with a 128-token original-KV window."
     ),
 )
+
+_dispatch = SparseAttention(_CONTRACT)
+
+
+def mixed_quant_sparse_flash_mla(
+    query,
+    ori_kv,
+    cmp_kv,
+    ori_block_table,
+    cmp_block_table,
+    cmp_sparse_indices,
+    ori_lengths,
+    cmp_lengths,
+    *,
+    cu_seqlens_q=None,
+    return_softmax_lse=False,
+    softmax_scale=DEFAULT_SOFTMAX_SCALE,
+    out=None,
+    backend=None,
+    kernel_id=None,
+):
+    tensors = (
+        query,
+        ori_kv,
+        cmp_kv,
+        ori_block_table,
+        cmp_block_table,
+        cmp_sparse_indices,
+        ori_lengths,
+        cmp_lengths,
+        cu_seqlens_q,
+    )
+    attrs = dict(return_softmax_lse=return_softmax_lse, softmax_scale=softmax_scale)
+    return _dispatch(tensors, attrs, out, backend, kernel_id)
+
+
+OPERATOR = _dispatch.definition(mixed_quant_sparse_flash_mla)

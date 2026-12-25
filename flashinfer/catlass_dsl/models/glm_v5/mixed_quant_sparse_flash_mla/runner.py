@@ -36,9 +36,8 @@ class Runner:
         try:
             from flashinfer.catlass_dsl.models.glm_v5._paged_kv import base_kv
 
-            from ..quant_sparse_flash_attention.kernels import CHUNK_ROWS, attend
             from ..quant_sparse_flash_attention.qsfa_uniform_partition import query_partition
-            from .kernels import resolve
+            from .kernels import attend
         except ModuleNotFoundError as error:
             if error.name != "catlass":
                 raise
@@ -60,15 +59,22 @@ class Runner:
                 t if torch_npu.get_npu_format(t) in (0, 2) else torch_npu.npu_format_cast(t, 2) for t in inputs
             )
             cu, span = query_partition(cu_seqlens_q, ol, len(q))
-            ori = base_kv(ori_kv).view(torch.uint8)
-            cmp = base_kv(cmp_kv).view(torch.uint8)
-            cube_cores, vector_cores = attention_cores(torch.npu, query.device)
-            for start in range(0, len(q), CHUNK_ROWS):
-                part = slice(start, start + CHUNK_ROWS)
-                desc = resolve(
-                    ot, ct, idx[part], ol, cl, cu, start, span, len(ori), len(cmp), vector_cores=vector_cores
-                )
-                stats = softmax_lse[0, part] if return_softmax_lse else None
-                attend(
-                    q[part], ori, desc, attention_out[part], stats, softmax_scale, cube_cores=cube_cores, history=cmp
-                )
+            ori = base_kv(ori_kv)
+            cmp = base_kv(cmp_kv)
+            cube_cores, _ = attention_cores(torch.npu, query.device)
+            attend(
+                q,
+                ori,
+                cmp,
+                ot,
+                ct,
+                idx,
+                ol,
+                cl,
+                cu,
+                span,
+                attention_out,
+                softmax_lse if return_softmax_lse else None,
+                softmax_scale,
+                cube_cores=cube_cores,
+            )

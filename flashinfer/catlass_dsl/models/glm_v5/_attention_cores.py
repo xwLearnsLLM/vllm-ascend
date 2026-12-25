@@ -2,7 +2,7 @@
 
 
 def attention_cores(npu, device):
-    """Return the mixed-kernel and vector-only budgets on the caller's stream."""
+    """Return the mixed-block and physical Vector budgets on the caller's stream."""
     props = npu.get_device_properties(device)
     cubes = int(props.cube_core_num)
     vectors = int(getattr(props, "vector_core_num", 2 * cubes))
@@ -19,7 +19,7 @@ def attention_cores(npu, device):
         if limit["vector_core_num"] > 0:
             vectors = min(vectors, limit["vector_core_num"])
 
-    # A mixed block waits on both vector sub-blocks. The page resolver is vector only.
+    # A mixed block waits on both vector sub-blocks.
     mixed = min(cubes, vectors // 2)
     if mixed < 1:
         raise RuntimeError("GLM sparse attention needs at least one Cube and two Vector cores")

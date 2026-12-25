@@ -14,22 +14,27 @@ from flashinfer.operators.models.glm_v5._kv_layout import has_contiguous_pages
 def base_kv(pool):
     # A 4-D slice of [pages, layers, 128, 1, D] retains its parent's NCDHW
     # format (30). Like NCHW (0) and ND (2), it is byte-addressable as-is.
-    if torch_npu.get_npu_format(pool) in (0, 2, 30):
-        return pool
-    if not pool.is_contiguous():
-        raise ValueError("strided KV caches require base-format storage")
-    return torch_npu.npu_format_cast(pool, 2)
+    if torch_npu.get_npu_format(pool) not in (0, 2, 30):
+        if not pool.is_contiguous():
+            raise ValueError("strided KV caches require base-format storage")
+        pool = torch_npu.npu_format_cast(pool, 2)
+    return pool if pool.dtype == torch.uint8 else pool.view(torch.uint8)
+
+
+def page_shape(t):
+    if t.dtype != torch.uint8 or t.ndim != 4 or t.shape[1:3] != (128, 1) or not has_contiguous_pages(t):
+        raise ValueError("only packed KV pages may have an outer stride")
+    return t.shape[0], 128 * t.shape[3]
 
 
 def bind_tensor(t):
     if t.is_contiguous():
         return from_dlpack(t, layout_tag=tla.arch.RowMajor, origin_shape=(t.numel(),)).mark_layout_dynamic()
-    if t.dtype != torch.uint8 or t.ndim != 4 or t.shape[1:3] != (128, 1) or not has_contiguous_pages(t):
-        raise ValueError("only packed KV pages may have an outer stride")
+    shape = page_shape(t)
     # data_ptr already includes storage_offset. The launch owns the Torch view;
     # flattening via DLPack would lose the gap between consecutive pages.
     ptr = tla.make_ptr(tla.UInt8, t.data_ptr())
-    layout = tla.make_layout((t.shape[0], 128 * t.shape[3]), (t.stride(0), 1))
+    layout = tla.make_layout(shape, (t.stride(0), 1))
     return tla.make_tensor(ptr, layout).mark_layout_dynamic(leading_dim=1)
 
 

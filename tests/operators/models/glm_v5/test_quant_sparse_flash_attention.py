@@ -21,7 +21,7 @@ from flashinfer.runtime import (
 )
 from tests.operators.conftest import check_public_case, public_cases
 
-from ._paged_kv import check_long_partition, pitched_pool
+from ._paged_kv import check_eager_dispatch, check_long_partition, pitched_pool
 
 # Keep the reviewed support contract independent of the implementation declaration.
 OP = "glm_v5.quant_sparse_flash_attention"
@@ -156,9 +156,9 @@ def test_qsfa_fake_tensor():
 
 @pytest.mark.real_compile
 @pytest.mark.requires_soc("Ascend950")
-def test_long_query_large_batch(device_runtime):
+def test_long_query_large_batch(device_runtime, monkeypatch):
     torch, _ = device_runtime
-    check_long_partition(torch, flashinfer.glm_v5.quant_sparse_flash_attention, csa=False)
+    check_long_partition(torch, flashinfer.glm_v5.quant_sparse_flash_attention, monkeypatch, csa=False)
 
 
 def test_sparse_attention_core_budgets():
@@ -233,6 +233,15 @@ def test_strided_kv(device_runtime, case, monkeypatch):
         for result, ref, (atol, rtol) in zip(actual, expected, cases.TOLERANCES):
             torch.testing.assert_close(result.cpu(), ref, atol=atol, rtol=rtol)
     assert len(launches) == 2 and launches[0] is launches[1]
+
+
+@pytest.mark.real_compile
+@pytest.mark.requires_soc("Ascend950")
+def test_eager_dispatch_without_adapter(device_runtime, monkeypatch):
+    torch, torch_npu = device_runtime
+    warm, _, _ = cases.sample(torch, torch_npu, fp8_view=True)
+    live = (-warm[0], *warm[1:])
+    check_eager_dispatch(device_runtime, flashinfer.glm_v5.quant_sparse_flash_attention, warm, live, monkeypatch)
 
 
 @pytest.mark.real_compile
@@ -323,7 +332,7 @@ def test_capture_replays_new_values(device_runtime, case, supply, monkeypatch):
         with torch.npu.graph(graph):
             replayed = f(*args, out=supplied, **options)
         # Capture must submit exactly the same compiled launches and grids as eager.
-        assert warmed and launches == warmed
+        assert len(warmed) == 1 and launches == warmed
         if supply:
             assert all(a is b for a, b in zip(replayed, supplied))
 
@@ -478,3 +487,103 @@ def test_last_live_slot_on_replay(device_runtime):
             graph.replay()
             torch.npu.synchronize()
             assert all(torch.equal(e, g) for e, g in zip(one, replay))
+
+
+@pytest.mark.real_compile
+@pytest.mark.requires_soc("Ascend950")
+def test_unmasked_prefix_changes_on_replay(device_runtime):
+    """A hole changes the dense prefix, not the last tile. Top-K can change independently."""
+    torch, torch_npu = device_runtime
+    args, opts, _ = cases.sample(torch, torch_npu, spans=(6,), wide=True, with_sinks=True, with_topk=True, lse=True)
+    op = flashinfer.glm_v5.quant_sparse_flash_attention
+    host = tuple(t.cpu() for t in args)
+    ids = host[2]
+    sinks = opts["sinks"].cpu()
+    offsets = torch.tensor([0, len(ids)], dtype=torch.int32)
+    with torch.inference_mode():
+        op(*args, **opts)
+        torch.npu.synchronize()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            replay = op(*args, **opts)
+        for holes in (False, True, False):
+            ids.copy_(torch.arange(2048, dtype=torch.int32).expand_as(ids))
+            topk = torch.full((len(ids),), 2048, dtype=torch.int32)
+            if holes:
+                for row, slot in enumerate((0, 63, 64, 127, 128, 255)):
+                    ids[row, slot] = -1
+                topk[4:] = torch.tensor([257, 128], dtype=torch.int32)
+            args[2].copy_(ids)
+            opts["topk_lengths"].copy_(topk)
+            graph.replay()
+            expected = cases.golden(torch, host, offsets, topk, sinks, full=False, lse=True)
+            for actual, ref, (atol, rtol) in zip(replay, expected, cases.TOLERANCES):
+                torch.testing.assert_close(actual.cpu(), ref, atol=atol, rtol=rtol)
+
+
+@pytest.mark.real_compile
+@pytest.mark.requires_soc("Ascend950")
+def test_cross_row_tile_ring(device_runtime):
+    """Alternating 1/2/3/16-tile rows must not consume the previous row's KV or masks."""
+    torch, torch_npu = device_runtime
+    args, opts, _ = cases.sample(torch, torch_npu, spans=(193,), wide=True, with_sinks=True, lse=True)
+    host = tuple(t.cpu() for t in args)
+    ids = host[2]
+    # Period seven changes the live prefix even for cores that advance by 32 rows.
+    counts = torch.tensor([0, 128, 2048, 129, 1, 257, 256])[torch.arange(len(ids)) % 7]
+    slots = torch.arange(2048, dtype=torch.int32)
+    ids.copy_(torch.where(slots < counts[:, None], slots, -1))
+    ids[2::7, 127] = -1
+    args[2].copy_(ids)
+    offsets = torch.tensor([0, len(ids)], dtype=torch.int32)
+    expected = cases.golden(torch, host, offsets, None, opts["sinks"].cpu(), full=False, lse=True)
+    outputs = flashinfer.glm_v5.quant_sparse_flash_attention(*args, **opts)
+    for actual, ref, (atol, rtol) in zip(outputs, expected, cases.TOLERANCES):
+        torch.testing.assert_close(actual.cpu(), ref, atol=atol, rtol=rtol)
+
+
+@pytest.mark.real_compile
+@pytest.mark.requires_soc("Ascend950")
+@pytest.mark.parametrize("prefill", [False, True])
+def test_warm_launch_rebinds_live_inputs(device_runtime, monkeypatch, prefill):
+    """A warm signature must not rebuild DSL views or reuse the first packet's fields."""
+    from flashinfer.catlass_dsl.models.glm_v5.quant_sparse_flash_attention import qsfa_launch
+
+    torch, torch_npu = device_runtime
+    op = flashinfer.glm_v5.quant_sparse_flash_attention
+    first, opts, _ = cases.sample(torch, torch_npu, spans=(128, 128) if prefill else (6,), lse=True)
+    warm = op(*first, softmax_scale=0.03125, **opts)
+    inputs, opts, expected = cases.sample(torch, torch_npu, spans=(260,) if prefill else (3, 3), wide=True, lse=True)
+
+    def unexpected(_):
+        pytest.fail("warm fused attention should not rebind tensors via CATLASS")
+
+    monkeypatch.setattr(qsfa_launch, "bind_tensor", unexpected)
+    actual = op(*inputs, **opts)
+    assert warm[0].data_ptr() != actual[0].data_ptr()
+    for value, ref, (atol, rtol) in zip(actual, expected, cases.TOLERANCES):
+        torch.testing.assert_close(value.cpu(), ref, atol=atol, rtol=rtol)
+
+
+@pytest.mark.real_compile
+@pytest.mark.requires_soc("Ascend950")
+def test_sinks_distinguish_empty_span_from_empty_selection(device_runtime):
+    """Changing the length on replay must also move the empty-span LSE boundary."""
+    torch, torch_npu = device_runtime
+    args, opts, _ = cases.sample(torch, torch_npu, spans=(67,), with_sinks=True, lse=True)
+    args[2].fill_(-1)
+    op = flashinfer.glm_v5.quant_sparse_flash_attention
+    with torch.inference_mode():
+        op(*args, **opts)
+        torch.npu.synchronize()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            y, lse = op(*args, **opts)
+        for length in (0, 35, 67, 1):
+            args[4].fill_(length)
+            graph.replay()
+            torch.npu.synchronize()
+            assert not y.count_nonzero()
+            expected = opts["sinks"].cpu().expand(67, -1).clone()
+            expected[: 67 - length] = -torch.inf
+            torch.testing.assert_close(lse[0].cpu(), expected, atol=1e-6, rtol=0)
