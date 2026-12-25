@@ -4,9 +4,9 @@
 
 ## 测试范围
 
-测试目标唯一：**算子数值正确性**。每个算子一个脚本，经公开 API 调用，与算子作者写在 `cases.py` 中的独立 CPU 参考按其容差逐输出比对。唯一例外是 `test_model_namespace.py`，它固定模型维度的目录结构与公共命名空间。
+测试目标唯一：**算子数值正确性**。每个算子一个脚本，经公开 API 调用，与算子作者写在 `cases.py` 中的独立 CPU 参考按其容差逐输出比对。例外是 `test_model_namespace.py`（固定模型维度的目录结构与公共命名空间），以及 QLI 内置于 `test_quant_lightning_indexer.py` 的契约/API/非法参数与路由/图能力声明测试。
 
-API/元数据校验、路由选择、编译与缓存、AOT 打包、安装、图捕获与性能均**无**自动化用例。测试全部通过不构成这些验证面的证据。
+除上述例外外，AOT 打包、安装、缓存复用、图捕获实现与性能等验证面仍**无**自动化用例，各算子数值测试通过不构成这些验证面的证据；相关 QLI 独立脚本见下文“手动/慢速脚本”。
 
 ## 目录
 
@@ -83,6 +83,20 @@ python -B -m pytest -p no:cacheprovider -q tests
 | `FLASHINFER_AOT_CACHE_DIR` | 复用编译缓存 |
 
 首次运行会为本机芯片构建全部生产 AOT 包，耗时取决于算子数量。带日志与 JUnit 的回归入口为 `python -B tools/run_regression.py`。
+
+### 手动/慢速脚本
+
+以下 QLI 独立脚本不会被 pytest 自动收集，保留为需 Ascend 950 的手动/慢速验证，不与默认 100 条主数值验收混跑。需先激活算子环境并设置 `PYTHONPATH=.`：
+
+- `tests/operators/models/deepseek_v4_1/test_quant_lightning_indexer_edges_npu.py`
+- `tests/operators/models/deepseek_v4_1/test_quant_lightning_indexer_plan_npu.py`
+
+DeepInfer parity 与 benchmark 脚本同样为手动范围，且另需可选依赖 `deep_gemm` / `deep_select`（可通过 `QLI_DEEPGEMM_PATH` / `QLI_DEEPSELECT_PATH` 指定）：
+
+- `tests/operators/models/deepseek_v4_1/test_quant_lightning_indexer_deepinfer_parity_npu.py`
+- `tests/operators/models/deepseek_v4_1/bench_quant_lightning_indexer.py`
+
+QLI 的默认主数值验收为 100 条；设置 `FLASHINFER_QLI_FULL_CASES=1` 可运行保留的 300 条广义形状回归，契约/API 测试随主测试文件一起执行，详见 [QLI README](../flashinfer/catlass_dsl/models/deepseek_v4_1/quant_lightning_indexer/README.md)。
 
 ### 复用已有产物
 

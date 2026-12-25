@@ -96,7 +96,15 @@ def run_void_mutation(torch, call, cases, args, options, expected):
 
 
 def comparison_values(cases, output_index, actual, reference):
-    """Compare the entire output unless the author declares a valid range."""
+    """Compare the entire output unless the author declares a valid range.
+
+    ``None`` is a valid declared output value when an option disables it
+    (for example QLI ``return_value=False``); it compares equal only to
+    ``None`` and is returned as ``(None, None)`` for callers to skip.
+    """
+    if actual is None or reference is None:
+        assert actual is None and reference is None, "None output must match None reference"
+        return None, None
     assert actual.shape == reference.shape, "reference output shape differs"
     actual = actual.cpu()
     canonicalize = getattr(cases, 'canonicalize_output', None)
@@ -154,11 +162,16 @@ def numerical_cases(torch, torch_npu, name, *, first_only=False, kernel_id=None,
         errors = []
         for index_out, (actual, reference) in enumerate(zip(outputs, expected)):
             actual, reference = comparison_values(cases, index_out, actual, reference)
-            errors.append(float((actual - reference).abs().max()) if actual.numel() else 0.0)
+            if actual is None:
+                errors.append(0.0)
+            else:
+                errors.append(float((actual - reference).abs().max()) if actual.numel() else 0.0)
         print(json.dumps(dict(case=configuration, max_abs=errors), sort_keys=True), flush=True)
         for output_tuple in results:
             for index_out, (actual, reference, (atol, rtol)) in enumerate(zip(output_tuple, expected, tolerances)):
                 actual, reference = comparison_values(cases, index_out, actual, reference)
+                if actual is None:
+                    continue
                 torch.testing.assert_close(actual, reference, atol=atol, rtol=rtol)
         observations[str(index)] = dict(case=configuration, max_abs=errors)
     return observations

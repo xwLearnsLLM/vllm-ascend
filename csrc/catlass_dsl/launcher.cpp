@@ -45,9 +45,16 @@ void launch(const std::string& name, std::uintptr_t function, std::uint32_t bloc
     at_npu::native::OpCommand::RunOpApiV2(name, submit);
 }
 
+std::uintptr_t drain_stream()
+{
+    const auto stream = c10_npu::getCurrentNPUStream();
+    return reinterpret_cast<std::uintptr_t>(stream.stream(true));
+}
+
 }  // namespace
 
 PYBIND11_MODULE(_flashinfer_catlass_dsl_launcher, module)
 {
     module.def("launch", &launch, pybind11::call_guard<pybind11::gil_scoped_release>());
+    module.def("drain_stream", &drain_stream, pybind11::call_guard<pybind11::gil_scoped_release>());
 }

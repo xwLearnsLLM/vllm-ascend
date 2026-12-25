@@ -155,8 +155,11 @@ def check_public_case(npu_runtime, op, configuration, *, backend=None):
     torch, torch_npu = npu_runtime
     operator = definition(op)
     if operator.public_entry:
-        module, name = operator.public_entry.split(":")
-        call = getattr(flashinfer, name, getattr(import_module(module), name))
+        if operator.model:
+            call = getattr(getattr(flashinfer, operator.model), operator.name)
+        else:
+            module, name = operator.public_entry.split(":")
+            call = getattr(flashinfer, name, getattr(import_module(module), name))
     else:
         # A model-owned operator is reachable only through its own namespace,
         # so this is the call a user actually writes: flashinfer.<model>.<name>.
@@ -182,6 +185,9 @@ def check_public_case(npu_runtime, op, configuration, *, backend=None):
     for index, (output, golden, (atol, rtol)) in enumerate(zip(actual, expected, tolerances)):
         if operator.schema:
             assert torch_npu.get_npu_format(output) == 2  # Typed public calls allocate ND outputs.
+        if output is None or golden is None:
+            assert output is None and golden is None, f"output {index} must be None exactly when its golden is None"
+            continue
         if atol == rtol == 0:
             assert output.dtype == golden.dtype
         output, golden = comparison_values(cases, index, output, golden)

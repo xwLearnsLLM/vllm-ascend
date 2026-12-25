@@ -27,7 +27,7 @@
 | `backend` | `None` | 指定后端，接受字符串或 `Backend` 枚举；不传按 [后端路由](../concepts/backend-routing.md) 选择 |
 | `kernel_id` | `None` | 指定具体 kernel，取值见该页 `实现` 表 |
 
-`glm_kda_pd_verify`、`mla_prolog_opt`、`single_prefill_catlass`、`matmul`、`matmul_bias_silu` 以及模型命名空间下的 `deepseek_v4_1.compressor`、`hy_v4.key_pool_norm` 使用手写入口，签名以所在页的 `函数原型` 为准。其中 `hy_v4.key_pool_norm` 支持 `backend` 和 `kernel_id`，由算子分配输出，不接受 `out`。
+`glm_kda_pd_verify`、`mla_prolog_opt`、`single_prefill_catlass`、`matmul`、`matmul_bias_silu` 以及模型命名空间下的 `deepseek_v4_1.compressor`、`hy_v4.key_pool_norm`、`deepseek_v4_1.quant_lightning_indexer`（含 `quant_lightning_indexer_metadata`）使用手写入口，签名以所在页的 `函数原型` 为准。其中 `hy_v4.key_pool_norm` 与 QLI 支持 `backend` 和 `kernel_id`，由算子分配输出，不接受 `out`。
 
 装配逻辑在 [`flashinfer/operators/runtime.py`](../../flashinfer/operators/runtime.py) 的 `public_function`。
 
@@ -59,6 +59,7 @@
 | [`mega_gate`](models/deepseek_v4_1/mega_gate.md) | A5 | 融合 BF16 门控投影、TopK 路由与专家副本映射 |
 | [`mega_mhc`](models/deepseek_v4_1/mega_mhc.md) | A5 | 四路残差混合、混合系数更新、RMSNorm 和 MXFP8 量化，支持 BF16 与 FP8 输出 |
 | [`engram_gate_fwd`](models/deepseek_v4_1/engram_gate_fwd.md) | A5 | Engram 门控前向，RMSNorm 点积经钳位带符号开方与 sigmoid 成门 |
+| [`quant_lightning_indexer`](models/deepseek_v4_1/quant_lightning_indexer.md) | A5 | MXFP4 分页 QLI，产出 token TopK、块候选与 `compact_lens` |
 
 ### HY V4
 
