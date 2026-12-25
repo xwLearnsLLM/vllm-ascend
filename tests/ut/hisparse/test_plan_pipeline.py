@@ -250,7 +250,7 @@ class TestPlanPipeline(unittest.TestCase):
             ops._native.hisparse_prepare_plan_v1 = Mock(side_effect=AssertionError("unexpected legacy plan"))
             ops._native.hisparse_fused_quant_lightning_indexer_hit_v1 = Mock(side_effect=AssertionError("old QLIH"))
             ops._native.hisparse_find_evict_v1 = Mock(side_effect=AssertionError("old FE"))
-        worker = bind_qlih_fe(self.layers, reserve=317)
+        worker = bind_qlih_fe(self.layers, reserve=317, score_routes=14, null_page=-1)
         for name, layer in self.layers.items():
             impl = layer.impl
             cache = impl.hisparse_cache
@@ -273,8 +273,11 @@ class TestPlanPipeline(unittest.TestCase):
             self.assertEqual(hit[10].data_ptr(), fe[8].data_ptr())
             self.assertEqual(hit[11].data_ptr(), fe[0].data_ptr())
             self.assertEqual(hit[12].data_ptr(), fe[1].data_ptr())
-            self.assertEqual(fe[-2], 317)
-        self.assertEqual([fe[-1] for fe in commits], [4, 1])
+            self.assertEqual(hit[12].shape[1], 14)
+            self.assertEqual(plan[-2:], (128, -1))
+            self.assertEqual(fe[-3], 317)
+            self.assertEqual(fe[-1], 128)
+        self.assertEqual([fe[-2] for fe in commits], [4, 1])
         self.assertEqual([hit[2].shape[1] for hit in hits], [8, 64])
         self.assertEqual(hits[0][9].data_ptr(), hits[1][9].data_ptr())
         self.assertEqual(hits[0][12].data_ptr(), hits[1][12].data_ptr())

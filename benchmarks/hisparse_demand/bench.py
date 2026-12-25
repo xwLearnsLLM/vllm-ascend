@@ -141,7 +141,7 @@ class Case:
         )
         self.src, self.dst, self.row_counts = buf(x.t, 1, K), buf(x.t, 1, K), buf(x.t)
         self.copy, self.victims, self.counts = buf(b, 32768), buf(b, 32768), buf(b)
-        self.scores = buf(b, 4, x.blocks * PAGE, dtype=torch.uint16)
+        self.scores = buf(b, max(q, 4), x.blocks * PAGE, dtype=torch.uint16)
         self.hit = partial(
             ns.hisparse_fused_quant_lightning_indexer_hit,
             x.w,
@@ -294,8 +294,8 @@ def profile(cases, output, iters, selector_only):
     ops = {
         "lih": "lightningindexerhit",
         "cann": "quantlightningindexer",
-        "plan": "hisparseprepareslots",
-        "fe": "hisparseevictslots",
+        "plan": "hisparseprepareplan",
+        "fe": "hisparsefindevict",
     }
     if selector_only:
         ops = {k: ops[k] for k in ("lih", "cann")}
@@ -324,7 +324,7 @@ def profile(cases, output, iters, selector_only):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--bs", nargs="+", type=int, default=[6])
-    parser.add_argument("--q", nargs="+", type=int, default=[4])
+    parser.add_argument("--q", nargs="+", type=int, choices=range(1, 15), default=[4])
     parser.add_argument("--lengths", nargs="+", type=int, default=[65536])
     parser.add_argument("--miss", type=int, nargs="+", default=[400])
     parser.add_argument("--selector-only", action="store_true", help="Profile QLIv2 and LIH on fixed prepared inputs")

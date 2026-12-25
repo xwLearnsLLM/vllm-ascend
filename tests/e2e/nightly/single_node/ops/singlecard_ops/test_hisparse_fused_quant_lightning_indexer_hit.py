@@ -1024,6 +1024,8 @@ def test_a5_qlih_split_slot_tag_boundaries(npu):
 # Index heads, queries per request, page-aligned extent, reserve, group size.
 # Include odd row counts, multiple waves of AIV work and both sides of 17 bits.
 DEMAND_CASES = [
+    (32, [5, 7, 10, 14], 65536, 1536, 3),
+    (33, [14], 65536, 128, 1),
     (32, [1, 2, 3, 4], 64000, 1536, 4),
     (32, [1, 2, 3, 4], 131200, 1536, 4),
     (64, [4] * 6, 65536, 1536, 4),
@@ -1091,7 +1093,7 @@ def test_demand_query_rows(npu, heads, routes, length, reserve, group_size):
     meta, empty = ends.new_empty((b, 6)), torch.empty_like(tags)
     history = (ends.new_empty((b + 1, h // BLOCK)), ends.new_full((b + 1,), -1), ends.new_empty(b + 1))
     valid, active = ends.new_empty(1), torch.empty_like(ends)
-    scores = torch.empty((b, 4, length), dtype=torch.uint16, device=device)
+    scores = torch.empty((b, max(4, max(routes)), length), dtype=torch.uint16, device=device)
     out = make_outputs(case)
     ops = torch.ops._C_ascend
 

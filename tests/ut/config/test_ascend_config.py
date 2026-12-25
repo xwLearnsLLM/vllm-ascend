@@ -257,7 +257,15 @@ class TestAscendConfig(TestBase):
                         config._configure_hisparse(vc)
                     continue
                 vc.cache_config.cache_dtype = vc.attention_config.indexer_kv_dtype = dtype
-                with self.assertRaisesRegex(ValueError, "three speculative tokens"):
+                legacy = AscendConfig(
+                    sparse_kv_offload_config=None, enable_hisparse_fused=True, hisparse_fused_version="v1"
+                )
+                with self.assertRaisesRegex(ValueError, "3 speculative tokens"):
+                    legacy._configure_hisparse(vc)
+                vc.speculative_config.num_speculative_tokens = 13
+                config._configure_hisparse(vc)
+                vc.speculative_config.num_speculative_tokens = 14
+                with self.assertRaisesRegex(ValueError, "13 speculative tokens"):
                     config._configure_hisparse(vc)
                 vc.speculative_config.num_speculative_tokens = 3
                 config._configure_hisparse(vc)

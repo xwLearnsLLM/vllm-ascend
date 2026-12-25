@@ -234,7 +234,38 @@ static void TestMixedEviction() {
   }
 }
 
+static void TestDemandGeometry() {
+  for (int k : {1, 16, 128, 4096}) {
+    const int pages = 32768 / k;
+    const int width = pages + 1;
+    int starts[] = {0, 14}, ids[15]{}, seq[] = {32768 + k}, states[] = {0};
+    int lastPages[] = {-1}, lastSeq[] = {0}, valid = 0, ends[1]{}, meta[6]{};
+    std::vector<int> source(width), resident(width, -1), hot(pages), lastHot(pages);
+    std::vector<int> tables(3 * width), tags(32768), inverse(width), empty(32768);
+    std::vector<int16_t> slots(32768 + ((k + 127) / 128) * 128);
+    for (int i = 0; i < pages; ++i) source[i] = hot[i] = i + 1;
+    resident.back() = 0;  // With a -1 sentinel, physical page zero is valid.
+    hisparse_slots::Batch batch{1, 1, 15, width, 2, starts, ids, seq, states,
+        {source.data(), width, width}, {resident.data(), width, width}, {hot.data(), pages, pages},
+        lastHot.data(), lastPages, lastSeq, tables.data(), &valid, ends, k, -1};
+    hisparse_slots::Demand demand{32768, int(slots.size()), width, tags.data(), inverse.data(),
+                                  slots.data(), empty.data(), meta};
+    assert(hisparse_slots::Prepare(batch, demand) && hisparse_slots::PrepareRow(batch, demand, 0));
+    assert(valid == 1 && ends[0] == 14 && meta[2] == 32768 && empty.back() == 32767);
+    assert(tables[width] == -1 && tables[2 * width] == 2 && slots[32768] == -1);
+    tags.back() = k;
+    assert(hisparse_slots::Prepare(batch, demand) && hisparse_slots::PrepareRow(batch, demand, 0));
+    assert(slots[0] == 32767 && meta[2] == 32767);
+    starts[1] = 15;
+    assert(!hisparse_slots::Prepare(batch, demand));
+    starts[1] = 14;
+    batch.block = 3;
+    assert(!hisparse_slots::Prepare(batch, demand));
+  }
+}
+
 int main() {
+  TestDemandGeometry();
   TestDemandSlots();
   TestMixedEviction();
   TestSampledEviction();
