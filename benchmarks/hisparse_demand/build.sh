@@ -20,8 +20,8 @@ fi
 if [[ ${1:-} != host ]]; then
     (
         cd csrc
-        ops="hisparse_prepare_slots;hisparse_evict_slots"
-        ops+=";hisparse_quant_lightning_indexer_hit"
+        ops="hisparse_prepare_slots;hisparse_find_evict"
+        ops+=";hisparse_fused_quant_lightning_indexer_hit"
         bash build.sh --pkg --ops="$ops" --soc="$soc" -j12
         shopt -s nullglob
         pkg=(build/cann-ops-transformer*.run)
@@ -44,7 +44,7 @@ npu = Path(importlib.util.find_spec("torch_npu").origin).parent
 cann = Path(os.environ["ASCEND_HOME_PATH"])
 src = Path("csrc").resolve()
 adapter = src / "aclnn_torch_adapter"
-hit = src / "attention" / "hisparse_quant_lightning_indexer_hit"
+hit = src / "attention" / "hisparse_fused_quant_lightning_indexer_hit"
 paths = [src, adapter, cann / "include", npu / "include", npu.parent, sysconfig.get_path("include")]
 os.environ["MAX_JOBS"] = "4"
 load(

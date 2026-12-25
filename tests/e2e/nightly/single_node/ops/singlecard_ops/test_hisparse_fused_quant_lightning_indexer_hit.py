@@ -1115,7 +1115,7 @@ def test_demand_query_rows(npu, heads, routes, length, reserve, group_size):
             meta,
             1,
         )
-        ops.hisparse_quant_lightning_indexer_hit(
+        ops.hisparse_fused_quant_lightning_indexer_hit(
             w,
             qs,
             q,
@@ -1131,7 +1131,7 @@ def test_demand_query_rows(npu, heads, routes, length, reserve, group_size):
             scores,
             *out,
         )
-        ops.hisparse_evict_slots(meta, scores, *out[3:], tables[0], inverse, tags, empty, reserve, group_size)
+        ops.hisparse_find_evict(meta, scores, *out[3:], tables[0], inverse, tags, empty, reserve, group_size)
 
     for stage in ("cold", "reuse", "spill"):
         before = tags.cpu()

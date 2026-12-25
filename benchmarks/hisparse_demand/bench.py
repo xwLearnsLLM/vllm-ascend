@@ -143,7 +143,7 @@ class Case:
         self.copy, self.victims, self.counts = buf(b, 32768), buf(b, 32768), buf(b)
         self.scores = buf(b, 4, x.blocks * PAGE, dtype=torch.uint16)
         self.hit = partial(
-            ns.hisparse_quant_lightning_indexer_hit,
+            ns.hisparse_fused_quant_lightning_indexer_hit,
             x.w,
             x.qs,
             x.query,
@@ -165,7 +165,7 @@ class Case:
             self.counts,
         )
         self.fe = partial(
-            ns.hisparse_evict_slots,
+            ns.hisparse_find_evict,
             self.meta,
             self.scores,
             self.copy,

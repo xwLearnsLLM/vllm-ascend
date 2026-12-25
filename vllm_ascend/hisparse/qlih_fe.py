@@ -136,7 +136,7 @@ class QlihFeGroup:
         worker.join()
         scores = worker.score_buffer(args["index_block_table"].shape[1] * 128)[:batch]
         if self.demand:
-            native.hisparse_quant_lightning_indexer_hit(
+            native.hisparse_fused_quant_lightning_indexer_hit(
                 args["index_weights"],
                 args["query_dequant_scale"],
                 args["query"],
@@ -180,7 +180,7 @@ class QlihFeGroup:
             worker.stream.wait_event(ready)
             try:
                 if self.demand:
-                    native.hisparse_evict_slots(
+                    native.hisparse_find_evict(
                         self.meta[:batch],
                         scores,
                         args["miss_src_ids"],
@@ -237,7 +237,7 @@ def bind_qlih_fe(layers: dict[str, Any], reserve: int | None = None) -> Eviction
         native = ops._load_native()
         demand = reserve is not None
         required = (
-            ("hisparse_prepare_slots", "hisparse_quant_lightning_indexer_hit", "hisparse_evict_slots")
+            ("hisparse_prepare_slots", "hisparse_fused_quant_lightning_indexer_hit", "hisparse_find_evict")
             if demand
             else ("hisparse_fused_quant_lightning_indexer_hit_v1", "hisparse_find_evict_v1")
         )

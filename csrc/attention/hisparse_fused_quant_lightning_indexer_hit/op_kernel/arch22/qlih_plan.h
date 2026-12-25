@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include <cstdint>
+#include "../qlih_contract.h"
+
+// The source-sorted miss prefix of each route is produced by the INT8 LD
+// epilogue. One AIV owns the merge and slot allocation for a request. Only
+// FE may commit the resulting plan to the forward / reverse maps.
+namespace qlih22 {
+constexpr int kTop = qlih::TOPK;
+constexpr int kRoutes = qlih::SMALL_ROUTES;
+constexpr int kWideRoutes = qlih::MAX_ROUTES;
+constexpr int kUnion = kRoutes * kTop;
+constexpr int kPlan = qlih::PLAN_CAPACITY;
+constexpr int kWords = kPlan / 32;
+
+// Packed (source, route) keys make the winner deterministic. Only update
+// the four ancestors of a consumed leaf. Reuse each consumed word for its
+// rank so that all fourteen input rows fit in the original planner UB.
+struct WideMerge {
+    static constexpr int routeBits = 4;
+    static constexpr int leaves = 1 << routeBits;
+    static_assert(kWideRoutes <= leaves);
+    int tree[2 * leaves], pos[leaves], end[leaves];
+
+    __aicore__ inline void Update(int node)
+    {
+        int a = tree[2 * node], b = tree[2 * node + 1];
+        tree[node] = a < b ? a : b;
+    }
+
+    __aicore__ inline bool Init(__ubuf__ const int *src, const int *lengths, int q, int a)
+    {
+        for (int r = 0; r < leaves; ++r) {
+            pos[r] = r * kTop;
+            end[r] = pos[r] + (r < q ? lengths[r] : 0);
+            int x = pos[r] == end[r] ? a : src[pos[r]];
+            if (x < 0 || (pos[r] != end[r] && x >= a)) return false;
+            tree[leaves + r] = (x << routeBits) | r;
+        }
+        for (int i = leaves - 1; i; --i) Update(i);
+        return true;
+    }
+
+    __aicore__ inline int Head() const { return tree[1] >> routeBits; }
+
+    __aicore__ inline bool Consume(__ubuf__ int *src, int rank, int a)
+    {
+        int r = tree[1] & (leaves - 1), x = Head();
+        src[pos[r]++] = rank;
+        int next = pos[r] == end[r] ? a : src[pos[r]];
+        if (next <= x || (pos[r] != end[r] && next >= a)) return false;
+        tree[leaves + r] = (next << routeBits) | r;
+        for (int i = (leaves + r) / 2; i; i >>= 1) Update(i);
+        return true;
+    }
+};
+
+struct Merge {
+    __ubuf__ int32_t *sources;    // [Q, K], only the miss prefix is read
+    __ubuf__ int32_t *slots;      // [Q, K], initially -1 for misses
+    __ubuf__ int32_t *ids;        // sorted union
+    __ubuf__ int32_t *dest;
+    __ubuf__ uint32_t *used;
+    int lengths[kWideRoutes];
+    int routes, capacity;
+
+    __aicore__ inline bool Test(__ubuf__ const uint32_t *set, int slot) const
+    {
+        return (set[slot >> 5] & (1U << (slot & 31))) != 0;
+    }
+
+    __aicore__ inline void Protect(int slot)
+    {
+        used[slot >> 5] |= 1U << (slot & 31);
+    }
+
+
+    // Heads are cached in scalar registers. Only the routes that emitted the
+    // last minimum advance. The sentinel cannot be a valid source.
+    __aicore__ inline int LoadHead(int pos, int end, int last, int length) const
+    {
+        if (pos == end) return length;
+        const int id = sources[pos];
+        return id > last && id < length ? id : -1;
+    }
+
+    __aicore__ inline int MergeFour(int length)
+    {
+        int p0 = 0, p1 = kTop, p2 = 2 * kTop, p3 = 3 * kTop;
+        const int e0 = lengths[0], e1 = p1 + lengths[1], e2 = p2 + lengths[2], e3 = p3 + lengths[3];
+        int h0 = LoadHead(p0, e0, -1, length);
+        int h1 = LoadHead(p1, e1, -1, length);
+        int h2 = LoadHead(p2, e2, -1, length);
+        int h3 = LoadHead(p3, e3, -1, length);
+        int n = 0;
+        while (true) {
+            const int a = h0 < h1 ? h0 : h1;
+            const int b = h2 < h3 ? h2 : h3;
+            const int next = a < b ? a : b;
+            if (next == length) return n;
+            if (next < 0 || n == capacity) return -1;
+            if (h0 == next) {
+                slots[p0++] = n;
+                h0 = LoadHead(p0, e0, next, length);
+            }
+            if (h1 == next) {
+                slots[p1++] = n;
+                h1 = LoadHead(p1, e1, next, length);
+            }
+            if (h2 == next) {
+                slots[p2++] = n;
+                h2 = LoadHead(p2, e2, next, length);
+            }
+            if (h3 == next) {
+                slots[p3++] = n;
+                h3 = LoadHead(p3, e3, next, length);
+            }
+            ids[n++] = next;
+        }
+    }
+
+    // Replace each prefix position with its rank. A shared source has one
+    // destination even when all four causal queries selected it.
+    __aicore__ inline int MergePrefixes(int length)
+    {
+        if (routes == kRoutes) return MergeFour(length);
+        int pos[kRoutes] = {};
+        int n = 0;
+        while (true) {
+            int next = length;
+            for (int r = 0; r < routes; ++r) {
+                if (pos[r] == lengths[r]) continue;
+                const int id = sources[r * kTop + pos[r]];
+                if (id < 0 || id >= length || (n && id <= ids[n - 1])) return -1;
+                if (id < next) next = id;
+            }
+            if (next == length) return n;
+            if (n == capacity) return -1;
+            for (int r = 0; r < routes; ++r) {
+                const int ix = r * kTop + pos[r];
+                if (pos[r] < lengths[r] && sources[ix] == next) {
+                    slots[ix] = n;
+                    ++pos[r];
+                }
+            }
+            ids[n++] = next;
+        }
+    }
+};
+}  // namespace qlih22

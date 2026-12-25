@@ -16,8 +16,8 @@ A higher target leaves less space for cached hits.
 | Operator | Reads | Produces |
 | --- | --- | --- |
 | `HisparsePrepareSlots` on AICPU | Core block tables, state rows, physical host tags and page history | Copy-SFA tables, active query ends, a temporary token-to-slot map, empty slot IDs and row metadata |
-| `HisparseQuantLightningIndexerHit` on AI Core | INT8 or FP8 indexer inputs, active rows, temporary map, empty IDs and row metadata | Per-route TopK IDs, destination slots and Miss counts, a per-request unique copy plan and score keys |
-| `HisparseEvictSlots` on AICPU | Copy plan, scores, page translation and current physical tags | Updated physical tags for the next visit to this group |
+| `HisparseFusedQuantLightningIndexerHit` on AI Core | INT8 or FP8 indexer inputs, active rows, temporary map, empty IDs and row metadata | Per-route TopK IDs, destination slots and Miss counts, a per-request unique copy plan and score keys |
+| `HisparseFindEvict` on AICPU | Copy plan, scores, page translation and current physical tags | Updated physical tags for the next visit to this group |
 
 - The native `device_global_indices` holds one physical host row per hot slot. Invalid entries are `-1`.
   Preparation enumerates free IDs each time. No free list or per-token inverse survives a step.

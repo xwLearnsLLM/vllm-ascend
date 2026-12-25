@@ -1,0 +1,42 @@
+#include "qlih_shapes.h"
+#include "register/op_impl_registry.h"
+
+namespace ops {
+namespace {
+ge::graphStatus InferHitShape(gert::InferShapeContext *context)
+{
+    using namespace qlih;
+    using namespace qlih::demand;
+    if (context == nullptr) return ge::GRAPH_FAILED;
+    const auto *query = context->GetInputShape(QUERY);
+    const auto *table = context->GetInputShape(INDEX_TABLE);
+    if (!query || !table || query->GetDimNum() != 3 || table->GetDimNum() != 2) return ge::GRAPH_FAILED;
+    for (size_t i = 0; i < OUTPUT_COUNT; ++i) if (!context->GetOutputShape(i)) return ge::GRAPH_FAILED;
+    const int64_t b = table->GetDim(0), t = query->GetDim(0);
+    const auto *attrs = context->GetAttrs();
+    if (!attrs) return ge::GRAPH_FAILED;
+    const auto *routes = attrs->GetAttrPointer<int64_t>(3);
+    if (!routes || *routes < SMALL_ROUTES || *routes > MAX_ROUTES) return ge::GRAPH_FAILED;
+    *context->GetOutputShape(SCORE_KEYS) = gert::Shape({b, *routes, table->GetDim(1) * BLOCK_SIZE});
+    *context->GetOutputShape(TOPK_SRC) = gert::Shape({t, 1, TOPK});
+    *context->GetOutputShape(TOPK_DST) = gert::Shape({t, 1, TOPK});
+    *context->GetOutputShape(TOPK_COUNTS) = gert::Shape({t});
+    *context->GetOutputShape(MISS_SRC) = gert::Shape({b, PLAN_CAPACITY});
+    *context->GetOutputShape(MISS_DST) = gert::Shape({b, PLAN_CAPACITY});
+    *context->GetOutputShape(MISS_COUNTS) = gert::Shape({b});
+    return ge::GRAPH_SUCCESS;
+}
+
+ge::graphStatus InferHitDtype(gert::InferDataTypeContext *context)
+{
+    if (context == nullptr) return ge::GRAPH_FAILED;
+    for (size_t i = 0; i < qlih::demand::OUTPUT_COUNT; ++i)
+        context->SetOutputDataType(i, i == qlih::demand::SCORE_KEYS ? ge::DT_UINT16 : ge::DT_INT32);
+    return ge::GRAPH_SUCCESS;
+}
+} // namespace
+
+IMPL_OP_INFERSHAPE(HisparseFusedQuantLightningIndexerHit)
+    .InferShape(InferHitShape)
+    .InferDataType(InferHitDtype);
+} // namespace ops

@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include "../op_kernel/qlih_contract.h"
+#include "../op_kernel/qlih_tiling.h"
+#include <cstddef>
+
+namespace qlih::demand {
+enum Input : size_t {
+    WEIGHTS, QUERY_SCALE, QUERY, KEY_SCALE, KEY, INDEX_TABLE,
+    QUERY_ENDS, KEY_LENGTHS, VALID_ROWS, SLOTS, EMPTY_SLOTS, META, INPUT_COUNT
+};
+enum Output : size_t {
+    SCORE_KEYS, TOPK_SRC, TOPK_DST, TOPK_COUNTS, MISS_SRC, MISS_DST, MISS_COUNTS, OUTPUT_COUNT
+};
+} // namespace qlih::demand
