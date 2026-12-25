@@ -4,11 +4,13 @@ Source discovery never requires generated JSON. Explicit build commands write
 delivery metadata under build/generated; wheels carry that metadata as data/.
 """
 
+from functools import lru_cache
 from pathlib import Path
 
 PACKAGE_ROOT = Path(__file__).resolve().parent
 
 
+@lru_cache(maxsize=1)
 def source_root():
     root = PACKAGE_ROOT.parent
     return root if (root / "pyproject.toml").is_file() and (root / "csrc").is_dir() else None
@@ -21,6 +23,11 @@ def generated_root(root=None):
     return root / "build/generated"
 
 
+@lru_cache(maxsize=1)
+def _installed_data_root():
+    return data_root(source_root()) if source_root() is not None else PACKAGE_ROOT / "data"
+
+
 def data_root(root=None):
     if root is not None:
         root = Path(root)
@@ -29,7 +36,7 @@ def data_root(root=None):
         if legacy.is_dir() and not (root / "pyproject.toml").is_file():
             return legacy
         return generated_root(root) / "flashinfer/data"
-    return data_root(source_root()) if source_root() is not None else PACKAGE_ROOT / "data"
+    return _installed_data_root()
 
 
 def recipe_root(root=None):

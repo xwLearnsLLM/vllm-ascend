@@ -13,6 +13,7 @@ from flashinfer.runtime import (
     get_global_registry,
 )
 from flashinfer.runtime.runner import resolve_operator_runner, selection_options
+from flashinfer.runtime.signature import _NPU_LAYOUTS, _physical_layouts
 from .catalog import definition
 from .definition import Invocation, torch_attribute
 
@@ -32,7 +33,7 @@ def allocate_output(specification):
     return output
 
 
-def metadata(name, arguments, *, check_layouts=False):
+def metadata(name, arguments, *, check_layouts=False, formats=None):
     operator = definition(name)
     if operator.infer is None:
         raise SchemaError("operator uses its existing domain frontend: " + operator.op)
@@ -40,15 +41,33 @@ def metadata(name, arguments, *, check_layouts=False):
     if check_layouts:
         import torch
 
+        npu_backend = torch._C._get_privateuse1_backend_name()
         layouts = {}
+        pending = []
         for key, tensor in arguments.items():
             if isinstance(tensor, torch.Tensor):
-                if tensor.device.type == torch._C._get_privateuse1_backend_name():
-                    import torch_npu
-
-                    layouts[key] = {2: "ND", 29: "NZ"}.get(torch_npu.get_npu_format(tensor), "unknown")
+                if tensor.device.type == npu_backend:
+                    layouts[key] = None
+                    pending.append((key, tensor))
                 else:
                     layouts[key] = "ND" if tensor.is_contiguous() else "strided"
+        if pending:
+            from flashinfer.runtime.signature import batch_format_codes
+
+            operands = tuple(tensor for _, tensor in pending)
+            codes = None
+            if formats is not None:
+                codes = tuple(formats.get(id(tensor)) for tensor in operands)
+                if any(code is None for code in codes):
+                    codes = None
+            if codes is None:
+                codes = batch_format_codes(operands)
+            if codes is None:
+                import torch_npu
+
+                codes = tuple(torch_npu.get_npu_format(tensor) for tensor in operands)
+            for (key, _), code in zip(pending, codes):
+                layouts[key] = _NPU_LAYOUTS.get(code, "unknown")
     invocation = operator.infer(arguments, layouts)
     if not isinstance(invocation, Invocation) or len(invocation.outputs) != len(operator.output_names):
         raise SchemaError("operator infer hook must return logical inputs and output metadata")
@@ -91,12 +110,12 @@ def metadata(name, arguments, *, check_layouts=False):
     return tensors, invocation
 
 
-def signature(name, arguments, *, deferred=False):
+def signature(name, arguments, *, deferred=False, formats=None):
     operator = definition(name)
-    tensors, invocation = metadata(name, arguments, check_layouts=True)
+    tensors, invocation = metadata(name, arguments, check_layouts=True, formats=formats)
 
     def build():
-        return _invocation_signature(operator, tensors, invocation)
+        return _invocation_signature(operator, tensors, invocation, formats)
 
     return (build if deferred else build()), tensors, invocation
 
@@ -107,17 +126,27 @@ def _invocation_options(invocation):
     return options
 
 
-def _invocation_signature(operator, tensors, invocation):
+def _invocation_signature(operator, tensors, invocation, formats=None):
     facts = _invocation_options(invocation)
     facts["tensor_contract"] = "supported"
     facts["tensor_contiguity"] = "".join("x" if t is None else "1" if t.is_contiguous() else "0" for t in tensors)
-    result = build_signature(operator.op, tensors, inference=invocation.inference, specializations=facts)
     output_count = len(invocation.outputs)
-    return replace(
-        result,
-        dtypes=tuple("none" if t is None else d for t, d in zip(tensors, result.dtypes)),
-        physical_layouts=result.physical_layouts[:-output_count] + ("ND",) * output_count,
+    split = len(tensors) - output_count
+    inputs_physical = _physical_layouts(tensors[:split], formats)
+    result = build_signature(
+        operator.op,
+        tensors,
+        inference=invocation.inference,
+        specializations=facts,
+        physical_layouts=inputs_physical + ("ND",) * output_count,
+        absent_dtype="none",
     )
+    physical = result.physical_layouts
+    if not any(inputs_physical) and not any(_physical_layouts(tensors[split:])):
+        physical = ("ND",) * output_count
+    if physical is result.physical_layouts:
+        return result
+    return replace(result, physical_layouts=physical)
 
 
 def execute(name, arguments):
@@ -197,16 +226,29 @@ def public_function(name):
     )
     output_names = tuple(record["output_names"])
 
+    operator_identity = record["op"]
+    hooks = []
+
     def call(*args, **kwargs):
+        if not hooks:
+            from flashinfer.aclnn._ops import ensure_registered
+            from .fastpath import MISS, fast_call
+
+            ensure_registered()
+            hooks.append((MISS, fast_call))
+        MISS, fast_call = hooks[0]
+
+        result = fast_call(operator_identity, args, kwargs)
+        if result is not MISS:
+            return result
+
         import torch
-        from flashinfer.aclnn._ops import ensure_registered
 
         bound = public_signature.bind(*args, **kwargs)
         bound.apply_defaults()
         arguments = dict(bound.arguments)
         out = arguments.pop("out")
         arguments["backend"] = getattr(arguments.get("backend"), "value", arguments.get("backend"))
-        ensure_registered()
         if out is None:
             if not any(isinstance(v, torch.Tensor) for v in arguments.values()):
                 _, invocation = metadata(op, arguments, check_layouts=True)

@@ -75,6 +75,18 @@ def _parse_dispatch_order(raw: str) -> tuple[str, ...]:
     return order
 
 
+def fastpath_disabled() -> bool:
+    return os.environ.get("FLASHINFER_NPU_DISABLE_FASTPATH", "0") == "1"
+
+
+def value_validation_enabled() -> bool:
+    return os.environ.get("FLASHINFER_NPU_VALIDATE_VALUES", "0") == "1"
+
+
+def fastpath_query_formats_forced() -> bool:
+    return os.environ.get("FLASHINFER_NPU_FASTPATH_QUERY_FORMATS", "0") == "1"
+
+
 def allow_custom_kernels() -> bool:
     """允许自定义 kernel 参与 auto 竞争。
 
@@ -103,6 +115,8 @@ def format_config() -> str:
             ("jit_disabled", jit_disabled()),
             ("jit_cache_size", jit_cache_size()),
             ("dispatch_order", ",".join(dispatch_order())),
+            ("fastpath_disabled", fastpath_disabled()),
+            ("value_validation", value_validation_enabled()),
             ("tuning_dir", tuning_dir()),
             ("online_tuning", online_tuning_enabled()),
         )

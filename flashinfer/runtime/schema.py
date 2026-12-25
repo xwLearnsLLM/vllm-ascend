@@ -101,6 +101,14 @@ def _fingerprint(value):
     ).hexdigest()
 
 
+def _cached_fingerprint(record):
+    cached = record.__dict__.get("_fingerprint_cache")
+    if cached is None:
+        cached = _fingerprint(record.to_dict())
+        object.__setattr__(record, "_fingerprint_cache", cached)
+    return cached
+
+
 def _hash_field(name, value):
     if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
         raise SchemaError(f"{name} must be lowercase SHA-256")
@@ -121,7 +129,7 @@ class _Record:
 
     @property
     def fingerprint(self):
-        return _fingerprint(self.to_dict())
+        return _cached_fingerprint(self)
 
 
 @dataclass(frozen=True)
@@ -1556,4 +1564,4 @@ class KernelDescriptor:
 
     @property
     def fingerprint(self):
-        return _fingerprint(self.to_dict())
+        return _cached_fingerprint(self)

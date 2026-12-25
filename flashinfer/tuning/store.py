@@ -68,6 +68,7 @@ def reload_tuning_records():
     global _revision
     _revision += 1
     _lookup.cache_clear()
+    _release_cache.clear()
     from ..runtime.dispatch import clear_dispatch_cache
 
     clear_dispatch_cache()
@@ -291,30 +292,51 @@ def _read_database(path, source, signature, hardware, identities, rejections):
     return None
 
 
+_release_cache = {}
+
+
 def _release_database(root, hardware, rejections):
+    try:
+        status = (Path(root) / "manifest.json").stat()
+        stamp = (status.st_ino, status.st_mtime_ns, status.st_size)
+    except (OSError, ValueError, TypeError):
+        stamp = None
+    key = None if stamp is None else (_revision, str(root), hardware.soc_model, stamp)
+    entry = _release_cache.get(key) if key is not None else None
+    if entry is None:
+        path, reasons, cacheable = _release_database_uncached(root, hardware)
+        if key is not None and cacheable:
+            if len(_release_cache) >= 32:
+                _release_cache.clear()
+            _release_cache[key] = (path, reasons)
+    else:
+        path, reasons = entry
+    for reason in reasons:
+        _reject(rejections, "release", "-", reason)
+    return path
+
+
+def _release_database_uncached(root, hardware):
+    reasons = []
     try:
         manifest_path = Path(root) / "manifest.json"
         if not manifest_path.is_file():
-            return None
+            return None, (), True
         manifest = json.loads(manifest_path.read_text())
         if type(manifest["schema_version"]) is not int or manifest["schema_version"] != _SCHEMA_VERSION:
-            _reject(
-                rejections,
-                "release",
-                "-",
-                "manifest schema_version=%s expected=%s" % (manifest["schema_version"], _SCHEMA_VERSION),
-            )
-            return None
+            reasons.append("manifest schema_version=%s expected=%s" % (manifest["schema_version"], _SCHEMA_VERSION))
+            return None, tuple(reasons), True
         socs = manifest["socs"]
         if not isinstance(socs, list) or any(
             not isinstance(soc, str) or not re.fullmatch(r"[A-Za-z0-9_]+", soc) for soc in socs
         ):
             raise ValueError("invalid SoC manifest")
         if hardware.soc_model in socs:
-            return Path(root) / hardware.soc_model / "measurements.sqlite3"
+            return Path(root) / hardware.soc_model / "measurements.sqlite3", (), True
     except (OSError, ValueError, KeyError, TypeError):
-        _reject(rejections, "release", "-", "发版清单不可读或格式损坏")
-    return None
+        reasons.append("发版清单不可读或格式损坏")
+        return None, tuple(reasons), False
+    return None, tuple(reasons), True
 
 
 @lru_cache(maxsize=512)
@@ -334,7 +356,8 @@ def _lookup(path, release_root, revision, signature, hardware, identities):
 
 
 def _resolve_tuning_records(signature, hardware, registry=None):
-    if not _db_path():
+    token = tuning_cache_token()
+    if not token[0]:
         return _TuningResolution()
     if registry is None:
         from ..runtime.registry import get_global_registry
@@ -351,7 +374,7 @@ def _resolve_tuning_records(signature, hardware, registry=None):
         )
         for d in registry.descriptors(op=signature.op)
     )
-    return _lookup(*tuning_cache_token(), signature, hardware, identities)
+    return _lookup(*token, signature, hardware, identities)
 
 
 def read_tuning_record(signature, hardware, *, registry=None):
@@ -370,18 +393,22 @@ class _TuningHit(str):
     def __new__(cls, resolution):
         record = json.loads(_json(resolution.record))
         hit = str.__new__(cls, record["result"]["winner"])
-        hit.record = record
         hit.resolution = replace(resolution, record=record)
         return hit
 
 
-def query_tuning_record(signature: InputSignature, hardware: HardwareSignature, *, registry=None) -> Optional[str]:
-    """Return a valid local/release champion ID; missing/stale/inconclusive -> None."""
+def resolve_tuning_champion(signature: InputSignature, hardware: HardwareSignature, *, registry=None):
     resolution = _resolve_tuning_records(signature, hardware, registry)
     record = resolution.record
     if record is None or record["result"]["winner"] is None:
-        return None
-    return _TuningHit(resolution)
+        return None, resolution
+    hit = _TuningHit(resolution)
+    return hit, hit.resolution
+
+
+def query_tuning_record(signature: InputSignature, hardware: HardwareSignature, *, registry=None) -> Optional[str]:
+    """Return a valid local/release champion ID; missing/stale/inconclusive -> None."""
+    return resolve_tuning_champion(signature, hardware, registry=registry)[0]
 
 
 def _evidence_description(record):

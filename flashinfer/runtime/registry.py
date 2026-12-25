@@ -74,6 +74,8 @@ class KernelRegistry:
         # 注册计数：dispatch 决策缓存 key 的组成部分，注册变化自动使旧缓存失效
         self._revision = 0
         self._lock = threading.Lock()
+        self._views = {}
+        self._views_revision = 0
         for descriptor in descriptors:
             self.register(descriptor)
 
@@ -147,8 +149,28 @@ class KernelRegistry:
         descriptor = self.get(kernel_id)
         return descriptor.graph_capability, descriptor.graph_param_updates
 
+    def _view(self, key, build):
+        revision = self._revision
+        if self._views_revision != revision:
+            self._views.clear()
+            self._views_revision = revision
+        entry = self._views.get(key)
+        if entry is not None and entry[0] == revision:
+            return entry[1]
+        value = build()
+        if len(self._views) >= 1024:
+            self._views.clear()
+        self._views[key] = (revision, value)
+        return value
+
     def descriptors(self, op: Optional[str] = None) -> Tuple[KernelDescriptor, ...]:
-        values: Iterable[KernelDescriptor] = self._descriptors.values()
+        if op is not None and not isinstance(op, str):
+            return self._descriptors_uncached(op)
+        return self._view(("descriptors", op), lambda: self._descriptors_uncached(op))
+
+    def _descriptors_uncached(self, op: Optional[str]) -> Tuple[KernelDescriptor, ...]:
+        with self._lock:
+            values: Iterable[KernelDescriptor] = tuple(self._descriptors.values())
         if op is not None:
             values = tuple(d for d in values if d.op == op)
         return tuple(sorted(values, key=lambda d: d.kernel_id))
@@ -167,6 +189,11 @@ class KernelRegistry:
         从登记记录派生，冻结后新接入的 external/custom 立即出现在视图中，
         仍由同一个 revision 使 dispatch 缓存失效。
         """
+        if op is not None and not isinstance(op, str):
+            return self._stacks_uncached(op)
+        return self._view(("stacks", op), lambda: self._stacks_uncached(op))
+
+    def _stacks_uncached(self, op: Optional[str]) -> Tuple[ImplementationStack, ...]:
         groups: Dict[str, list] = {}
         for descriptor in self.descriptors(op):
             groups.setdefault(self.stack_id_for(descriptor.kernel_id), []).append(descriptor)

@@ -5,7 +5,15 @@ import sys
 
 from .. import config
 from . import signature as signatures
-from .dispatch import admit_operator_profile, dispatch, operator_runner_profiles, remember_operator_runner
+from .dispatch import (
+    _backend_policy,
+    _dispatch_with_context,
+    _selection_context,
+    admit_operator_profile,
+    dispatch,
+    operator_runner_profiles,
+    remember_operator_runner,
+)
 from .hardware import current_hardware
 from .registry import get_global_registry
 from .schema import DispatchError
@@ -98,7 +106,7 @@ def _argument_key(value, torch, plain_types, tensors):
     raise _Uncacheable
 
 
-def _argument_profile(args, attributes):
+def _argument_profile(args, attributes, known=None):
     """Snapshot NPU metadata, optional/container structure and typed scalar values."""
     torch = sys.modules.get("torch")
     if torch is None:
@@ -127,43 +135,73 @@ def _argument_profile(args, attributes):
             return None
         metadata = tuple((type(t), t.dtype, t.shape, t.stride()) for t in tensors)
         batch = signatures._batch_format_query
-        if batch is not None:
-            formats = tuple(batch[1](tensors))
-        else:
-            npu = sys.modules.get("torch_npu")
-            if npu is None:
-                return None
-            formats = tuple(int(npu.get_npu_format(t)) for t in tensors)
+        formats = None
+        if known is not None and batch is not None:
+            formats = tuple(known.get(id(t)) for t in tensors)
+            if any(code is None for code in formats):
+                formats = None
+        if formats is None:
+            if batch is not None:
+                formats = tuple(batch[1](tensors))
+            else:
+                npu = sys.modules.get("torch_npu")
+                if npu is None:
+                    return None
+                formats = tuple(int(npu.get_npu_format(t)) for t in tensors)
     except (_Uncacheable, RuntimeError, RecursionError):
         return None
     return device, structure, metadata, formats
 
 
 def resolve_operator_runner(
-    op, args, attributes, request, *, backend, kernel_id, hardware, facts=(), select=None, fallback=run_selected
+    op,
+    args,
+    attributes,
+    request,
+    *,
+    backend,
+    kernel_id,
+    hardware,
+    facts=(),
+    select=None,
+    fallback=run_selected,
+    formats=None,
 ):
     """Return (kernel ID, callable). A callable request builds the full signature on a miss."""
     registry = get_global_registry()
     selector = (op, backend, kernel_id)
     valid_selector = (backend is None or isinstance(backend, str)) and (kernel_id is None or isinstance(kernel_id, str))
     profile = (
-        _argument_profile(args, attributes)
+        _argument_profile(args, attributes, formats)
         if facts is not None and valid_selector and not config.dispatch_cache_disabled()
         else None
     )
+    context = policy = order = None
+    if profile is not None:
+        try:
+            policy = _backend_policy(backend)
+            order = config.dispatch_order()
+            context = _selection_context(hardware, policy, kernel_id, False, registry, order)
+        except Exception:
+            context = policy = order = None
     if profile is not None:
         profile = (profile, facts, None if callable(request) else request)
-        profiles = operator_runner_profiles(registry, selector, hardware)
+        profiles = operator_runner_profiles(registry, selector, hardware, context)
         if profiles is not None:
             hit = profiles.get(profile)
             if hit is not None:
                 return hit
     signature = request() if callable(request) else request
     select = dispatch if select is None else select
-    decision = select(signature, hardware, backend=backend, kernel_id=kernel_id, registry=registry)
+    if select is dispatch and context is not None:
+        decision = _dispatch_with_context(signature, hardware, policy, kernel_id, False, registry, order, context)
+    else:
+        decision = select(signature, hardware, backend=backend, kernel_id=kernel_id, registry=registry)
     kid = decision.kernel_id
     profiles = (
-        admit_operator_profile(registry, selector, hardware, signature, decision) if profile is not None else None
+        admit_operator_profile(registry, selector, hardware, signature, decision, context)
+        if profile is not None
+        else None
     )
     if profiles is None:
         if fallback is run_selected:

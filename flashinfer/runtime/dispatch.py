@@ -15,14 +15,15 @@
 
 from __future__ import annotations
 
+import sys
 import threading
 from dataclasses import dataclass, replace
 from typing import Dict, Optional, Tuple, Union
 from weakref import WeakKeyDictionary
 
 from .. import config
-from ..tuning import query_tuning_record, tuning_cache_token
-from ..tuning.store import _evidence_description, _resolve_tuning_records
+from ..tuning import tuning_cache_token
+from ..tuning.store import _evidence_description, resolve_tuning_champion
 from .hardware import HardwareSignature
 from .registry import ImplementationStack, KernelRegistry, get_global_registry
 from .schema import Backend, CompileMode, DispatchError, KernelDescriptor
@@ -168,13 +169,15 @@ def _operator_context(registry, selector, hardware):
     return _selection_context(hardware, _backend_policy(backend), kernel_id, False, registry, config.dispatch_order())
 
 
-def operator_runner_profiles(registry, selector, hardware):
+def operator_runner_profiles(registry, selector, hardware, context=None):
     """Return admitted profiles only while the dispatch policy that selected them is active."""
     group = registry._operator_runner_profiles.get(selector)
     if group is None or config.dispatch_cache_disabled():
         return None
     selected_context, profiles = group
-    return profiles if _operator_context(registry, selector, hardware) == selected_context else None
+    if context is None:
+        context = _operator_context(registry, selector, hardware)
+    return profiles if context == selected_context else None
 
 
 def _put_bounded(entries, key, value):
@@ -183,11 +186,12 @@ def _put_bounded(entries, key, value):
     entries[key] = value
 
 
-def admit_operator_profile(registry, selector, hardware, signature, decision):
+def admit_operator_profile(registry, selector, hardware, signature, decision, context=None):
     """Get the active cache after selection, or for an already fixed runner identity."""
     if config.dispatch_cache_disabled():
         return None
-    context = _operator_context(registry, selector, hardware)
+    if context is None:
+        context = _operator_context(registry, selector, hardware)
     with _cache_lock:
         if decision is not None:
             recorded = _decision_cache.get(registry, {}).get((signature, context))
@@ -226,9 +230,14 @@ def dispatch(
     policy = _backend_policy(backend)
     # 每次读取并验证；快照同时用于缓存 key 与本次排序，避免配置串用。
     order = config.dispatch_order()
+    return _dispatch_with_context(signature, hardware, policy, kernel_id, allow_reference, registry, order, None)
+
+
+def _dispatch_with_context(signature, hardware, policy, kernel_id, allow_reference, registry, order, context):
     cache_key = None
     if not config.dispatch_cache_disabled():
-        context = _selection_context(hardware, policy, kernel_id, allow_reference, registry, order)
+        if context is None:
+            context = _selection_context(hardware, policy, kernel_id, allow_reference, registry, order)
         cache_key = (signature, context)
         with _cache_lock:
             registry_cache = _decision_cache.get(registry)
@@ -351,12 +360,9 @@ def _dispatch_uncached(
 
     # 4. 查询只发生在 capability/policy 过滤之后，记录不能复活已淘汰的实现。
     #    tuning 仅给冠军 ID，其余后备仍按同一确定性启发式排序。
-    tuned_kernel_id = query_tuning_record(signature, hardware, registry=registry)
+    tuned_kernel_id, resolution = resolve_tuning_champion(signature, hardware, registry=registry)
     tuned = next((d for d in survivors if d.kernel_id == tuned_kernel_id), None)
-    resolution = getattr(tuned_kernel_id, "resolution", None)
-    if tuned_kernel_id is None:
-        resolution = _resolve_tuning_records(signature, hardware, registry)
-    evidence = resolution.record if resolution is not None else None
+    evidence = resolution.record
 
     # 第一级：一个来源只有在至少一个实现可用时才可选。栈的比较边界取
     # 最优可用实现的排序键；不能用 Backend/静态栈 priority 替代，否则
@@ -386,11 +392,10 @@ def _dispatch_uncached(
             reason += "；tuning 记录 %s 不在当前可用候选中" % tuned_kernel_id
         elif evidence is not None and evidence["result"]["winner"] is None:
             reason += "；" + _evidence_description(evidence)
-    if resolution is not None:
-        if evidence is not None:
-            reason += "；tuning source=%s" % resolution.source
-        if resolution.rejections:
-            reason += "；" + "；".join(resolution.rejections)
+    if evidence is not None:
+        reason += "；tuning source=%s" % resolution.source
+    if resolution.rejections:
+        reason += "；" + "；".join(resolution.rejections)
 
     # 后备是既有的逐 kernel 顺序，不能因分栈而把同栈后备强行提前。
     ordered = sorted(survivors, key=lambda d: _sort_key(d, order))
@@ -589,3 +594,6 @@ def clear_dispatch_cache() -> None:
         for registry in _decision_cache:
             registry._operator_runner_profiles.clear()
         _decision_cache.clear()
+    fastpath = sys.modules.get("flashinfer.operators.fastpath")
+    if fastpath is not None:
+        fastpath.invalidate()

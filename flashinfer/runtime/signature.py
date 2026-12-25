@@ -109,7 +109,7 @@ def tensor_spec(tensor: Any) -> Tuple[str, Tuple[int, ...]]:
     return dtype, tuple(map(int, getattr(tensor, "shape", ())))
 
 
-_NPU_LAYOUTS = {2: "ND", 29: "NZ"}
+_NPU_LAYOUTS = {0: "ND", 1: "ND", 2: "ND", 29: "NZ", 30: "ND"}
 # Installed only after the optional native adapter has been verified and loaded.
 _batch_format_query = None
 
@@ -118,7 +118,7 @@ def _tensor_physical_layout(tensor: Any) -> str:
     """只查询 NPU 张量元数据；host / 假张量不依赖 torch_npu。
 
     实测 torch_npu.get_npu_format 返回 Format(IntEnum)，旧版可能返回 int；
-    ND=2，FRACTAL_NZ=29。其他格式（包括 NZ 的 C0 变体）不合并。
+    ND=2，FRACTAL_NZ=29。NCHW/NHWC/NCDHW 与 ND 同归一到 "ND"，NZ 的 C0 变体不合并。
     """
     if getattr(getattr(tensor, "device", None), "type", None) not in (
         "npu",
@@ -134,22 +134,41 @@ def _tensor_physical_layout(tensor: Any) -> str:
         return ""
 
 
-def _physical_layouts(tensors):
-    if _batch_format_query is not None and tensors:
-        torch, query = _batch_format_query  # pylint: disable=unpacking-non-sequence
-        plain_types = (torch.Tensor, torch.nn.Parameter)
-        if (
-            all(type(t) in plain_types for t in tensors)
-            and tensors[0].device.type in ("npu", "privateuseone")
-            and all(t.device == tensors[0].device for t in tensors)
-            and not torch.overrides.has_torch_function(tensors)
-            and not torch.utils._python_dispatch.is_in_torch_dispatch_mode()
-        ):
-            try:
-                return tuple(_NPU_LAYOUTS.get(code, "") for code in query(tensors))
-            except RuntimeError:
-                # Preserve per-operand unknown formats if one query fails.
-                pass
+def batch_format_codes(tensors):
+    if _batch_format_query is None or not tensors:
+        return None
+    torch, query = _batch_format_query  # pylint: disable=unpacking-non-sequence
+    plain_types = (torch.Tensor, torch.nn.Parameter)
+    if (
+        all(type(t) in plain_types for t in tensors)
+        and tensors[0].device.type in ("npu", "privateuseone")
+        and all(t.device == tensors[0].device for t in tensors)
+        and not torch.overrides.has_torch_function(tensors)
+        and not torch.utils._python_dispatch.is_in_torch_dispatch_mode()
+    ):
+        try:
+            codes = tuple(query(tensors))
+        except RuntimeError:
+            # Preserve per-operand unknown formats if one query fails.
+            return None
+        return codes if len(codes) == len(tensors) else None
+    return None
+
+
+def _physical_layouts(tensors, known=None):
+    if known is not None and tensors:
+        layouts = []
+        for tensor in tensors:
+            code = known.get(id(tensor))
+            if code is None:
+                layouts = None
+                break
+            layouts.append(_NPU_LAYOUTS.get(code, ""))
+        if layouts is not None:
+            return tuple(layouts)
+    codes = batch_format_codes(tensors)
+    if codes is not None:
+        return tuple(_NPU_LAYOUTS.get(code, "") for code in codes)
     return tuple(map(_tensor_physical_layout, tensors))
 
 
@@ -185,6 +204,9 @@ def build_signature(
     layouts: Optional[Iterable[str]] = None,
     specializations: Optional[Dict[str, Any]] = None,
     inference: Optional[InferenceSpec] = None,
+    *,
+    physical_layouts: Optional[Iterable[str]] = None,
+    absent_dtype: Optional[str] = None,
 ) -> InputSignature:
     """从调用实参构建签名。``layouts`` 与张量一一对应，缺省为空串。
 
@@ -194,10 +216,17 @@ def build_signature(
     """
     tensors = tuple(tensors)
     specs = tuple(map(tensor_spec, tensors))
+    if absent_dtype is not None:
+        specs = tuple((absent_dtype, spec[1]) if tensor is None else spec for tensor, spec in zip(tensors, specs))
     layout_tuple = tuple(str(v) for v in layouts) if layouts is not None else ("",) * len(tensors)
     if len(layout_tuple) != len(tensors):
         raise ValueError("layouts 数量与张量数量不一致")
-    physical = _physical_layouts(tensors)
+    if physical_layouts is None:
+        physical = _physical_layouts(tensors)
+    else:
+        physical = tuple(str(v) for v in physical_layouts)
+        if len(physical) != len(tensors):
+            raise ValueError("physical_layouts 数量与张量数量不一致")
     options = tuple(sorted((str(k), str(v)) for k, v in specializations.items())) if specializations else ()
     if inference is None:
         return _tensor_signature(op, specs, layout_tuple, physical, options)
