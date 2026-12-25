@@ -2,7 +2,8 @@
 
 ## 产品支持情况
 
-Ascend950DT / Ascend950PR（A5），推理专用。安装 `catlass-dsl` extra（`ascend-catlass==2.3.0`），加载 CANN 与 TorchNPU 环境，并启用 JIT。支持 eager 和预热后的 ACL Graph。
+- **Ascend950DT / Ascend950PR（A5）**：`catlass_dsl` JIT 后端，Group-128 **FP8 E4M3FN** 656 字节分页缓存。需要 `catlass-dsl` extra（`ascend-catlass==2.3.0`）并启用 JIT，支持 eager 和预热后的 ACL Graph。
+- **Ascend910B（A2） / Ascend910C（A3）**：`ascendc` AOT 后端（共享 `arch22` 源码，A2 已实机验证，A3 已交叉编译、真机待验证），Group-128 **有符号 INT8** 656 字节分页缓存，支持 `N1 ∈ {4, 8, 16, 64}`、变长 `cu_seqlens_q` 与尾部 padding 行。推理专用。
 
 ## 功能说明
 
@@ -44,35 +45,37 @@ flashinfer.glm_v5.mixed_quant_sparse_flash_mla(
 
 | 参数 | 类型、形状及约束 |
 | --- | --- |
-| `query` | BF16，TND `[T,64,576]`，`B` 和 `T` 均为正数且小于 `2**31`。RoPE 已由调用方编码。 |
-| `ori_kv`、`cmp_kv` | 各自的分页缓存 `[P,128,1,656]`，`1 ≤ P < 2**25`，`uint8` 或保留相同原始字节的 `float8_e4m3fn` 视图。 |
+| `query` | BF16，TND `[T,N1,576]`，`B` 和 `T` 均为正数且小于 `2**31`。A5 固定 `N1=64`；A2/A3（INT8 路径）支持 `N1 ∈ {4, 8, 16, 64}`。RoPE 已由调用方编码。 |
+| `ori_kv`、`cmp_kv` | 各自的分页缓存 `[P,128,1,656]`，`1 ≤ P < 2**25`。A5 接受 `uint8` 或 `float8_e4m3fn`（FP8 E4M3FN NoPE，支持首轴非连续页）；A2/A3 接受连续 `int8`（有符号 INT8 NoPE）。 |
 | `ori_block_table`、`cmp_block_table` | INT32 `[B,W]`，`1 ≤ W ≤ 8192`。两路页数和页表宽度可以不同。 |
 | `cmp_sparse_indices` | INT32 `[T,2048]` 或 `[T,1,2048]`，每行是请求内的逻辑 token 下标。 |
 | `ori_lengths`、`cmp_lengths` | INT32 `[B]`，各路有效 KV 长度在对应的 `[0,128*W]` 内。 |
-| `cu_seqlens_q` | 可选 INT32 `[B+1]`，从 `0` 到 `T` 非递减，允许单个请求为空。省略时各请求等长，`T=B*S1`。 |
+| `cu_seqlens_q` | 可选 INT32 `[B+1]`，从 `0` 到 `T` 非递减（A2/A3 支持 `cu_seqlens_q[-1] < T` 的尾部 padding 行），允许单个请求为空。省略时各请求等长，`T=B*S1`。 |
 | `return_softmax_lse` | 设为 `True` 时保存每行每个头的 log-sum-exp。 |
 | `softmax_scale` | QK 分数的缩放因子，须为可表示成 FP32 的有限数，默认 `1/24`。 |
 | `out` | 可选的 `(attention_out, softmax_lse)` 连续输出缓冲区，形状和类型见下表。 |
-| `backend`、`kernel_id` | 可显式指定 `backend="catlass_dsl"` 或下表中的实现 ID。当前只有这一条实现，在满足支持条件时 `auto` 也会选中它。 |
+| `backend`、`kernel_id` | 可显式指定 `backend="catlass_dsl"`（A5）、`backend="ascendc"`（A2/A3）或下表中的实现 ID；默认 `auto` 按芯片与 KV 数据类型自动路由。 |
 
-`ori_kv` 和 `cmp_kv` 可以独立使用页间有间隔的基础格式视图，例如一路为 `pool[1::2]`、另一路连续。页内必须连续（`stride(1)=656`、`stride(3)=1`），多页时 `stride(0) ≥ 128*656 = 83968`，不支持重叠页或广播页。每路页表中的物理页号 `p` 以该路视图为准。内核按 `pool.data_ptr() + p*pool.stride(0)` 定位页首，不复制整个 KV 池。页内第 `a` 条记录的起始地址相对页首偏移 `656*a` 字节。
+`ori_kv` 和 `cmp_kv` 在 A5 上可以独立使用页间有间隔的基础格式视图，例如一路为 `pool[1::2]`、另一路连续；页内必须连续（`stride(1)=656`、`stride(3)=1`），多页时 `stride(0) ≥ 128*656 = 83968`，不支持重叠页或广播页。A2/A3 的 INT8 `ascendc` 路径要求两路 KV 均为连续张量（`stride(0) = 128*656 = 83968`）。每路页表中的物理页号 `p` 以该路视图为准，页内第 `a` 条记录的起始地址相对页首偏移 `656*a` 字节。
 
-每条记录依次存放 512 字节 E4M3FN NoPE、128 字节 BF16 RoPE 和 16 字节 FP32 scale。第 `g` 个 scale 作用于 NoPE 通道 `[128*g,128*(g+1))`。两种存储 dtype 只是同一份字节的不同视图。旧的 648 字节、页尾 E8M0 缓存不能直接按新布局解释，需要重新打包。见 [pack_pages](../../../../flashinfer/operators/models/glm_v5/_online_reference.py)。
+每条记录依次存放 512 字节量化 NoPE（A5 为 E4M3FN，A2/A3 为有符号 INT8）、128 字节 BF16 RoPE 和 16 字节 FP32 scale。第 `g` 个 scale 作用于 NoPE 通道 `[128*g,128*(g+1))`。旧的 648 字节、页尾 E8M0 缓存不能直接按新布局解释，需要重新打包。见 [pack_pages](../../../../flashinfer/operators/models/glm_v5/_online_reference.py) 与 [pack_int8_pages](../../../../flashinfer/operators/models/glm_v5/mixed_quant_sparse_flash_mla/reference.py)。
 
 ## 输出说明
 
 | 返回值 | 形状与类型 |
 | --- | --- |
-| `attention_out` | BF16 `[T,64,512]`。 |
-| `softmax_lse` | FP32，开启 LSE 时为 `[1,T,64]`，关闭时为 `[0]`。 |
+| `attention_out` | BF16 `[T,N1,512]`。 |
+| `softmax_lse` | FP32，开启 LSE 时为 `[1,T,N1]`，关闭时为 `[0]`。 |
 
-两路都没有有效 KV 的行，注意力输出和启用的 LSE 均为零。
+两路都没有有效 KV 的行（以及 A2/A3 尾部 padding 行），`attention_out` 为零；开启 LSE 时，A5 返回 `0.0`，A2/A3 返回 `-inf`。
 
 ## 实现
 
 | kernel ID | 编译方式 | 图能力 |
 | --- | --- | --- |
 | `catlass_dsl/glm_v5/mixed_quant_sparse_flash_mla/Ascend950` | `jit` | `capture_safe`，须预热 |
+| `ascendc/glm_v5/mixed_quant_sparse_flash_mla/native/Ascend910B` | `aot` | `not_capturable`（待图回放验收后更新） |
+| `ascendc/glm_v5/mixed_quant_sparse_flash_mla/native/Ascend910C` | `aot` | `not_capturable`（仅交叉编译，A3 真机待验证） |
 
 [Runner](../../../../flashinfer/catlass_dsl/models/glm_v5/mixed_quant_sparse_flash_mla/runner.py) 通过 [索引解析核](../../../../flashinfer/catlass_dsl/models/glm_v5/mixed_quant_sparse_flash_mla/kernels.py) 读取实时长度、偏移与两路页表。第一个块固定为右对齐的 ORI 窗口，随后按原槽位处理 CMP。两路始终使用同一个 [Online 注意力主核](../../../../flashinfer/catlass_dsl/models/glm_v5/quant_sparse_flash_attention/kernels.py)，通过 `PreparedLaunch` 在同一 TorchNPU 流提交。设置 `FLASHINFER_NPU_JIT_DISABLE=1` 会拒绝该实现。
 

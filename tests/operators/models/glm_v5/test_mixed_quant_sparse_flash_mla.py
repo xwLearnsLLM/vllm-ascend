@@ -490,3 +490,192 @@ def test_cmp_terminator_changes_on_replay(device_runtime):
             assert all(torch.equal(e, g) for e, g in zip(eager, outputs))
             _check_precision(torch, inputs, outputs, lse=True, scale=None)
             assert bool(outputs[0].count_nonzero()) == bool(count)
+
+
+# ---------------------------------------------------------------------------
+# Arch22 (Ascend910B / Ascend910C) signed INT8 Ascend C backend tests
+# ---------------------------------------------------------------------------
+
+ARCH22_QUANT = QuantSpec(
+    scheme="symmetric",
+    storage_dtype="int8",
+    compute_dtype="bfloat16",
+    accumulator_dtype="float32",
+    scale_dtype="float32",
+    granularity="group",
+    group_size=(128,),
+    axis=(-1,),
+    physical_layout="PA_BSND_INT8_BF16_FP32_INTERLEAVED",
+)
+ARCH22_KV_QUANTIZATIONS = ((1, ARCH22_QUANT), (2, ARCH22_QUANT))
+
+
+def _arch22_smoke_signature(*, heads=64, with_cu=False, lse=False, contiguity="11111111-11"):
+    return InputSignature(
+        OP,
+        dtypes=("bfloat16", "int8", "int8") + ("int32",) * 5 + ("int32" if with_cu else "none", "bfloat16", "float32"),
+        shapes=(
+            (6, heads, 576),
+            (2, 128, 1, 656),
+            (3, 128, 1, 656),
+            (1, 2),
+            (1, 3),
+            (6, 2048),
+            (1,),
+            (1,),
+            (2,) if with_cu else (),
+            (6, heads, 512),
+            (1, 6, heads) if lse else (0,),
+        ),
+        physical_layouts=("ND",) * 8 + ("ND" if with_cu else "", "ND", "ND"),
+        inference=InferenceSpec(
+            compute_dtype="bfloat16",
+            accumulator_dtype="float32",
+            attention_variant="mla",
+            kv_cache_type="paged",
+            sparse_format="token_sparse",
+            causal=True,
+            sliding_window=True,
+            quantization=ARCH22_KV_QUANTIZATIONS,
+            auxiliary_outputs=("softmax_lse",) if lse else (),
+        ),
+        specializations=(
+            ("tensor_contract", "supported"),
+            ("tensor_contiguity", contiguity),
+            ("attribute.return_softmax_lse", str(lse)),
+        ),
+    )
+
+
+@pytest.mark.parametrize("soc,cores", (("Ascend910B", 20), ("Ascend910C", 24)))
+@pytest.mark.parametrize("heads", (4, 8, 16, 64))
+@pytest.mark.parametrize("with_cu", (False, True))
+@pytest.mark.parametrize("lse", (False, True))
+def test_arch22_registered_and_dispatched(monkeypatch, soc, cores, heads, with_cu, lse):
+    monkeypatch.setenv("FLASHINFER_NPU_TUNING_DB", "")
+    expected_id = f"ascendc/glm_v5/mixed_quant_sparse_flash_mla/native/{soc}"
+    sig = _arch22_smoke_signature(heads=heads, with_cu=with_cu, lse=lse)
+    selected = dispatch(sig, HardwareSignature(soc, cores), backend="ascendc")
+    assert selected.kernel_id == expected_id and selected.backend == Backend.ASCENDC
+    assert dispatch(sig, HardwareSignature(soc, cores), backend="auto").kernel_id == expected_id
+    with pytest.raises(DispatchError):
+        dispatch(sig, HardwareSignature("Ascend950", 32), backend="ascendc")
+    with pytest.raises(DispatchError):
+        dispatch(SMOKE_SIGNATURE, HardwareSignature(soc, cores), backend="ascendc")
+
+
+def test_arch22_int8_fake_and_metadata_contract():
+    import torch
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    f = flashinfer.glm_v5.mixed_quant_sparse_flash_mla
+    with FakeTensorMode():
+        pool = torch.empty((4, 128, 1, 656), dtype=torch.int8)
+        table = torch.empty((2, 3), dtype=torch.int32)
+        lengths = torch.empty((2,), dtype=torch.int32)
+        for heads in (4, 8, 16, 64):
+            q = torch.empty((12, heads, 576), dtype=torch.bfloat16)
+            ids = torch.empty((12, 2048), dtype=torch.int32)
+            y, lse = f(q, pool, pool, table, table, ids, lengths, lengths)
+            assert y.shape == (12, heads, 512) and y.dtype == torch.bfloat16
+            assert lse.shape == (0,) and lse.dtype == torch.float32
+            _, lse = f(q, pool, pool, table, table, ids, lengths, lengths, return_softmax_lse=True)
+            assert lse.shape == (1, 12, heads) and lse.dtype == torch.float32
+        bad_q = torch.empty((12, 32, 576), dtype=torch.bfloat16)
+        ids = torch.empty((12, 2048), dtype=torch.int32)
+        with pytest.raises(ValueError, match="N1 in"):
+            f(bad_q, pool, pool, table, table, ids, lengths, lengths)
+        u8_pool = torch.empty((4, 128, 1, 656), dtype=torch.uint8)
+        q64 = torch.empty((12, 64, 576), dtype=torch.bfloat16)
+        with pytest.raises(ValueError, match="both ori_kv and cmp_kv to be signed int8"):
+            f(q64, pool, u8_pool, table, table, ids, lengths, lengths)
+        with pytest.raises(ValueError, match="contiguous for int8"):
+            f(q64, pool[::2], pool, table, table, ids, lengths, lengths)
+
+
+@pytest.mark.parametrize("configuration", public_cases(OP, backend="ascendc"))
+def test_numerical_acceptance_ascendc(npu_runtime, aot_runtime, configuration):
+    check_public_case(npu_runtime, OP, configuration, backend="ascendc")
+
+
+@pytest.mark.real_compile
+@pytest.mark.requires_soc("Ascend910B", "Ascend910C")
+@pytest.mark.parametrize(
+    "batch,span,kv_length,heads,lse",
+    [
+        (1, 6, 1025, 64, True),
+        (4, 6, 2305, 64, True),
+        (2, 6, 1025, 16, True),
+        (2, 6, 1025, 8, True),
+        (2, 6, 1025, 4, True),
+        (1, 128, 1024, 64, True),
+    ],
+)
+def test_arch22_dual_reference_and_out(npu_runtime, aot_runtime, batch, span, kv_length, heads, lse):
+    torch, _ = npu_runtime
+    device = torch.device("npu", torch.npu.current_device())
+    inputs = cases.make_inputs(torch, batch=batch, span=span, kv_length=kv_length, heads=heads, kv_dtype="int8")
+    args = cases.device_inputs(torch, inputs, device)
+    f = flashinfer.glm_v5.mixed_quant_sparse_flash_mla
+    with torch.inference_mode():
+        actual = f(*args, return_softmax_lse=lse, backend="ascendc")
+        supplied = tuple(torch.full_like(t, float("nan")) for t in actual)
+        out_res = f(*args, return_softmax_lse=lse, out=supplied, backend="ascendc")
+        assert all(a is b for a, b in zip(out_res, supplied))
+        for a, b in zip(actual, out_res):
+            assert torch.equal(a, b)
+        y = actual[0].cpu().double()
+        stats = actual[1].cpu().double()
+        y_ref, stats_ref = cases.golden(torch, inputs, lse=lse, fp64=True)
+        y_ref = y_ref.double()
+        rel_l2 = (y - y_ref).flatten(1).norm(dim=1) / y_ref.flatten(1).norm(dim=1).clamp_min(1e-8)
+        assert rel_l2.max().item() < cases.L2_LIMITS["fp64"]
+        if lse:
+            torch.testing.assert_close(stats, stats_ref.double(), atol=1e-3, rtol=0.0)
+        assert torch.isfinite(y).all() and torch.isfinite(stats).all()
+
+
+@pytest.mark.real_compile
+@pytest.mark.requires_soc("Ascend910B", "Ascend910C")
+def test_arch22_physical_page_permutation_determinism(npu_runtime, aot_runtime):
+    """Shuffling physical page IDs with identical logical KV must be 0-bit identical."""
+    torch, _ = npu_runtime
+    device = torch.device("npu", torch.npu.current_device())
+    inputs = cases.make_inputs(torch, batch=4, span=6, kv_length=2305, heads=64, kv_dtype="int8")
+    q, ori_kv, cmp_kv, ori_table, cmp_table, indices, ori_lengths, cmp_lengths = inputs
+    pages = ori_kv.shape[0]
+    perm = torch.arange(pages - 1, -1, -1, dtype=torch.long)
+    inv_perm = torch.empty_like(perm)
+    inv_perm[perm] = torch.arange(pages, dtype=torch.long)
+    ori_kv_p = ori_kv[perm].contiguous()
+    cmp_kv_p = cmp_kv[perm].contiguous()
+    ori_table_p = inv_perm[ori_table.long()].to(torch.int32)
+    cmp_table_p = inv_perm[cmp_table.long()].to(torch.int32)
+    inputs_p = (q, ori_kv_p, cmp_kv_p, ori_table_p, cmp_table_p, indices, ori_lengths, cmp_lengths)
+
+    f = flashinfer.glm_v5.mixed_quant_sparse_flash_mla
+    with torch.inference_mode():
+        y0, lse0 = f(*cases.device_inputs(torch, inputs, device), return_softmax_lse=True, backend="ascendc")
+        y1, lse1 = f(*cases.device_inputs(torch, inputs_p, device), return_softmax_lse=True, backend="ascendc")
+        torch.npu.synchronize()
+        assert torch.equal(y0, y1)
+        assert torch.equal(lse0, lse1)
+
+
+@pytest.mark.real_compile
+@pytest.mark.requires_soc("Ascend910B", "Ascend910C")
+def test_arch22_non_default_stream(npu_runtime, aot_runtime):
+    torch, torch_npu = npu_runtime
+    stream = torch.npu.Stream()
+    f = flashinfer.glm_v5.mixed_quant_sparse_flash_mla
+    with torch.inference_mode(), torch.npu.stream(stream):
+        args, options, expected = cases.sample(
+            torch, torch_npu, kv_dtype="int8", batch=2, span=6, kv_length=1025, heads=64, lse=True
+        )
+        supplied = tuple(torch.full_like(t, float("nan"), device=args[0].device) for t in expected)
+        actual = f(*args, out=supplied, backend="ascendc", **options)
+        assert all(a is b for a, b in zip(actual, supplied))
+        copies = tuple(t.clone() for t in actual)
+    stream.synchronize()
+    for result, reference, (atol, rtol) in zip(copies, expected, cases.ARCH22_TOLERANCES):
+        torch.testing.assert_close(result.cpu().double(), reference.double(), atol=atol, rtol=rtol)
