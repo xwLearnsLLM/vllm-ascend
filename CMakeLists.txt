@@ -248,8 +248,8 @@ endif()
 target_link_options(vllm_ascend_C PRIVATE "-Wl,-rpath,$ORIGIN:$ORIGIN/lib:$ORIGIN/_cann_ops_custom/vendors/custom_transformer/op_api/lib")
 
 if(SOC_VERSION MATCHES "^(ascend950|ascend910_93)")
-  target_sources(vllm_ascend_C PRIVATE csrc/attention/hisparse_prepare_plan/hisparse_prepare_plan_torch_adpt.cpp)
-  target_sources(vllm_ascend_C PRIVATE csrc/attention/hisparse_fused_quant_lightning_indexer_hit/hisparse_qlih_fe_torch_adpt.cpp)
+  target_sources(vllm_ascend_C PRIVATE csrc/attention/hisparse_prepare_plan_v1/hisparse_prepare_plan_v1_torch_adpt.cpp)
+  target_sources(vllm_ascend_C PRIVATE csrc/attention/hisparse_fused_quant_lightning_indexer_hit_v1/hisparse_qlih_fe_torch_adpt.cpp)
   target_sources(vllm_ascend_C PRIVATE csrc/attention/hisparse_quant_lightning_indexer_hit/demand_torch_adpt.cpp)
 endif()
 

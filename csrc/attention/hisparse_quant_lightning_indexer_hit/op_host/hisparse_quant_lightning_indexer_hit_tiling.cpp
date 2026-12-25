@@ -5,7 +5,7 @@
 
 #include "lih_shapes.h"
 #ifdef VLLM_HISPARSE_QLIH_ARCH22
-#include "../../hisparse_fused_quant_lightning_indexer_hit/op_kernel/arch22/qlih_workspace.h"
+#include "../../hisparse_fused_quant_lightning_indexer_hit_v1/op_kernel/arch22/qlih_workspace.h"
 #endif
 #include "register/op_impl_registry.h"
 #include "tiling/platform/platform_ascendc.h"

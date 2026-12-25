@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
-#include "../../hisparse_fused_quant_lightning_indexer_hit/op_kernel/qli_v2_contract.h"
+#include "../../hisparse_fused_quant_lightning_indexer_hit_v1/op_kernel/qli_v2_contract.h"
 #include "../op_kernel/lih_tiling.h"
 #include <cstddef>
 

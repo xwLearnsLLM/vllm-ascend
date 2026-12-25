@@ -1004,7 +1004,7 @@ def test_a5_qlih_split_slot_tag_boundaries(npu):
     for invalid in (-1, 0x7FFE):
         cache[case["req_entries"][0], length - 1] = invalid
         outputs = make_outputs(case)
-        torch.ops._C_ascend.hisparse_fused_quant_lightning_indexer_hit(
+        torch.ops._C_ascend.hisparse_fused_quant_lightning_indexer_hit_v1(
             **_selector_args(case, cache, outputs),
             req_epochs=group.worker.epochs,
             row_state=group.state,

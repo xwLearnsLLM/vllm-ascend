@@ -61,7 +61,7 @@ class AicpuPlanStream:
                     raise RuntimeError("HiSparse AICPU requires independent plan buffers per group")
                 owners.add(id(ops))
                 demand = getattr(ops.qlih_fe, "demand", False) is True
-                planner = "hisparse_prepare_slots" if demand else "hisparse_prepare_plan"
+                planner = "hisparse_prepare_slots" if demand else "hisparse_prepare_plan_v1"
                 if not hasattr(ops._load_native(), planner):
                     raise RuntimeError(f"Missing {planner}. Rebuild vllm-ascend with custom kernels.")
                 ops.bind_block_tables(

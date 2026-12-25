@@ -50,7 +50,7 @@ def _cpu_kernel(directory):
     if not compiler:
         raise unittest.SkipTest("Host C++ compiler unavailable")
     source = Path(__file__).with_name("plan_cpu.cpp")
-    include = source.parents[3] / "csrc/attention/hisparse_prepare_plan/op_kernel_aicpu"
+    include = source.parents[3] / "csrc/attention/hisparse_prepare_plan_v1/op_kernel_aicpu"
     lib = Path(directory) / "plan.so"
     subprocess.run(
         [compiler, "-std=c++17", "-shared", "-fPIC", "-I", str(include), str(source), "-o", str(lib)], check=True
@@ -94,7 +94,7 @@ class TestPreparePlan(unittest.TestCase):
                     cache.runtime.request_state_indices[:3] = torch.tensor([3, 1, -1])
                     p1, p2 = _make_ops(), _make_ops()
                     p2.bind_block_tables(512, 1040, width)
-                    p2._native = SimpleNamespace(hisparse_prepare_plan=prepare)
+                    p2._native = SimpleNamespace(hisparse_prepare_plan_v1=prepare)
                     for step, missing in enumerate((0, 1, 2, 63, 64, 65, 3, 3, 3, 4, 254, 255, 256)):
                         cache.block_table[3].fill_(42)
                         cache.block_table[3, :missing] = 0
@@ -136,7 +136,7 @@ class TestPlanPipeline(unittest.TestCase):
             meta = _make_metadata([4], [256 + len(self.layers)])
             self.leaders.append(ops)
             ops._native = _KernelStub()
-            ops._native.hisparse_prepare_plan = lambda *args: self.log.append(("prepare", args[2].tolist()))
+            ops._native.hisparse_prepare_plan_v1 = lambda *args: self.log.append(("prepare", args[2].tolist()))
             ops._native.hisparse_fused_scatter_copy_quant_sparse_flash_attention = lambda **kw: self.log.append("copy")
             for i, cache in enumerate(group):
                 _use_c8_caches(cache)
@@ -168,15 +168,15 @@ class TestPlanPipeline(unittest.TestCase):
         layer = self.layers[name]
         cache = layer.impl.hisparse_cache
         ops = cache.runtime.cache_ops.fused
-        ops._native.hisparse_fused_quant_lightning_indexer_hit = Mock()
-        ops._native.hisparse_find_evict = Mock()
+        ops._native.hisparse_fused_quant_lightning_indexer_hit_v1 = Mock()
+        ops._native.hisparse_find_evict_v1 = Mock()
         worker = bind_qlih_fe({name: layer})
         worker.admit(torch.tensor([3]))
         rows = cache.runtime.request_state_indices
         rows[0] = 3
         cache.block_table[3].zero_()
         with tempfile.TemporaryDirectory() as tmp:
-            ops._native.hisparse_prepare_plan = _cpu_kernel(tmp)
+            ops._native.hisparse_prepare_plan_v1 = _cpu_kernel(tmp)
             dummy = _make_metadata([4], [4])
             worker.prepare_dummy()
             plan = ops.plan_for_batch(cache, cache, dummy, pipeline=Mock())
@@ -247,9 +247,9 @@ class TestPlanPipeline(unittest.TestCase):
             ops._native.hisparse_prepare_slots = lambda *args: plans.append(args)
             ops._native.hisparse_quant_lightning_indexer_hit = lambda *args: hits.append(args)
             ops._native.hisparse_evict_slots = lambda *args: commits.append(args)
-            ops._native.hisparse_prepare_plan = Mock(side_effect=AssertionError("unexpected legacy plan"))
-            ops._native.hisparse_fused_quant_lightning_indexer_hit = Mock(side_effect=AssertionError("old QLIH"))
-            ops._native.hisparse_find_evict = Mock(side_effect=AssertionError("old FE"))
+            ops._native.hisparse_prepare_plan_v1 = Mock(side_effect=AssertionError("unexpected legacy plan"))
+            ops._native.hisparse_fused_quant_lightning_indexer_hit_v1 = Mock(side_effect=AssertionError("old QLIH"))
+            ops._native.hisparse_find_evict_v1 = Mock(side_effect=AssertionError("old FE"))
         worker = bind_qlih_fe(self.layers, reserve=317)
         for name, layer in self.layers.items():
             impl = layer.impl
@@ -300,8 +300,8 @@ class TestPlanPipeline(unittest.TestCase):
             self.assertEqual(kw["copy_src_ids"].data_ptr(), hits[-1]["miss_src_ids"].data_ptr())
 
         for ops in self.leaders:
-            ops._native.hisparse_fused_quant_lightning_indexer_hit = hit
-            ops._native.hisparse_find_evict = commit
+            ops._native.hisparse_fused_quant_lightning_indexer_hit_v1 = hit
+            ops._native.hisparse_find_evict_v1 = commit
             ops._native.hisparse_fused_scatter_copy_quant_sparse_flash_attention = copy
         side = Mock()
         side.wait_event.side_effect = lambda event: self.log.append("fe_fork")
@@ -381,17 +381,17 @@ class TestPlanPipeline(unittest.TestCase):
             args["topk_src_ids"].fill_(42)
             args["miss_counts"].fill_(1)
 
-        native.hisparse_fused_quant_lightning_indexer_hit = select
+        native.hisparse_fused_quant_lightning_indexer_hit_v1 = select
         cache.runtime.kv_dtype = torch.float8_e4m3fn
         with self.assertRaisesRegex(ValueError, "INT8 KV cache"):
             bind_qlih_fe({first: self.layers[first]})
         cache.runtime.kv_dtype = torch.int8
-        with self.assertRaisesRegex(RuntimeError, "Missing hisparse_find_evict"):
+        with self.assertRaisesRegex(RuntimeError, "Missing hisparse_find_evict_v1"):
             bind_qlih_fe({first: self.layers[first]})
         plan = ops.plan_for_batch(cache, cache, self.metadata[first])
         with self.assertRaisesRegex(RuntimeError, "bound eviction stream"):
             self._select_qlih(ops, cache, plan, torch.int8)
-        native.hisparse_find_evict = Mock()
+        native.hisparse_find_evict_v1 = Mock()
         worker = bind_qlih_fe({first: self.layers[first]})
         with self.assertRaisesRegex(ValueError, "torch.int8 indexer"):
             self._select_qlih(ops, cache, plan)
@@ -400,16 +400,16 @@ class TestPlanPipeline(unittest.TestCase):
                 plan = ops.plan_for_batch(cache, cache, _make_metadata([q], [256 + q]))
                 result = self._select_qlih(ops, cache, plan, torch.int8)
                 self.assertEqual(result[:, 0, 0].tolist(), [42] * q)
-                self.assertEqual(native.hisparse_find_evict.call_args.args[5].tolist(), [1])
+                self.assertEqual(native.hisparse_find_evict_v1.call_args.args[5].tolist(), [1])
                 worker.join()
-        self.assertEqual(native.hisparse_find_evict.call_count, 4)
+        self.assertEqual(native.hisparse_find_evict_v1.call_count, 4)
 
     def test_split_selector_rejects_missing_ops_and_drains_failed_commit(self):
-        with self.assertRaisesRegex(RuntimeError, "Missing hisparse_fused_quant_lightning_indexer_hit"):
+        with self.assertRaisesRegex(RuntimeError, "Missing hisparse_fused_quant_lightning_indexer_hit_v1"):
             bind_qlih_fe(self.layers)
         for ops in self.leaders:
-            ops._native.hisparse_fused_quant_lightning_indexer_hit = Mock()
-            ops._native.hisparse_find_evict = Mock(side_effect=RuntimeError("FE failed"))
+            ops._native.hisparse_fused_quant_lightning_indexer_hit_v1 = Mock()
+            ops._native.hisparse_find_evict_v1 = Mock(side_effect=RuntimeError("FE failed"))
         worker = bind_qlih_fe(self.layers)
         first = next(iter(self.layers))
         cache = self.layers[first].impl.hisparse_cache
@@ -434,7 +434,7 @@ class TestPlanPipeline(unittest.TestCase):
         ctx = SimpleNamespace(attn_metadata={name: meta})
         with tempfile.TemporaryDirectory() as tmp:
             prepare = Mock(wraps=_cpu_kernel(tmp))
-            ops._native.hisparse_prepare_plan = prepare
+            ops._native.hisparse_prepare_plan_v1 = prepare
             pipe = AicpuPlanPipeline(self.layers, {name})
             draft = impl._plan_pipeline
             self.assertIsNot(draft, pipe)
@@ -490,9 +490,9 @@ class TestPlanPipeline(unittest.TestCase):
             kw["topk_dst_slots"][:, 0, 0] = torch.arange(8) + 20
             kw["miss_counts"].fill_(2)
 
-        native.hisparse_prepare_plan = Mock()
-        native.hisparse_fused_quant_lightning_indexer_hit = select
-        native.hisparse_find_evict = Mock()
+        native.hisparse_prepare_plan_v1 = Mock()
+        native.hisparse_fused_quant_lightning_indexer_hit_v1 = select
+        native.hisparse_find_evict_v1 = Mock()
         worker = bind_qlih_fe({name: self.layers[name]})
         draft = AicpuPlanPipeline(self.layers, {name}).draft
         ops.prepare_host_view(cache)
@@ -510,7 +510,7 @@ class TestPlanPipeline(unittest.TestCase):
                 self.assertEqual(reused["topk_src_ids"][:, 0, 0].tolist(), accepted)
                 self.assertEqual(reused["topk_dst_slots"][:, 0, 0].tolist(), [x + 20 for x in accepted])
                 self.assertEqual(native.consumed_counts.tolist(), [0, 0])
-            self.assertEqual(native.hisparse_find_evict.call_count, captures)
+            self.assertEqual(native.hisparse_find_evict_v1.call_count, captures)
         events = ops.qlih_fe.capture_events
         self.assertIsNot(events[0][1], events[1][1])
 

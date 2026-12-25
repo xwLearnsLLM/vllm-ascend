@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
-#include "../../hisparse_fused_quant_lightning_indexer_hit/op_kernel/arch35/qlih_schedule.h"
-#include "../../hisparse_fused_quant_lightning_indexer_hit/op_kernel/arch35/qli_v2_score_cube.h"
-#include "../../hisparse_fused_quant_lightning_indexer_hit/op_kernel/arch35/qli_v2_score_vector.h"
-#include "../../hisparse_fused_quant_lightning_indexer_hit/op_kernel/arch35/qli_v2_ld.h"
+#include "../../hisparse_fused_quant_lightning_indexer_hit_v1/op_kernel/arch35/qlih_schedule.h"
+#include "../../hisparse_fused_quant_lightning_indexer_hit_v1/op_kernel/arch35/qli_v2_score_cube.h"
+#include "../../hisparse_fused_quant_lightning_indexer_hit_v1/op_kernel/arch35/qli_v2_score_vector.h"
+#include "../../hisparse_fused_quant_lightning_indexer_hit_v1/op_kernel/arch35/qli_v2_ld.h"
 #include "lih_rows.h"
 #include "lih_slots.h"
 #include "lih_allocate.h"

@@ -204,9 +204,9 @@ def test_load_native_names_the_missing_operator(monkeypatch):
     ops, _, _ = _make_ops()
     ops._native = None
     namespace = SimpleNamespace(
-        hisparse_prepare_plan=lambda *args: None,
-        hisparse_fused_quant_lightning_indexer_hit=lambda **kwargs: None,
-        hisparse_find_evict=lambda *args: None,
+        hisparse_prepare_plan_v1=lambda *args: None,
+        hisparse_fused_quant_lightning_indexer_hit_v1=lambda **kwargs: None,
+        hisparse_find_evict_v1=lambda *args: None,
         hisparse_c8_host_view=lambda host, address, device: torch.zeros(1),
     )
     monkeypatch.setattr(fused_ops, "_native_namespace", lambda: namespace)

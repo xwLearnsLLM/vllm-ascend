@@ -912,6 +912,7 @@ class AscendConfig:
     sparse_kv_offload_config: Any = dataclasses.field(kw_only=True)
     kvpp_config: KVPPConfig = dataclasses.field(default_factory=KVPPConfig, kw_only=True)
     enable_hisparse_fused: bool = False
+    hisparse_fused_version: Literal["v1", "v2"] = "v2"
     hisparse_empty_slots: int = Field(default=1536, ge=0, le=32640, strict=True)
     expert_offload_config: ExpertOffloadConfig = dataclasses.field(default_factory=ExpertOffloadConfig)
 

@@ -690,7 +690,8 @@ class NPUModelRunner(GPUModelRunner):
                 if getattr(self.speculator, "share_mtp_topk_indices", False):
                     self._bind_lim_mtp_rows(draft_layer_names)
                 self._eviction_stream = bind_qlih_fe(
-                    self.compilation_config.static_forward_context, self.ascend_config.hisparse_empty_slots
+                    self.compilation_config.static_forward_context,
+                    self.ascend_config.hisparse_empty_slots if self.ascend_config.hisparse_fused_version == "v2" else None,
                 )
                 self.model_state.hisparse_plan_pipeline = AicpuPlanPipeline(
                     self.compilation_config.static_forward_context, draft_layer_names

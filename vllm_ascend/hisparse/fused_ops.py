@@ -701,7 +701,7 @@ class AscendHiSparseFusedOps:
             if demand:
                 self._load_native().hisparse_prepare_slots(*common, self.query_ends[:num_decodes], *extra, stride)
             else:
-                self._load_native().hisparse_prepare_plan(
+                self._load_native().hisparse_prepare_plan_v1(
                     *common,
                     self.pool_entries[:num_decodes],
                     self.query_ends[:num_decodes],

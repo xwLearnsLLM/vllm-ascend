@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
-#include "../../hisparse_fused_quant_lightning_indexer_hit/op_kernel/arch35/qlih_parallel.h"
+#include "../../hisparse_fused_quant_lightning_indexer_hit_v1/op_kernel/arch35/qlih_parallel.h"
 
 namespace qlih::demand {
 // Each MTP route has at most TOPK misses. The merge inputs are no longer

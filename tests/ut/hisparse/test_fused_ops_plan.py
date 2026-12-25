@@ -784,9 +784,9 @@ def test_kernel_package_is_imported_once(monkeypatch):
 
     def registers(name):
         for op_name in (
-            "hisparse_prepare_plan",
-            "hisparse_fused_quant_lightning_indexer_hit",
-            "hisparse_find_evict",
+            "hisparse_prepare_plan_v1",
+            "hisparse_fused_quant_lightning_indexer_hit_v1",
+            "hisparse_find_evict_v1",
             "hisparse_fused_scatter_copy_quant_sparse_flash_attention",
             "hisparse_c8_host_view",
         ):

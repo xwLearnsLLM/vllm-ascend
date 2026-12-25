@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 // Exercise the exact scalar AICPU implementation with CPU tensors and no CANN runtime.
-#include "hisparse_prepare_plan.h"
+#include "hisparse_prepare_plan_v1.h"
 
 extern "C" bool run_plan(int32_t** p, const int64_t* dims, int32_t pageStride) {
   const hisparse_plan::Batch batch{dims[0],

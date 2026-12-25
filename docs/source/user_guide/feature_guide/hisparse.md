@@ -156,8 +156,8 @@ attention. When at least eight cores are free and the batch needs at most
 1,024 steady rows in total, idle vector lanes handle the transfers.
 
 Check a complete pure decode step on GLM-5.2 with MTP3. With fused decode
-and the AICPU planner active, expect 22 calls each to `HisparsePreparePlan`,
-`HisparseFusedQuantLightningIndexerHit` and `HisparseFindEvict`, plus
+and the AICPU planner active, expect 22 calls each to `HisparsePreparePlanV1`,
+`HisparseFusedQuantLightningIndexerHitV1` and `HisparseFindEvictV1`, plus
 81 calls to `HisparseFusedScatterCopyQuantSparseFlashAttention`. A fused step should have no `HisparseResolveResidency`
 calls. Check for positive refill counts to confirm that Host offload
 occurred. Resident-only requests can use the same operators.

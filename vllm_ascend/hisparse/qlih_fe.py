@@ -159,7 +159,7 @@ class QlihFeGroup:
             )
         else:
             snap = worker.snapshot[:batch]
-            native.hisparse_fused_quant_lightning_indexer_hit(
+            native.hisparse_fused_quant_lightning_indexer_hit_v1(
                 **args,
                 req_epochs=worker.epochs,
                 row_state=self.state,
@@ -194,7 +194,7 @@ class QlihFeGroup:
                         self.group_size,
                     )
                     return
-                native.hisparse_find_evict(
+                native.hisparse_find_evict_v1(
                     snap,
                     scores,
                     self.bitmap,
@@ -239,7 +239,7 @@ def bind_qlih_fe(layers: dict[str, Any], reserve: int | None = None) -> Eviction
         required = (
             ("hisparse_prepare_slots", "hisparse_quant_lightning_indexer_hit", "hisparse_evict_slots")
             if demand
-            else ("hisparse_fused_quant_lightning_indexer_hit", "hisparse_find_evict")
+            else ("hisparse_fused_quant_lightning_indexer_hit_v1", "hisparse_find_evict_v1")
         )
         for op in required:
             if not hasattr(native, op):

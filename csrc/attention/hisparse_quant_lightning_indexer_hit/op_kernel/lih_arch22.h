@@ -2,8 +2,8 @@
 #pragma once
 
 #include "lih_rows.h"
-#include "../../hisparse_fused_quant_lightning_indexer_hit/op_kernel/arch22/qlih_score.h"
-#include "../../hisparse_fused_quant_lightning_indexer_hit/op_kernel/qlih_arch22_plan.h"
+#include "../../hisparse_fused_quant_lightning_indexer_hit_v1/op_kernel/arch22/qlih_score.h"
+#include "../../hisparse_fused_quant_lightning_indexer_hit_v1/op_kernel/qlih_arch22_plan.h"
 
 namespace demand22 {
 using namespace AscendC;

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
-#include "../../hisparse_fused_quant_lightning_indexer_hit/op_kernel/arch35/qlih_rows.h"
-#include "../../hisparse_fused_quant_lightning_indexer_hit/op_kernel/arch35/qlih_sort.h"
+#include "../../hisparse_fused_quant_lightning_indexer_hit_v1/op_kernel/arch35/qlih_rows.h"
+#include "../../hisparse_fused_quant_lightning_indexer_hit_v1/op_kernel/arch35/qlih_sort.h"
 
 namespace qlih::demand {
 // Hot slots are nonnegative. -1 means resident/padding, -2 means miss.
