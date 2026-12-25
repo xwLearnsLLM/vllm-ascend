@@ -125,6 +125,12 @@
 | --- | --- | --- |
 | [`mega_gdn_decode`](models/qwen/mega_gdn_decode.md) | A2、A3 | GDN Decode / MTP-Verify 单核大融合（QKVZ/BA 投影、因果卷积、RecoverSSM verify、门控归一化与 O 投影） |
 
+### GLM
+
+| 算子 | SoC | 说明 |
+| --- | --- | --- |
+| [`flash_kda`](models/glm/flash_kda.md) | A2、A3 | Chunk-32 融合 Kimi Delta Attention 前向，支持变长与 KV/VK 状态读写 |
+
 ## GEMM
 
 | 算子 | SoC | 说明 |
