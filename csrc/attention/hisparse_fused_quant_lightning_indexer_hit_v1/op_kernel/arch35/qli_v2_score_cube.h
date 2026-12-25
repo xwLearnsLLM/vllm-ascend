@@ -9,7 +9,7 @@
 #include "../qli_v2_contract.h"
 #include "qli_v2_sync.h"
 
-namespace qlih {
+namespace qlih_v1 {
 
 class QliV2ScoreCube {
 public:
@@ -391,6 +391,6 @@ private:
     uint32_t l0Cursor_ = 0U;
 };
 
-} // namespace qlih
+} // namespace qlih_v1
 
 #endif

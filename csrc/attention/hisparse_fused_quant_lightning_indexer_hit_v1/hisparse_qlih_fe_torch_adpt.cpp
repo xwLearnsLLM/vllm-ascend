@@ -25,17 +25,17 @@ inline void check_state(const c10::Device& device, int64_t batch, int64_t pool,
                         const at::Tensor& evict_counts) {
   TORCH_CHECK(device.is_privateuseone() || device.is_meta(),
               "QLIH and FE require NPU or Meta tensors.");
-  TORCH_CHECK(batch > 0 && batch <= INT32_MAX / qlih::MAX_ROUTES &&
+  TORCH_CHECK(batch > 0 && batch <= INT32_MAX / qlih_v1::MAX_ROUTES &&
                   pool > 0 && pool <= INT32_MAX && capacity > 0 &&
-                  capacity <= qlih::MAX_SOURCE && capacity % qlih::BLOCK_SIZE == 0,
+                  capacity <= qlih_v1::MAX_SOURCE && capacity % qlih_v1::BLOCK_SIZE == 0,
               "Invalid batch, pool size or source capacity.");
   TORCH_CHECK(used_slot_bitmap.dim() == 2 && used_slot_bitmap.size(1) > 0 &&
-                  used_slot_bitmap.size(1) <= qlih::MAX_PLAN / 32,
+                  used_slot_bitmap.size(1) <= qlih_v1::MAX_PLAN / 32,
               "used_slot_bitmap must have between 1 and 1024 words per row.");
   check_tensor(used_slot_bitmap, device, {pool, used_slot_bitmap.size(1)}, "used_slot_bitmap");
   check_tensor(snapshot, device, {batch, 8}, "snapshot");
-  TORCH_CHECK(score_keys.dim() == 3 && score_keys.size(1) >= qlih::SMALL_ROUTES &&
-                  score_keys.size(1) <= qlih::MAX_ROUTES,
+  TORCH_CHECK(score_keys.dim() == 3 && score_keys.size(1) >= qlih_v1::SMALL_ROUTES &&
+                  score_keys.size(1) <= qlih_v1::MAX_ROUTES,
               "score_keys must have shape [B, R, S] with 4 <= R <= 14.");
   check_tensor(score_keys, device, {batch, score_keys.size(1), capacity},
                "score_keys", at::ScalarType::UInt16);
@@ -59,7 +59,7 @@ void hit(const at::Tensor& index_weights, const at::Tensor& query_dequant_scale,
          at::Tensor topk_src_ids, at::Tensor topk_dst_slots, at::Tensor topk_miss_counts,
          at::Tensor miss_src_ids, at::Tensor miss_dst_slots, at::Tensor miss_counts,
          const std::optional<at::Tensor>& slot_src_pool) {
-  [[maybe_unused]] const auto strides = qlih::CheckInputs(
+  [[maybe_unused]] const auto strides = qlih_v1::CheckInputs(
       index_weights, query_dequant_scale, query, index_key_dequant_scale,
       index_key_cache, index_block_table, kv_block_size, resident_hot_block_null_value,
       resident_block_table, hot_block_table, actual_seq_lengths_query, actual_seq_lengths_key,
@@ -122,8 +122,8 @@ void find_evict(const at::Tensor& snapshot, const at::Tensor& score_keys,
               used_slot_bitmap, row_state, evict_slots, evict_counts);
   check_tensor(cache_slots_pool, device, {pool, capacity}, "cache_slots_pool");
   check_tensor(slot_src_pool, device, {pool, used_slot_bitmap.size(1) * 32}, "slot_src_pool");
-  check_tensor(miss_src_ids, device, {batch, qlih::MAX_PLAN}, "miss_src_ids");
-  check_tensor(miss_dst_slots, device, {batch, qlih::MAX_PLAN}, "miss_dst_slots");
+  check_tensor(miss_src_ids, device, {batch, qlih_v1::MAX_PLAN}, "miss_src_ids");
+  check_tensor(miss_dst_slots, device, {batch, qlih_v1::MAX_PLAN}, "miss_dst_slots");
   check_tensor(miss_counts, device, {batch}, "miss_counts");
   if constexpr (!Meta) {
     c10_npu::NPUGuard guard(device);

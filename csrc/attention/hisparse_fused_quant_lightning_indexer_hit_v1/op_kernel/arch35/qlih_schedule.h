@@ -2,7 +2,7 @@
 #include "../qlih_tiling.h"
 #include "../qli_v2_contract.h"
 
-namespace qlih {
+namespace qlih_v1 {
 // A decreasing cumulative length can make two query ranges alias. Reject
 // the batch before any core writes the final TopK or enters a mixed barrier.
 __aicore__ inline bool ValidEnds(const QlihTilingData &t, __gm__ const int *ends, int active, uint32_t &maxQ)
@@ -279,4 +279,4 @@ struct Request {
         return mask;
     }
 };
-} // namespace qlih
+} // namespace qlih_v1

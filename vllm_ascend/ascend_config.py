@@ -913,7 +913,8 @@ class AscendConfig:
     kvpp_config: KVPPConfig = dataclasses.field(default_factory=KVPPConfig, kw_only=True)
     enable_hisparse_fused: bool = False
     hisparse_fused_version: Literal["v1", "v2"] = "v2"
-    hisparse_empty_slots: int = Field(default=1536, ge=0, le=32640, strict=True)
+    hisparse_empty_slots: int = Field(default=1536, ge=0, le=32768, strict=True)
+    hisparse_resident_hot_block_null_value: int = Field(default=0, ge=-(1 << 31), lt=1 << 31, strict=True)
     expert_offload_config: ExpertOffloadConfig = dataclasses.field(default_factory=ExpertOffloadConfig)
 
     # ---- derived fields: sentinel default, after-validator overwrites ----
@@ -988,8 +989,9 @@ class AscendConfig:
                 f"Fused HiSparse on this device requires --kv-cache-dtype {qlih_dtype} "
                 f"and indexer_kv_dtype={qlih_dtype}"
             )
-        if vc.speculative_config is not None and (vc.speculative_config.num_speculative_tokens or 0) > 3:
-            raise ValueError("HiSparse QLIH supports at most three speculative tokens")
+        limit = 3 if self.hisparse_fused_version == "v1" else 13
+        if vc.speculative_config is not None and (vc.speculative_config.num_speculative_tokens or 0) > limit:
+            raise ValueError(f"HiSparse QLIH supports at most {limit} speculative tokens")
 
     # ---- derivations + cross-config downgrades/mutex ----
     # Business validation: invoked explicitly by init_ascend_config (NOT a

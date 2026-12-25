@@ -274,7 +274,7 @@ int main() {
   const int reset[] = {1, 0};
   int epochs[] = {7, 8, 9, -1};
 
-  qlih::Request req{};
+  qlih_v1::Request req{};
   assert(!req.Read(1, t, ends, lengths, rows, reset, epochs));
   assert(req.Read(0, t, ends, lengths, rows, reset, epochs));
   assert(req.epoch == 9 && req.q == 4);

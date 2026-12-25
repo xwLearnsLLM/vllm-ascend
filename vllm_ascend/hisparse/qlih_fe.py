@@ -93,21 +93,26 @@ class QlihFeGroup:
         host_pages: int = 0,
         reserve: int = 1536,
         group_size: int = 1,
+        kv_block_size: int = 128,
     ) -> None:
-        if not 0 < hot_slots <= _MAX_SLOTS or hot_slots % 32:
-            raise ValueError(f"QLIH requires a multiple of 32 hot slots in [32, {_MAX_SLOTS}], got {hot_slots}")
+        if not 0 < hot_slots <= _MAX_SLOTS or (tags is None and (hot_slots % 32 or hot_slots > 32640)):
+            raise ValueError(f"Invalid QLIH capacity {hot_slots} (V1 requires multiples of 32 up to 32640)")
         self.worker = worker
         self.demand = tags is not None
         self.tags = tags
         self.reserve = reserve
         self.group_size = group_size
+        self.kv_block_size = kv_block_size
         device = worker.device
         pool = worker.max_reqs if self.demand else worker.max_reqs + 1
         if tags is not None:
             if tags.shape != (pool, hot_slots) or tags.dtype != torch.int32 or host_pages <= 0:
                 raise ValueError("Invalid HiSparse hot tags or host page count")
             self.inverse = torch.empty((pool, host_pages), dtype=torch.int32, device=device)
-            self.empty = torch.empty((pool, hot_slots), dtype=torch.int32, device=device)
+            aligned = (hot_slots + 127) // 128 * 128
+            self.empty = torch.empty((pool, aligned), dtype=torch.int32, device=device)
+            # FE scratch follows the persistent tag pitch, LIH uses aligned rows.
+            self.fe_scratch = self.empty if aligned == hot_slots else torch.empty_like(tags)
             self.meta = torch.empty((pool, 6), dtype=torch.int32, device=device)
         else:
             self.reverse = torch.full((pool, hot_slots), -1, dtype=torch.int32, device=device)
@@ -121,6 +126,7 @@ class QlihFeGroup:
     def plan_buffers(self, batch: int, width: int) -> tuple[torch.Tensor, ...]:
         # Plan runs one group ahead, after the prior selector consumed slots.
         # FE still owns its group's inverse and empty list, never the shared slots.
+        width = (width + 127) // 128 * 128
         buffers = self.worker.slot_buffers
         if width not in buffers:
             buffers[width] = torch.empty((self.worker.max_reqs, width), device=self.worker.device, dtype=torch.int16)
@@ -189,9 +195,10 @@ class QlihFeGroup:
                         args["source_table"],
                         self.inverse[:batch],
                         self.tags,
-                        self.empty[:batch],
+                        self.fe_scratch[:batch],
                         self.reserve,
                         self.group_size,
+                        self.kv_block_size,
                     )
                     return
                 native.hisparse_find_evict_v1(
@@ -212,7 +219,9 @@ class QlihFeGroup:
                 worker.pending = done
 
 
-def bind_qlih_fe(layers: dict[str, Any], reserve: int | None = None) -> EvictionStream:
+def bind_qlih_fe(
+    layers: dict[str, Any], reserve: int | None = None, *, score_routes: int = 4, null_page: int = 0
+) -> EvictionStream:
     """Bind after Core has assigned the real hot tables, before any capture."""
     variant = get_current_hardware_profile().hisparse_qlih_dtype
     if variant is None:
@@ -245,13 +254,17 @@ def bind_qlih_fe(layers: dict[str, Any], reserve: int | None = None) -> Eviction
             if not hasattr(native, op):
                 raise RuntimeError(f"Missing {op}. Rebuild the HiSparse operators and extension.")
         if worker is None:
-            worker = EvictionStream(ops.device, ops.max_num_reqs, runtime.request_state_indices, index_dtype)
+            worker = EvictionStream(ops.device, ops.max_num_reqs, runtime.request_state_indices, index_dtype, score_routes)
         if runtime.request_state_indices is None or runtime.request_state_indices is not worker.request_state_indices:
             raise RuntimeError("HiSparse QLIH requires a shared request state mapping across all groups")
         if ops.max_num_reqs != worker.max_reqs or ops.device != worker.device or ops.qlih_fe is not None:
             raise RuntimeError(f"HiSparse QLIH requires independent groups with matching request capacity at {name}")
         depth = runtime.hot_block_table.shape[1] * runtime.hot.block_size
         if demand:
+            block = runtime.hot.block_size
+            if not 1 <= block <= 4096 or block & (block - 1) or runtime.host_cache.shape[0] % block:
+                raise ValueError(f"Invalid HiSparse KV page geometry at {name}: {block}")
+            ops.resident_null_block = null_page
             worker.demand = True
             assert reserve is not None
             ops.qlih_fe = QlihFeGroup(
@@ -261,6 +274,7 @@ def bind_qlih_fe(layers: dict[str, Any], reserve: int | None = None) -> Eviction
                 host_pages=runtime.host_cache.shape[0] // runtime.hot.block_size,
                 reserve=reserve,
                 group_size=len(cache.index_group_caches),
+                kv_block_size=block,
             )
         else:
             ops.qlih_fe = QlihFeGroup(worker, depth)

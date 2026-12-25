@@ -6,7 +6,7 @@
 #include "kernel_operator.h"
 #include "../qli_v2_contract.h"
 
-namespace qlih {
+namespace qlih_v1 {
 
 // Two independent score groups, each [row][page][128]. Keep the
 // per-page FIX-to-vector ring separate from this vector-to-MTE3 ring.
@@ -175,6 +175,6 @@ __simd_vf__ inline void WeightedScoreHeads(
     }
 }
 
-} // namespace qlih
+} // namespace qlih_v1
 
 #endif

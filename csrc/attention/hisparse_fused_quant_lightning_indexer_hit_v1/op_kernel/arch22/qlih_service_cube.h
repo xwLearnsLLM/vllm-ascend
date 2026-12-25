@@ -256,7 +256,7 @@ __aicore__ inline void LIMatmulMtpC8<LIT>::ComputeMm1(const LIMtpC8Common::RunIn
     uint64_t prevS1gL1Offset = 0;
     uint64_t prevS1gL0RealSize = 0;
     const uint64_t l1Tiles = LIMtpC8Common::CeilDiv(s2ProcessSize, S2_BASIC_BLOCK);
-    const uint64_t lookahead = runInfo.actS1Size <= qlih::SMALL_ROUTES ? KEY_BUF_NUM : 1U;
+    const uint64_t lookahead = runInfo.actS1Size <= qlih_v1::SMALL_ROUTES ? KEY_BUF_NUM : 1U;
     const uint64_t firstKeySlot = keyL1BufIdx_;
     uint64_t prefetched = 0;
     for (uint64_t tileIdx = 0; tileIdx < tileCnt; ++tileIdx) {
@@ -330,7 +330,7 @@ __aicore__ inline void LIMatmulMtpC8<LIT>::ProcessQk(uint64_t s1gL1Offset, uint6
         WaitFlag<HardEvent::MTE2_MTE1>(KEY_MTE2_MTE1_EVENT + keyL1BufIdx_ % KEY_BUF_NUM);
     }
     uint64_t aOffset = (l0BufIdx_ % L0AB_BUF_NUM) * L0AB_BUFFER_OFFSET_S8_16K;
-    if (runInfo.actS1Size <= qlih::SMALL_ROUTES) {
+    if (runInfo.actS1Size <= qlih_v1::SMALL_ROUTES) {
         const uint32_t tile = s1gL1Offset / S1G_BASIC_BLOCK_L0;
         aOffset = tile * L0AB_BUFFER_OFFSET_S8_16K;
         const uint32_t bit = 1U << tile;
@@ -367,7 +367,7 @@ __aicore__ inline void LIMatmulMtpC8<LIT>::ProcessWs(uint64_t s2GmOffset, uint64
         LoadSToL0b(s2L0RealSize, sL1BufIdx, s1gOffset);
         const uint64_t weightOffset = s1gL1Offset + s1gOffset;
         uint64_t aOffset = (l0BufIdx_ % L0AB_BUF_NUM) * L0AB_BUFFER_OFFSET_S8_16K;
-        if (runInfo.actS1Size <= qlih::SMALL_ROUTES) {
+        if (runInfo.actS1Size <= qlih_v1::SMALL_ROUTES) {
             aOffset = RESIDENT_WEIGHT_BASE + weightOffset * BLOCK_CUBE * sizeof(half);
             const uint32_t bit = 1U << (weightOffset / gSize);
             if ((loadedWeightRows_ & bit) == 0) {

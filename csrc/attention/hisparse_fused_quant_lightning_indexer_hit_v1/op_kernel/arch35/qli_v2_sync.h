@@ -11,7 +11,7 @@
 #include "simt_api/device_functions.h"
 #include "simt_api/device_sync_functions.h"
 
-namespace qlih {
+namespace qlih_v1 {
 
 constexpr uint32_t AIV_PHASE_BARRIER_ID = 13;
 constexpr uint32_t AIV_PHASE_BARRIER_MODE = 0;
@@ -92,5 +92,5 @@ __simt_callee__ inline T L2Load(__gm__ const T *address)
     return asc_ldcg(const_cast<__gm__ T *>(address));
 }
 
-} // namespace qlih
+} // namespace qlih_v1
 #endif

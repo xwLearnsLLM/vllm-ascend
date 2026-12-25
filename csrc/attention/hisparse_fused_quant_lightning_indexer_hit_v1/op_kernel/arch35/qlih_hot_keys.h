@@ -1,7 +1,7 @@
 #pragma once
 #include "qlih_parallel.h"
 
-namespace qlih {
+namespace qlih_v1 {
 // Bound regular readers per request. The optional early pass has its
 // own smaller reader group and completes before the regular pass.
 constexpr uint32_t HOT_PREFETCH_MAX_AIVS = 8U;
@@ -181,4 +181,4 @@ __simt_vf__ __launch_bounds__(LANES) inline void StageScore(
             ? static_cast<uint16_t>(65535) : SlotScore<Q>(scores, stride, src, length);
     }
 }
-} // namespace qlih
+} // namespace qlih_v1

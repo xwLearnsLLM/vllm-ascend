@@ -10,7 +10,7 @@
 #include "qli_v2_sync.h"
 #include "qli_v2_topk_vf.h"
 
-namespace qlih {
+namespace qlih_v1 {
 
 constexpr uint32_t TOPK_CHUNK_ELEMENTS = FILL_TILE_TOKENS;
 constexpr uint32_t TOPK_MERGE_SCORE_ELEMENTS = TOPK + TOPK_CHUNK_ELEMENTS;
@@ -287,6 +287,6 @@ static_assert(TOPK_MERGE_SCORE_ELEMENTS == 18432);
 static_assert(TOPK_SCRATCH_WORD_COUNT * sizeof(uint32_t) == 48384);
 
 using QliV2TopK = QliV2TopKImpl<HitSink>;
-} // namespace qlih
+} // namespace qlih_v1
 
 #endif

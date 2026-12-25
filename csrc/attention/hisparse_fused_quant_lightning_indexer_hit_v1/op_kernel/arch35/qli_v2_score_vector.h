@@ -10,7 +10,7 @@
 #include "qli_v2_score_vf.h"
 #include "qli_v2_topk.h"
 
-namespace qlih {
+namespace qlih_v1 {
 
 struct QliV2ScoreVectorLayout {
     uint64_t resultBytes;
@@ -498,6 +498,6 @@ private:
 };
 
 using QliV2ScoreVector = QliV2ScoreVectorImpl<HitSink>;
-} // namespace qlih
+} // namespace qlih_v1
 
 #endif

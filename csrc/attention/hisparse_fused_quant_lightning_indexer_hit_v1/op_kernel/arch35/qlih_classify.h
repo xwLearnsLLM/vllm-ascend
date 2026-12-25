@@ -2,7 +2,7 @@
 #include "qlih_rows.h"
 #include "qlih_sort.h"
 
-namespace qlih {
+namespace qlih_v1 {
 struct HitSink {
     __gm__ const int *resident;
     __gm__ const int *pool;
@@ -106,4 +106,4 @@ struct HitSink {
         SyncLocalPipe<AscendC::HardEvent::MTE3_V>(AscendC::HardEvent::MTE3_V);
     }
 };
-} // namespace qlih
+} // namespace qlih_v1

@@ -4,7 +4,7 @@
 #define VLLM_HISPARSE_QLIH_QLI_V2_CONTRACT_H
 
 #include <cstdint>
-namespace qlih {
+namespace qlih_v1 {
 
 constexpr int64_t TOPK = 2048;
 constexpr int64_t BLOCK_SIZE = 128;
@@ -34,5 +34,5 @@ constexpr int64_t VECTOR_BYTES = 256;
 constexpr int64_t VECTOR_U16_LANES = 128;
 constexpr int64_t VECTOR_U32_LANES = 64;
 constexpr int64_t CUBE_TILE_ROWS = 16;
-} // namespace qlih
+} // namespace qlih_v1
 #endif

@@ -6,7 +6,7 @@
 #include "qlih_plan.h"
 #include "qlih_hot_keys.h"
 
-namespace qlih {
+namespace qlih_v1 {
 template<typename T>
 __aicore__ inline AscendC::GlobalTensor<T> GM(GM_ADDR ptr)
 {
@@ -1104,4 +1104,4 @@ private:
     QliV2ScoreCube cube;
     QliV2Ld ld;
 };
-} // namespace qlih
+} // namespace qlih_v1

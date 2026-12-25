@@ -7,7 +7,7 @@
 
 #include "op_host/qlih_shapes.h"
 
-namespace qlih {
+namespace qlih_v1 {
 struct IndexStrides {
   int64_t key;
   int64_t scale;
@@ -138,4 +138,4 @@ inline IndexStrides CheckInputs(
   }
   return strides;
 }
-}  // namespace qlih
+}  // namespace qlih_v1

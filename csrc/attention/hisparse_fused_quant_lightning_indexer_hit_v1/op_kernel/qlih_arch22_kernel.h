@@ -36,7 +36,7 @@ struct IO {
 // UB per request: four TopK arrays, three bitmaps/slot lists and a small
 // stream buffer for fills. The two score and plan phases never share UB.
 class Planner {
-    static constexpr int kPageWords = qlih::ARCH22_PAGE_WINDOW_WORDS;
+    static constexpr int kPageWords = qlih_v1::ARCH22_PAGE_WINDOW_WORDS;
     static constexpr int kTile = 1024;
     static constexpr int kShortMergeMin = 64;
     static constexpr int kShortMergeMax = 1024;
@@ -359,7 +359,7 @@ private:
         if (q > kRoutes && mode == Steady) {
             int total = 0;
             for (int r = 0; r < q; ++r) total += plan.lengths[r];
-            if (total <= qlih::COMPACT_MISSES) {
+            if (total <= qlih_v1::COMPACT_MISSES) {
                 int starts[kWideRoutes];
                 copied = CompactSteady(total, a, starts);
                 if (copied < 0 || !plan.AssignSteady(copied)) return -1;
@@ -511,8 +511,8 @@ private:
     // the occurrence-to-slot map in UB. Larger totals retain MergeWide.
     __aicore__ inline int CompactSteady(int total, int a, int *starts)
     {
-        static_assert(2 * qlih::COMPACT_MISSES <= kUnion);
-        static_assert(qlih::COMPACT_MISSES + 7 * kWideRoutes <= kUnion);
+        static_assert(2 * qlih_v1::COMPACT_MISSES <= kUnion);
+        static_assert(qlih_v1::COMPACT_MISSES + 7 * kWideRoutes <= kUnion);
         int bucket = 128;
         while (bucket < total) bucket *= 2;
         // Compact in ascending route order. The write cursor cannot pass

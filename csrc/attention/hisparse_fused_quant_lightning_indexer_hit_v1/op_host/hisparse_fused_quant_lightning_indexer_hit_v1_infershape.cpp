@@ -5,7 +5,7 @@ namespace ops {
 namespace {
 ge::graphStatus InferHitShape(gert::InferShapeContext *context)
 {
-    using namespace qlih;
+    using namespace qlih_v1;
     if (context == nullptr) return ge::GRAPH_FAILED;
     const auto *query = context->GetInputShape(QUERY);
     const auto *table = context->GetInputShape(INDEX_TABLE);
@@ -38,8 +38,8 @@ ge::graphStatus InferHitShape(gert::InferShapeContext *context)
 ge::graphStatus InferHitDtype(gert::InferDataTypeContext *context)
 {
     if (context == nullptr) return ge::GRAPH_FAILED;
-    for (size_t i = 0; i < qlih::OUTPUT_COUNT; ++i)
-        context->SetOutputDataType(i, i == qlih::SCORE_KEYS ? ge::DT_UINT16 : ge::DT_INT32);
+    for (size_t i = 0; i < qlih_v1::OUTPUT_COUNT; ++i)
+        context->SetOutputDataType(i, i == qlih_v1::SCORE_KEYS ? ge::DT_UINT16 : ge::DT_INT32);
     return ge::GRAPH_SUCCESS;
 }
 } // namespace

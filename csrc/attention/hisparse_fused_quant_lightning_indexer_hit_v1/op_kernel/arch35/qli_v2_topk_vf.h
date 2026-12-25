@@ -7,7 +7,7 @@
 #include "../qli_v2_contract.h"
 #include "qli_v2_sync.h"
 
-namespace qlih {
+namespace qlih_v1 {
 
 __simd_vf__ inline void HistogramHigh2048(
     __ubuf__ uint32_t *histogram, __ubuf__ uint16_t *scores, uint16_t loops)
@@ -363,6 +363,6 @@ __aicore__ inline void SelectTopK2048(
     }
 }
 
-} // namespace qlih
+} // namespace qlih_v1
 
 #endif

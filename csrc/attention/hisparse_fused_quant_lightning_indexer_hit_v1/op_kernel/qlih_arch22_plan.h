@@ -8,13 +8,13 @@
 // epilogue. One AIV owns the merge and slot allocation for a request. Only
 // FE may commit the resulting plan to the forward / reverse maps.
 namespace qlih22 {
-constexpr int kTop = qlih::TOPK;
-constexpr int kRoutes = qlih::SMALL_ROUTES;
-constexpr int kWideRoutes = qlih::MAX_ROUTES;
+constexpr int kTop = qlih_v1::TOPK;
+constexpr int kRoutes = qlih_v1::SMALL_ROUTES;
+constexpr int kWideRoutes = qlih_v1::MAX_ROUTES;
 constexpr int kUnion = kRoutes * kTop;
-constexpr int kPlan = qlih::PLAN_CAPACITY;
+constexpr int kPlan = qlih_v1::PLAN_CAPACITY;
 constexpr int kWords = kPlan / 32;
-constexpr int kCandidates = qlih::CANDIDATE_COUNT;
+constexpr int kCandidates = qlih_v1::CANDIDATE_COUNT;
 enum Mode { Skip = 0, Clear = 1, Fill = 2, Append = 3, Rebuild = 4, Steady = 5 };
 
 // Packed (source, route) keys make the winner deterministic. Only update

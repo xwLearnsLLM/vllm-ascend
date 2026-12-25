@@ -25,7 +25,7 @@ constexpr uint64_t DOUBLE_BUFFER = 2U;
 constexpr uint32_t SMALL_SCORE_BUFFER_COUNT = 4U;
 __aicore__ inline uint32_t ScoreBufferCount(uint32_t scoreRoutes)
 {
-    return scoreRoutes <= qlih::SMALL_ROUTES ? SMALL_SCORE_BUFFER_COUNT : DOUBLE_BUFFER;
+    return scoreRoutes <= qlih_v1::SMALL_ROUTES ? SMALL_SCORE_BUFFER_COUNT : DOUBLE_BUFFER;
 }
 constexpr uint64_t LD_HEAD_TAIL = 2U;
 constexpr uint64_t VALUE_AND_INDEX = 2U;

@@ -5,7 +5,7 @@
 #include "../op_kernel/qli_v2_contract.h"
 #include "../op_kernel/qlih_tiling.h"
 
-namespace qlih {
+namespace qlih_v1 {
 enum Input : size_t {
     WEIGHTS, QUERY_SCALE, QUERY, KEY_SCALE, KEY, INDEX_TABLE,
     RESIDENT_TABLE, HOT_TABLE, QUERY_ENDS, KEY_LENGTHS, VALID_ROWS,
@@ -19,4 +19,4 @@ enum Output : size_t {
 enum Attr : size_t { KV_BLOCK_SIZE, NULL_BLOCK, KEY_STRIDE, SCALE_STRIDE, WEIGHT_STRIDE, SCORE_ROUTES };
 constexpr int64_t MAX_PLAN = PLAN_CAPACITY;
 constexpr int64_t MAX_SOURCE = 1 << 21;
-} // namespace qlih
+} // namespace qlih_v1

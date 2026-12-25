@@ -5,7 +5,7 @@
 
 #include "../qli_v2_contract.h"
 
-namespace qlih {
+namespace qlih_v1 {
 
 constexpr int64_t PARTIAL_TOPK_PARTS_PER_ITERATION = 11;
 constexpr int64_t PARTIAL_TOPK_MERGE_ELEMENTS = TOPK * 12;
@@ -55,5 +55,5 @@ constexpr uint64_t SINGLE_PASS_END = SINGLE_PASS_VALUES_OFFSET + SINGLE_PASS_VAL
 
 static_assert(LD_STAGE_BYTES <= UB_BYTES);
 static_assert(SINGLE_PASS_END <= UB_BYTES);
-} // namespace qlih
+} // namespace qlih_v1
 #endif

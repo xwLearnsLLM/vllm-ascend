@@ -1180,7 +1180,7 @@ __aicore__ inline void LIVectorMtpC8<LIT>::ProcessVec(const LIMtpC8Common::RunIn
                 static_cast<uint32_t>(innerS1Idx) & 1U;
             // A small-MTP route can publish its raw score before modifying the
             // TopK input. Wide requests retain their existing scratch layout.
-            const bool inPlace = resident || info.actS1Size <= qlih::SMALL_ROUTES;
+            const bool inPlace = resident || info.actS1Size <= qlih_v1::SMALL_ROUTES;
             LocalTensor<float> sortScoreUb = reduceOutBuff;
             LocalTensor<float> reduceOutInner = inPlace ? sortScoreUb :
                 reduceOutBuff[s2BaseSize_ * (2U + scoreBufferIndex)];
@@ -1241,7 +1241,7 @@ __aicore__ inline void LIVectorMtpC8<LIT>::ProcessVec(const LIMtpC8Common::RunIn
                 PublishQlihScoreKeys(scoreKeysGm_[row * cacheSlotsSize_ + cuBaseS2Idx],
                                      reduceOutInner, tmpSortBuf, static_cast<uint32_t>(cuS2Len));
             }
-            const bool filtered = info.actS1Size <= qlih::SMALL_ROUTES &&
+            const bool filtered = info.actS1Size <= qlih_v1::SMALL_ROUTES &&
                 sortCacheDepth_ == 1 && info.s2Idx > blockS2StartIdx_ &&
                 MergeFilteredLocalTopk(globalTopkUb_[innerS1Idx * BASE_TOPK * 2],
                     sortScoreUb, payloadLocal.template ReinterpretCast<uint32_t>(),

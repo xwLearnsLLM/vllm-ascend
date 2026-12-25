@@ -457,7 +457,7 @@ class AscendHiSparseFusedOps:
         block_stride = hot_view.attention_block_stride * view.stride(1)
         view_stride = view.stride(0)
         page_stride, remainder = divmod(block_stride, view_stride) if view_stride > 0 else (0, 0)
-        if hot_view.block_size != LIM_CACHE_BLOCK_SIZE or page_stride < 1 or remainder:
+        if page_stride < 1 or remainder:
             raise RuntimeError(
                 f"Incompatible HiSparse fused KV layout for layer={layer_name}: block_size={hot_view.block_size}, "
                 f"physical_stride_rows={hot_view.attention_block_stride}, view_stride={view.stride()}"
@@ -491,7 +491,7 @@ class AscendHiSparseFusedOps:
         # Each Core table keeps its own width: copy it into the leading columns
         # and leave the padding null. The hot table uses the same null marker as
         # the resident table.
-        source.fill_(self.resident_null_block)
+        source.zero_()
         resident.fill_(self.resident_null_block)
         hot.fill_(self.resident_null_block)
         source_pages = host_table.shape[1]
@@ -501,9 +501,9 @@ class AscendHiSparseFusedOps:
         resident[:, :resident_pages].copy_(cache.block_table.index_select(0, state_rows))
         hot[:, :hot_pages].copy_(runtime.hot_block_table[requests])
         if page_stride > 1:
-            # Only the dense alias needs scaled IDs. The null marker (0) stays zero.
-            resident[:, :resident_pages].mul_(page_stride)
-            hot[:, :hot_pages].mul_(page_stride)
+            for pages in (resident[:, :resident_pages], hot[:, :hot_pages]):
+                nulls = pages == self.resident_null_block
+                pages.mul_(page_stride).masked_fill_(nulls, self.resident_null_block)
         return source, resident, hot
 
     def prepare_mtp_reuse(
@@ -546,8 +546,8 @@ class AscendHiSparseFusedOps:
 
         if cache.block_table is None or host_block_table(cache) is None or runtime.hot_block_table is None:
             raise RuntimeError("HiSparse MTP prefill requires bound residency and hot tables")
-        if metadata.block_size != LIM_CACHE_BLOCK_SIZE:
-            raise RuntimeError(f"HiSparse MTP requires block_size={LIM_CACHE_BLOCK_SIZE}")
+        if metadata.block_size != runtime.hot.block_size:
+            raise RuntimeError(f"HiSparse MTP requires block_size={runtime.hot.block_size}")
         if runtime.hot_block_table.shape[1] * metadata.block_size < LIM_TOPK:
             raise RuntimeError("HiSparse MTP prefill requires a hot region large enough for one TopK")
         prefill = slice(decodes, count)
@@ -556,7 +556,7 @@ class AscendHiSparseFusedOps:
         states = runtime.request_state_indices[prefill].clamp_min(0)
         source, resident, hot = self._stage_tables(cache, cache, prefill, states, "MTP prefill")
         inactive = mtp.inactive[prefill, None]
-        source.masked_fill_(inactive, self.resident_null_block)
+        source.masked_fill_(inactive, 0)
         resident.masked_fill_(inactive, self.resident_null_block)
         pages = (src.clamp_min(0) // metadata.block_size).long()
         valid = ~inactive & (src >= 0) & (src < metadata.seq_lens[prefill, None])
@@ -611,6 +611,7 @@ class AscendHiSparseFusedOps:
                 "Resolver fallback is disabled."
             )
         # Prefer the longest decode span measured on the scheduler's CPU boundaries.
+        demand = getattr(self.qlih_fe, "demand", False) is True
         longest = getattr(attn_metadata, "max_decode_query_len", 0) or -(-num_decode // max(num_decodes, 1))
         if (
             num_decode < 0
@@ -618,9 +619,9 @@ class AscendHiSparseFusedOps:
             or num_decodes > self.max_num_reqs
             or num_prefill < 0
             or num_decode > self.max_rows
-            or longest > LIM_MAX_QUERY_ROWS
+            or longest > (self.qlih_fe.worker.score_routes if demand else LIM_MAX_QUERY_ROWS)
             or num_reqs != num_decodes + num_prefills
-            or attn_metadata.block_size != LIM_CACHE_BLOCK_SIZE
+            or attn_metadata.block_size != (cache.runtime.hot.block_size if demand else LIM_CACHE_BLOCK_SIZE)
             or attn_metadata.req_id_per_token is None
             or attn_metadata.query_start_loc is None
             or cache.block_table is None
@@ -669,7 +670,6 @@ class AscendHiSparseFusedOps:
                 reuse_topk=True,
             )
         block = attn_metadata.block_size
-        demand = getattr(self.qlih_fe, "demand", False) is True
         if pipeline is None and not demand:
             source, resident, hot = self._prepare_torch(cache, leader, attn_metadata, layer_name)
         else:
@@ -699,7 +699,9 @@ class AscendHiSparseFusedOps:
             )
             stride = self._page_stride(cache, layer_name)
             if demand:
-                self._load_native().hisparse_prepare_plan(*common, self.query_ends[:num_decodes], *extra, stride)
+                self._load_native().hisparse_prepare_plan(
+                    *common, self.query_ends[:num_decodes], *extra, stride, block, self.resident_null_block
+                )
             else:
                 self._load_native().hisparse_prepare_plan_v1(
                     *common,
@@ -1105,7 +1107,7 @@ class AscendHiSparseFusedOps:
         """
         host = cache.runtime.host_cache
         mapping = cache.runtime.cache_ops.host_mapping
-        dram = host.view(torch.int8).view(-1, LIM_CACHE_BLOCK_SIZE, 1, C8_ROW_BYTES)
+        dram = host.view(torch.int8).view(-1, cache.runtime.hot.block_size, 1, C8_ROW_BYTES)
         address = mapping.address_of(dram)
         key = (mapping, address, dram.numel() * dram.element_size())
         view = self._host_views.get(key)
@@ -1165,7 +1167,7 @@ class AscendHiSparseFusedOps:
         hbm_bytes = hot.attention_cache.view(torch.int8).unsqueeze(-2)
         if (
             hbm_bytes.shape[-1] != C8_ROW_BYTES
-            or host.shape[0] % LIM_CACHE_BLOCK_SIZE
+            or host.shape[0] % plan.block_size
             or host.shape[-1] * host.element_size() != C8_ROW_BYTES
         ):
             raise ValueError("HiSparse Copy-SFA requires packed 656-byte C8 rows in the hot and host caches")

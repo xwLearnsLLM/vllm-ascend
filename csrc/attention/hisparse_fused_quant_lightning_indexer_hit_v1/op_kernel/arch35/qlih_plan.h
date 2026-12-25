@@ -1,7 +1,7 @@
 #pragma once
 #include "qlih_parallel.h"
 
-namespace qlih {
+namespace qlih_v1 {
 // Configuration is written by Kernel::Configure, then consumed by SIMT.
 // The first four metadata words mirror the persistent row state.
 enum PlanConfig {
@@ -874,4 +874,4 @@ __simt_vf__ __launch_bounds__(LANES) inline void Plan(
     }
     asc_threadfence();
 }
-} // namespace qlih
+} // namespace qlih_v1

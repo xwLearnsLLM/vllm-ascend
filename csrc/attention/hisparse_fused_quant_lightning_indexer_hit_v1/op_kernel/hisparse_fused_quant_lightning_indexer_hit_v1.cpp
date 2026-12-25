@@ -22,9 +22,9 @@ extern "C" __global__ __aicore__ void hisparse_fused_quant_lightning_indexer_hit
     TPipe pipe;
     // The ACLNN binding requires aliasing for the in-place bitmap.
     (void)usedSlotBitmapOut;
-    qlih::Kernel kernel;
+    qlih_v1::Kernel kernel;
     kernel.t = data;
-    kernel.x = qlih::Inputs{
+    kernel.x = qlih_v1::Inputs{
         (__gm__ int *)residentBlockTable, (__gm__ int *)hotBlockTable,
         (__gm__ int *)actualSeqLengthsQuery, (__gm__ int *)actualSeqLengthsKey,
         (__gm__ int *)isFirstFill, (__gm__ int *)reqPoolEntries, (__gm__ int *)cacheSlotsPool,

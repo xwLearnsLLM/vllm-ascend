@@ -5,7 +5,7 @@
 #include "simt_api/device_atomic_functions.h"
 #endif
 
-namespace qlih {
+namespace qlih_v1 {
 constexpr int LANES = 512;
 constexpr int WARP = 32;
 constexpr int WARPS = LANES / WARP;
@@ -92,4 +92,4 @@ __simt_callee__ inline int MaskRank(__ubuf__ const uint32_t *masks, __ubuf__ con
     uint32_t bit = 1U << (i & 31);
     return offsets[i >> 5] + __popc(masks[i >> 5] & (bit - 1U));
 }
-} // namespace qlih
+} // namespace qlih_v1

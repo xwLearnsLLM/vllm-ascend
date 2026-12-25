@@ -1,10 +1,10 @@
 #pragma once
 #include <cstdint>
 
-namespace qlih {
+namespace qlih_v1 {
 // Cold fill streams one window of the logical KV page bitmap at a time.
 constexpr uint32_t ARCH22_PAGE_WINDOW_WORDS = 2048;
-} // namespace qlih
+} // namespace qlih_v1
 
 // Shared layout for the host tiler and AI Core kernel.
 struct QlihTilingData {

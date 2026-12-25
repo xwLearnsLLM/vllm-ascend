@@ -13,7 +13,7 @@
 
 namespace optiling {
 namespace {
-using namespace qlih;
+using namespace qlih_v1;
 
 bool Matches(const gert::Shape &shape, std::initializer_list<int64_t> dims)
 {

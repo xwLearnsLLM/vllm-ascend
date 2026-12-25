@@ -134,10 +134,10 @@ __aicore__ inline void PublishHotKeys(TPipe &pipe, const QlihTilingData &t, IO &
     for (uint32_t job = GetBlockIdx(); job < uint32_t(active) * parts; job += lanes) {
         const uint32_t b = job / parts;
         const uint32_t part = job % parts;
-        const uint64_t snap = uint64_t(b) * qlih::SNAPSHOT_WIDTH;
+        const uint64_t snap = uint64_t(b) * qlih_v1::SNAPSHOT_WIDTH;
         const int q = io.snap.GetValue(snap + 3);
         if (io.snap.GetValue(snap) != Steady || q < 1 || q > kRoutes ||
-            (io.snap.GetValue(snap + 6) & ~qlih::HOT_KEY_FLAG) != (1 << q) - 1) continue;
+            (io.snap.GetValue(snap + 6) & ~qlih_v1::HOT_KEY_FLAG) != (1 << q) - 1) continue;
         const int row = io.snap.GetValue(snap + 1);
         const int capacity = io.snap.GetValue(snap + 5);
         const int actual = io.snap.GetValue(snap + 4);
@@ -207,7 +207,7 @@ __aicore__ inline void PublishHotKeys(TPipe &pipe, const QlihTilingData &t, IO &
         if (part == 0U) {
             // Other parts accept the flag while preparing their disjoint
             // slices. FE only observes this snapshot at kernel completion.
-            local.SetValue(0, ((1 << q) - 1) | qlih::HOT_KEY_FLAG);
+            local.SetValue(0, ((1 << q) - 1) | qlih_v1::HOT_KEY_FLAG);
             SetWaitFlag<HardEvent::S_MTE3>(HardEvent::S_MTE3);
             Store(io.snap[snap + 6], local, 1);
             SetWaitFlag<HardEvent::MTE3_S>(HardEvent::MTE3_S);

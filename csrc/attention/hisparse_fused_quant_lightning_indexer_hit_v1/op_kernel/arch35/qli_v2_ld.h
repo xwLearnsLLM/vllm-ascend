@@ -9,7 +9,7 @@
 #include "qli_v2_sync.h"
 #include "qli_v2_topk_vf.h"
 
-namespace qlih {
+namespace qlih_v1 {
 
 class QliV2Ld {
 public:
@@ -106,6 +106,6 @@ private:
     AscendC::LocalTensor<uint32_t> rank_;
 };
 
-} // namespace qlih
+} // namespace qlih_v1
 
 #endif

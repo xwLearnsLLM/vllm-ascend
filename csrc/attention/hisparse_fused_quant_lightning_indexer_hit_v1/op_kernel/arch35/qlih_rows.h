@@ -1,7 +1,7 @@
 #pragma once
 #include "qlih_parallel.h"
 
-namespace qlih {
+namespace qlih_v1 {
 constexpr int ROW_TOTAL = TOPK + 2 * (TOPK / WARP) + WARPS + 1;
 constexpr int KEY_START = 2304;
 constexpr int PAGE_TABLE = KEY_START + 4 * TOPK;
@@ -179,4 +179,4 @@ __simd_vf__ inline void EmitMisses(__ubuf__ uint32_t *pairs, __ubuf__ uint32_t *
         StoreAlign<uint32_t>(src + base, payload, valid);
     }
 }
-} // namespace qlih
+} // namespace qlih_v1
