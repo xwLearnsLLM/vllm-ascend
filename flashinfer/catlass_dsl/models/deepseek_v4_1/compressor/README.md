@@ -39,7 +39,7 @@ import flashinfer
 
 cmp_kv, softmax_score, kv = flashinfer.deepseek_v4_1.compressor(
     x, wkv, wgate, state_cache, norm_weight,
-    ape=ape, state_block_table=block_table, cu_seqlens=cu_seqlens,
+    state_block_table=block_table, cu_seqlens=cu_seqlens,
     seqused=seqused, start_pos=start_pos,
     cmp_ratio=2, coff=1, cache_mode=2, backend="catlass_dsl",
 )
@@ -70,7 +70,7 @@ with torch.npu.stream(stream):
     with torch.npu.graph(graph, stream=stream, auto_dispatch_capture=False):
         cmp_kv, softmax_score, kv = flashinfer.deepseek_v4_1.compressor(
             x, wkv, wgate, state_cache, norm_weight,
-            ape=ape, state_block_table=block_table, cu_seqlens=cu_seqlens,
+            state_block_table=block_table, cu_seqlens=cu_seqlens,
             seqused=seqused, start_pos=start_pos,
             cmp_ratio=2, coff=1, cache_mode=2,
         )
@@ -85,7 +85,7 @@ with torch.npu.stream(stream):
 
 - 输入为 `[B,S,H]` 或 `[T,H]`；`H` 为 1024..10240 且为 512 的倍数，`D` 为 128 或 512，
   `cmp_ratio ∈ {2,4,8,16,32,64,128}`，`coff ∈ {1,2}`，`block_size ∈ [1,1024]`。
-- `x`、`wkv`、`wgate`、`norm_weight` 同为 bfloat16 或 float16；`state_cache`、`ape`
+- `x`、`wkv`、`wgate`、`norm_weight` 同为 bfloat16 或 float16；`state_cache`
   固定 float32；控制张量固定 int32。投影、softmax、池化与 RMSNorm 全程 FP32，仅
   `cmp_kv` 落回输入 dtype。
 - 除 `state_cache` 外所有输入必须连续；`state_cache` 只允许第 0 维非连续，以
@@ -107,6 +107,6 @@ python -B -m pytest tests/operators/models/deepseek_v4_1/test_compressor.py \
     tests/operators/models/deepseek_v4_1/test_compressor_sweep.py
 ```
 
-公共用例 13 条覆盖 BF16/FP16、环回/线性、`coff=2`、`ape`、grad 中间量、空输入与
+公共用例 13 条覆盖 BF16/FP16、环回/线性、`coff=2`、grad 中间量、空输入与
 第 0 维非连续的 `state_cache`；sweep 默认 24 条（`FLASHINFER_COMPRESSOR_SWEEP_CASES=300`
 跑完整矩阵）并附 17 条定向边界；图捕获用例覆盖 5 个配置 × 2 条入口。

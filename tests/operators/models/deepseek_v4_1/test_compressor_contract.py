@@ -27,7 +27,6 @@ TENSOR_ARGUMENTS = (
     "wgate",
     "state_cache",
     "norm_weight",
-    "ape",
     "state_block_table",
     "cu_seqlens",
     "seqused",
@@ -85,15 +84,17 @@ def test_public_contract_has_three_public_outputs_and_mutation():
 
     assert declarations[0].schema == (
         "(Tensor x, Tensor wkv, Tensor wgate, Tensor(a!) state_cache, Tensor norm_weight, "
-        "Tensor? ape=None, Tensor? state_block_table=None, Tensor? cu_seqlens=None, "
+        "Tensor? state_block_table=None, Tensor? cu_seqlens=None, "
         "Tensor? seqused=None, Tensor? start_pos=None, *, int cmp_ratio, int coff=1, "
         "int cache_mode=1, bool grad_enabled=False, str? backend=None, str? kernel_id=None) "
         "-> (Tensor, Tensor, Tensor)"
     )
     parameters = inspect.signature(public_entry).parameters
     assert tuple(parameters) == TENSOR_ARGUMENTS + ATTRIBUTE_ARGUMENTS + ("backend", "kernel_id")
-    assert all(p.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD for p in list(parameters.values())[:10])
-    assert all(p.kind is inspect.Parameter.KEYWORD_ONLY for p in list(parameters.values())[10:])
+    assert all(
+        p.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD for p in list(parameters.values())[: len(TENSOR_ARGUMENTS)]
+    )
+    assert all(p.kind is inspect.Parameter.KEYWORD_ONLY for p in list(parameters.values())[len(TENSOR_ARGUMENTS) :])
     for name in ("coff", "cache_mode", "grad_enabled", "backend", "kernel_id"):
         assert parameters[name].default is not inspect.Parameter.empty
     assert parameters["cmp_ratio"].default is inspect.Parameter.empty
@@ -118,7 +119,7 @@ def test_graph_registration_catlass_dsl():
     assert "CATLASS Python 2.3.0" in spec.validated_environment
 
 
-def test_ape_none_dispatch_keeps_absent_slot_out_of_nd_checks():
+def test_dispatch_skips_absent_seqused_in_nd_checks():
     def tensor(dtype, shape):
         return SimpleNamespace(dtype=dtype, shape=shape)
 
@@ -128,10 +129,9 @@ def test_ape_none_dispatch_keeps_absent_slot_out_of_nd_checks():
         tensor("bfloat16", (512, 5120)),
         tensor("float32", (4, 32, 1024)),
         tensor("bfloat16", (512,)),
-        None,
         tensor("int32", (1,)),
         tensor("int32", (2,)),
-        tensor("int32", (1,)),
+        None,
         tensor("int32", (1,)),
         tensor("bfloat16", (6, 512)),
         tensor("float32", (4, 32, 1024)),
@@ -143,7 +143,7 @@ def test_ape_none_dispatch_keeps_absent_slot_out_of_nd_checks():
         dtypes=tuple("none" if value is None else value.dtype for value in tensors),
         shapes=tuple(() if value is None else tuple(value.shape) for value in tensors),
         layouts=("",) * len(tensors),
-        physical_layouts=("ND", "ND", "ND", "ND", "ND", "", "ND", "ND", "ND", "ND", "ND", "ND", "ND", "ND"),
+        physical_layouts=tuple("ND" if value is not None else "" for value in tensors),
         specializations=(
             ("cmp_ratio", "2"),
             ("coff", "1"),

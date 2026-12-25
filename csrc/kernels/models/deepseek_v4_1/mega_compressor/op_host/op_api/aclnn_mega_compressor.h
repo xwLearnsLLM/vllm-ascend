@@ -17,9 +17,9 @@ ACL_FUNC_VISIBILITY aclnnStatus aclnnFiMegaCompressorGetWorkspaceSize(
     const aclTensor* sin, const aclTensor* cos, const aclTensor* wkv, const aclTensor* wgate, aclTensor* state,
     const aclTensor* gamma, const aclTensor* wK, const aclTensor* gammaK, const aclTensor* cacheIndex, aclTensor* key,
     aclTensor* scale, aclTensor* longKv, const aclTensor* blockTable, const aclTensor* cuSeqlens,
-    const aclTensor* seqused, const aclTensor* startPos, const aclTensor* ape, int64_t cmpRatio, int64_t coff,
-    int64_t cacheMode, bool gradEnabled, double softmaxScale, double normEps, const aclTensor* q,
-    const aclTensor* qDescale, const aclTensor* weights, uint64_t* workspaceSize, aclOpExecutor** executor);
+    const aclTensor* seqused, const aclTensor* startPos, int64_t cmpRatio, int64_t coff, int64_t cacheMode,
+    bool gradEnabled, double softmaxScale, double normEps, const aclTensor* q, const aclTensor* qDescale,
+    const aclTensor* weights, uint64_t* workspaceSize, aclOpExecutor** executor);
 ACL_FUNC_VISIBILITY aclnnStatus aclnnFiMegaCompressor(void* workspace, uint64_t workspaceSize, aclOpExecutor* executor,
                                                       aclrtStream stream);
 

@@ -6,7 +6,7 @@
 
 """Randomized accuracy sweep of deepseek_v4_1.compressor (catlass_dsl) on the NPU.
 
-Random configurations over layout, dtype, H, D, cmp_ratio, coff, cache_mode, ape,
+Random configurations over layout, dtype, H, D, cmp_ratio, coff, cache_mode,
 grad_enabled, batch count, segment lengths, seqused/start_pos presence, block
 size, zero block-table entries, a strided state cache and a pre-filled cache are
 checked against an independent model of the contract through the public entry.
@@ -34,7 +34,7 @@ CASES = int(os.environ.get("FLASHINFER_COMPRESSOR_SWEEP_CASES", "24"))
 
 
 def _reference(
-    x, wkv, wgate, gamma, state0, table, cu, seqused, start_pos, *, cmp_ratio, coff, cache_mode, ape, grad, block_size
+    x, wkv, wgate, gamma, state0, table, cu, seqused, start_pos, *, cmp_ratio, coff, cache_mode, grad, block_size
 ):
     """NaN marks output rows the contract leaves undefined."""
     dtype = x.dtype
@@ -83,10 +83,7 @@ def _reference(
             return row[width + lo : width + hi], row[lo:hi]
         token = base + (pos - start)
         lo, hi = chunk * d, (chunk + 1) * d
-        score = proj_gate[token, lo:hi].clone()
-        if ape is not None:
-            score = score + ape[pos % cmp_ratio, lo:hi]
-        return score, proj_kv[token, lo:hi]
+        return proj_gate[token, lo:hi], proj_kv[token, lo:hi]
 
     row_offset = 0
     for b in range(batch):
@@ -122,11 +119,8 @@ def _reference(
             if cache_mode != 2 and blk == 0:
                 continue
             token = base + (pos - start)
-            gate = proj_gate[token].clone()
-            if ape is not None:
-                gate = gate + ape[pos % cmp_ratio]
             state[blk, pos % block_size, :width] = proj_kv[token]
-            state[blk, pos % block_size, width:] = gate
+            state[blk, pos % block_size, width:] = proj_gate[token]
     return cmp_kv, softmax_score, kv_out, state
 
 
@@ -154,7 +148,6 @@ def _random_case(rng, index):
         seqused=None if rng.random() < 0.25 else [rng.randint(0, length) for length in lengths],
         start_pos=None if rng.random() < 0.25 else [rng.choice([0, rng.randint(0, 600)]) for _ in lengths],
         block_size=rng.choice([16, 32, 64, 128]),
-        ape=rng.random() < 0.7,
         grad=rng.random() < 0.35,
         prefill=rng.random() < 0.7,
         zero_table=rng.random() < 0.3,
@@ -166,7 +159,7 @@ def _random_case(rng, index):
 def _build(cfg):
     g = torch.Generator().manual_seed(1000 + cfg["seed"])
     dtype = getattr(torch, cfg["dtype"])
-    h, d, ratio, coff = cfg["h"], cfg["d"], cfg["cmp_ratio"], cfg["coff"]
+    h, d, coff = cfg["h"], cfg["d"], cfg["coff"]
     width, bs = coff * d, cfg["block_size"]
     lengths = list(cfg["lengths"])
     batch = len(lengths)
@@ -193,7 +186,6 @@ def _build(cfg):
         table = torch.randperm(blocks - 1, generator=g)[: batch * cols].reshape(batch, cols).to(torch.int32) + 1
         if cfg["zero_table"]:
             table[:, -1] = 0
-    ape = torch.rand((ratio, width), generator=g) - 0.5 if cfg["ape"] else None
     return dict(
         x=x,
         wkv=(torch.randn((width, h), generator=g) * 0.02).to(dtype),
@@ -205,7 +197,6 @@ def _build(cfg):
         cu=cu,
         used=None if cfg["seqused"] is None else torch.tensor(cfg["seqused"], dtype=torch.int32),
         start=None if cfg["start_pos"] is None else torch.tensor(cfg["start_pos"], dtype=torch.int32),
-        ape=ape,
         lengths=lengths,
     )
 
@@ -227,7 +218,6 @@ def _directed(index, **cfg):
         seqused=None,
         start_pos=None,
         block_size=128,
-        ape=True,
         grad=False,
         prefill=True,
         zero_table=False,
@@ -350,7 +340,6 @@ def _check_against_reference(npu_runtime, configuration):
         cmp_ratio=configuration["cmp_ratio"],
         coff=configuration["coff"],
         cache_mode=configuration["cache_mode"],
-        ape=t["ape"],
         grad=configuration["grad"],
         block_size=configuration["block_size"],
     )
@@ -371,7 +360,6 @@ def _check_against_reference(npu_runtime, configuration):
         t["wgate"].to(device),
         state,
         t["gamma"].to(device),
-        ape=to_device(t["ape"]),
         state_block_table=t["table"].to(device),
         cu_seqlens=to_device(t["cu"]),
         seqused=to_device(t["used"]),

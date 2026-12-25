@@ -61,7 +61,6 @@ def golden(
     cu_seqlens,
     seqused=None,
     start_pos=None,
-    ape=None,
     *,
     softmax_scale=128**-0.5,
     norm_eps=1e-6,
@@ -92,7 +91,7 @@ def golden(
             row = base + offset
             slot = pos % state.size(1)
             state[block, slot, :512] = values[row]
-            state[block, slot, 512:] = gates[row] if ape is None else gates[row] + ape[pos % 2]
+            state[block, slot, 512:] = gates[row]
             if pos % 2:
                 pair = state[block, [(pos - 1) % state.size(1), slot]]
                 pooled = (pair[:, :512] * pair[:, 512:].softmax(dim=0)).sum(dim=0)

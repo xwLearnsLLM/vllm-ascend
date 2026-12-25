@@ -20,7 +20,7 @@ using namespace Compressor;
 
 template <uint8_t XLayout, uint8_t XDType, uint8_t Coff, uint8_t CacheMode, uint8_t TemplateId, uint8_t GradEnabled>
 __global__ __aicore__ void compressor(__gm__ uint8_t* x, __gm__ uint8_t* wKv, __gm__ uint8_t* wGate,
-                                      __gm__ uint8_t* stateCache, __gm__ uint8_t* normWeight, __gm__ uint8_t* ape,
+                                      __gm__ uint8_t* stateCache, __gm__ uint8_t* normWeight,
                                       __gm__ uint8_t* stateBlockTable, __gm__ uint8_t* cuSeqlens,
                                       __gm__ uint8_t* seqUsed, __gm__ uint8_t* startPos, __gm__ uint8_t* cmpKvOut,
                                       __gm__ uint8_t* stateCacheOut, __gm__ uint8_t* softmaxScoreOut,
@@ -38,7 +38,7 @@ __global__ __aicore__ void compressor(__gm__ uint8_t* x, __gm__ uint8_t* wKv, __
     using Kernel = std::conditional_t<static_cast<TEMPLATE_ID>(TemplateId) == TEMPLATE_ID::FULL_LOAD,
                                       CompressorKernelFullLoad<Config>, CompressorKernelPerf<Config>>;
     Kernel op(&pipe, &tilingData);
-    op.Init(x, wKv, wGate, stateCache, normWeight, ape, stateBlockTable, cuSeqlens, seqUsed, startPos, cmpKvOut,
+    op.Init(x, wKv, wGate, stateCache, normWeight, stateBlockTable, cuSeqlens, seqUsed, startPos, cmpKvOut,
             softmaxScoreOut, kvOut, workspace);
     op.Process();
 }

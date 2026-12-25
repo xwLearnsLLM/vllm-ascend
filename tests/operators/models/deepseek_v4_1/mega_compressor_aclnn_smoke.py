@@ -20,7 +20,7 @@ destroy = opapi.aclDestroyTensor
 destroy.argtypes = (vp,)
 query = lib.aclnnFiMegaCompressorGetWorkspaceSize
 query.argtypes = (
-    (vp,) * 22 + (i64,) * 3 + (C.c_bool, C.c_double, C.c_double) + (vp,) * 3 + (C.POINTER(u64), C.POINTER(vp))
+    (vp,) * 21 + (i64,) * 3 + (C.c_bool, C.c_double, C.c_double) + (vp,) * 3 + (C.POINTER(u64), C.POINTER(vp))
 )
 query.restype = C.c_int
 run = lib.aclnnFiMegaCompressor
@@ -60,7 +60,7 @@ def descriptor(t):
     return ret
 
 
-def case(tokens, *, strided=False, use_ape=False, skip_all=False):
+def case(tokens, *, strided=False, skip_all=False):
     torch.npu.set_device(0)
     torch.npu.config.allow_internal_format = True
     x, qr, wq, wq_b_scale, ww, sin, cos = reference.device_inputs(reference.query_inputs(tokens, 20261213), torch_npu)
@@ -98,7 +98,6 @@ def case(tokens, *, strided=False, use_ape=False, skip_all=False):
         return torch.tensor(values, dtype=torch.int32).npu()
 
     table, cu, used, start = intdev([0]), intdev([0, tokens]), intdev([tokens]), intdev([0])
-    ape = rnd((2, 512), torch.float32) if use_ape else None
     args = (
         x,
         qr,
@@ -121,7 +120,6 @@ def case(tokens, *, strided=False, use_ape=False, skip_all=False):
         cu,
         used,
         start,
-        ape,
     )
     refs = tuple(t.clone() if i in (9, 14, 15, 16) else t for i, t in enumerate(args))
     ref = flashinfer.deepseek_v4_1.mega_compressor(*refs, softmax_scale=softmax_scale)
@@ -131,7 +129,7 @@ def case(tokens, *, strided=False, use_ape=False, skip_all=False):
     size, exe = u64(), vp()
     try:
         check(
-            query(*descs[:22], 2, 1, 2, False, softmax_scale, 1e-6, *descs[22:], C.byref(size), C.byref(exe)),
+            query(*descs[:21], 2, 1, 2, False, softmax_scale, 1e-6, *descs[21:], C.byref(size), C.byref(exe)),
             'workspace',
         )
         print('workspace', size.value, flush=True)
@@ -183,7 +181,7 @@ def case(tokens, *, strided=False, use_ape=False, skip_all=False):
                 expected_base[1:, 2:130:2, 1:-1].copy_(reference_cache)
                 torch.testing.assert_close(base.cpu(), expected_base.cpu(), atol=0, rtol=0, equal_nan=True)
         assert not failed, failed
-        print('PASS', tokens, strided, use_ape, skip_all, '3 outputs and 4 caches', flush=True)
+        print('PASS', tokens, strided, skip_all, '3 outputs and 4 caches', flush=True)
     finally:
         for d in descs:
             if d:
@@ -191,8 +189,8 @@ def case(tokens, *, strided=False, use_ape=False, skip_all=False):
 
 
 if __name__ == "__main__":
-    supported = ("default", "strided", "ape", "skip", "empty")
+    supported = ("default", "strided", "skip", "empty")
     for name in sys.argv[1:] or supported:
         if name not in supported:
             raise SystemExit(f"Unknown case {name!r}; choose from {supported}")
-        case(0 if name == 'empty' else 6, strided=name == 'strided', use_ape=name == 'ape', skip_all=name == 'skip')
+        case(0 if name == 'empty' else 6, strided=name == 'strided', skip_all=name == 'skip')

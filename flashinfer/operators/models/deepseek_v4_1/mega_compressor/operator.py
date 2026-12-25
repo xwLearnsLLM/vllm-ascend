@@ -23,7 +23,7 @@ TORCH_SCHEMA = (
     "Tensor cache_index, Tensor(b!) index_kv_cache, "
     "Tensor(c!) index_kv_descale_cache, Tensor(d!) long_kv_cache, "
     "Tensor state_block_table, Tensor? cu_seqlens=None, Tensor? seqused=None, "
-    "Tensor? start_pos=None, Tensor? ape=None, int cmp_ratio=2, int coff=1, "
+    "Tensor? start_pos=None, int cmp_ratio=2, int coff=1, "
     "int cache_mode=2, bool grad_enabled=False, float softmax_scale=0.08838834764831845, "
     "float norm_eps=1e-06, *, str? backend=None, str? kernel_id=None) -> (Tensor, Tensor, Tensor)"
 )
@@ -131,7 +131,6 @@ def _preflight(
     cu_seqlens,
     seqused,
     start_pos,
-    ape,
     cmp_ratio,
     coff,
     cache_mode,
@@ -189,8 +188,6 @@ def _preflight(
     check("state_block_table", state_block_table, (batch,), torch.int32)
     check("cu_seqlens", cu_seqlens, (batch + 1,), torch.int32)
     check("cache_index", cache_index, (tokens, 2), torch.int32)
-    if ape is not None:
-        check("ape", ape, (2, 512), torch.float32)
     for name, tensor in (("seqused", seqused), ("start_pos", start_pos)):
         if tensor is not None:
             check(name, tensor, (batch,), torch.int32)
@@ -239,7 +236,6 @@ def _mega_compressor_impl(
     cu_seqlens=None,
     seqused=None,
     start_pos=None,
-    ape=None,
     cmp_ratio=2,
     coff=1,
     cache_mode=2,
@@ -282,7 +278,6 @@ def _mega_compressor_impl(
         cu_seqlens,
         seqused,
         start_pos,
-        ape,
         cmp_ratio,
         coff,
         cache_mode,
@@ -313,7 +308,6 @@ def _mega_compressor_impl(
         cu_seqlens,
         seqused,
         start_pos,
-        ape,
         cmp_ratio=cmp_ratio,
         coff=coff,
         cache_mode=cache_mode,
@@ -375,7 +369,6 @@ def _meta(
     cu_seqlens=None,
     seqused=None,
     start_pos=None,
-    ape=None,
     cmp_ratio=2,
     coff=1,
     cache_mode=2,
@@ -412,7 +405,6 @@ def _meta(
             cu_seqlens,
             seqused,
             start_pos,
-            ape,
             cmp_ratio,
             coff,
             cache_mode,
@@ -469,7 +461,6 @@ def mega_compressor(
     cu_seqlens=None,
     seqused=None,
     start_pos=None,
-    ape=None,
     cmp_ratio=2,
     coff=1,
     cache_mode=2,
@@ -506,7 +497,6 @@ def mega_compressor(
         cu_seqlens,
         seqused,
         start_pos,
-        ape,
         cmp_ratio,
         coff,
         cache_mode,

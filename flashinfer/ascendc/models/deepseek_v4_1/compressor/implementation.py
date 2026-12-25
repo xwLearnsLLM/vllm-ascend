@@ -70,7 +70,6 @@ IMPLEMENTATIONS = AscendCImplementation.for_targets(
             _tensor("wgate", "input", "bfloat16", ("CoffD", "H")),
             _tensor("state_cache", "input", "float32", ("Blocks", "BlockSize", "CacheD"), strided=True),
             _tensor("norm_weight", "input", "bfloat16", ("D",)),
-            _tensor("ape", "input", "float32", ("CmpRatio", "CoffD"), optional=True),
             TensorParameter(
                 name="state_block_table",
                 role="input",
@@ -124,7 +123,6 @@ IMPLEMENTATIONS = AscendCImplementation.for_targets(
             ShapeConstraint("Blocks", 1, 1048576),
             ShapeConstraint("BlockSize", 1, 1024),
             ShapeConstraint("CacheD", 256, 20480),
-            ShapeConstraint("CmpRatio", 2, 128),
             ShapeConstraint("B", 1, 4096),
             ShapeConstraint("TableCols", 1, 1048576),
             ShapeConstraint("BP1", 2, 4097),
@@ -140,7 +138,6 @@ IMPLEMENTATIONS = AscendCImplementation.for_targets(
                 dtype,
                 "float32",
                 dtype,
-                "float32",
                 "int32",
                 "int32",
                 "int32",

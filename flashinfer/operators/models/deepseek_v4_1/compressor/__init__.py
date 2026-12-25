@@ -27,7 +27,6 @@ def _run(
     wgate,
     state_cache,
     norm_weight,
-    ape,
     state_block_table,
     cu_seqlens,
     seqused,
@@ -51,7 +50,6 @@ def _run(
         wgate=wgate,
         state_cache=state_cache,
         norm_weight=norm_weight,
-        ape=ape,
         cmp_ratio=cmp_ratio,
         state_block_table=state_block_table,
         cu_seqlens=cu_seqlens,
@@ -96,7 +94,6 @@ def _compressor(
     wgate,
     state_cache,
     norm_weight,
-    ape=None,
     state_block_table=None,
     cu_seqlens=None,
     seqused=None,
@@ -115,7 +112,6 @@ def _compressor(
         wgate,
         state_cache,
         norm_weight,
-        ape,
         state_block_table,
         cu_seqlens,
         seqused,
@@ -135,7 +131,6 @@ def _compressor_meta(
     wgate,
     state_cache,
     norm_weight,
-    ape=None,
     state_block_table=None,
     cu_seqlens=None,
     seqused=None,
@@ -158,7 +153,6 @@ def _compressor_meta(
             wgate=wgate,
             state_cache=state_cache,
             norm_weight=norm_weight,
-            ape=ape,
             cmp_ratio=cmp_ratio,
             state_block_table=state_block_table,
             cu_seqlens=cu_seqlens,
@@ -180,7 +174,6 @@ def compressor(
     wgate,
     state_cache,
     norm_weight,
-    ape=None,
     state_block_table=None,
     cu_seqlens=None,
     seqused=None,
@@ -205,7 +198,6 @@ def compressor(
         wgate,
         state_cache,
         norm_weight,
-        ape,
         state_block_table,
         cu_seqlens,
         seqused,
@@ -222,7 +214,7 @@ def compressor(
 def torch_declarations():
     inputs = (
         "Tensor x, Tensor wkv, Tensor wgate, Tensor(a!) state_cache, Tensor norm_weight, "
-        "Tensor? ape=None, Tensor? state_block_table=None, "
+        "Tensor? state_block_table=None, "
         "Tensor? cu_seqlens=None, Tensor? seqused=None, Tensor? start_pos=None"
     )
     options = (

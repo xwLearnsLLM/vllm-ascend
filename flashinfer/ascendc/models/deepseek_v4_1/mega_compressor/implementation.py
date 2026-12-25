@@ -54,7 +54,6 @@ TENSORS = (
     TensorParameter("cu_seqlens", "input", "int32", ('BP1',)),
     TensorParameter("seqused", "input", "int32", ('B',), optional=True),
     TensorParameter("start_pos", "input", "int32", ('B',), optional=True),
-    TensorParameter("ape", "input", "float32", (2, 512), optional=True),
     TensorParameter("q", "output", "int8", ('T', 32, 128)),
     TensorParameter("q_descale", "output", "float16", ('T', 32)),
     TensorParameter("weights", "output", "float32", ('T', 32)),

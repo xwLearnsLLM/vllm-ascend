@@ -24,7 +24,6 @@ cmp_kv, softmax_score, kv = compressor(
     wgate,
     state_cache,
     norm_weight,
-    ape=None,
     state_block_table=None,
     cu_seqlens=None,
     seqused=None,
@@ -45,10 +44,10 @@ cmp_kv, softmax_score, kv = compressor(
 
 以下公式按逻辑形状描述。$b(\cdot)$ 表示对应中间结果逐元素的 BF16 物化，$\odot$ 表示逐元素乘法；当 `x` 为 FP16 时，以下 $\operatorname{Cast}_{\tau}$ 中的 $\tau$ 为 `x` 的数据类型。ND/NZ 仅改变物理存储，不改变数学关系。
 
-**投影。** 令 $R$ 为 `cmp_ratio`，$C$ 为 `coff`。对逻辑位置为 $p$ 的 token 计算 KV 和 Gate 投影；`ape=None` 时位置偏置为零：
+**投影。** 令 $R$ 为 `cmp_ratio`，$C$ 为 `coff`。对逻辑位置为 $p$ 的 token 计算 KV 和 Gate 投影。
 
 $$
-V_p=X_pW_{kv}^{T},\qquad G_p=X_pW_{gate}^{T}+APE_{p\bmod R}
+V_p=X_pW_{kv}^{T},\qquad G_p=X_pW_{gate}^{T}
 $$
 
 **分组 Softmax 池化。** 通过 `state_block_table` 定位 `state_cache`，读出跨调用的历史状态，并写回本轮新增状态。对每个完成的压缩组 $g$，将参与池化的 KV 和 Gate 分别记为 $\widetilde V_g$、$\widetilde G_g$。当 $C=1$ 时取本组的 $R$ 行；当 $C=2$ 时将上一组的前 $D$ 列与本组的后 $D$ 列沿 token 轴拼接。对有效位置集合 $I_g$ 逐通道做 Softmax 和加权求和：
@@ -71,14 +70,12 @@ $$
 **伪代码如下：**
 
 ```text
-def compressor(x, wkv, wgate, state_cache, norm_weight, ape=None,
+def compressor(x, wkv, wgate, state_cache, norm_weight,
                state_block_table=None, cu_seqlens=None, seqused=None,
                start_pos=None, *, cmp_ratio, coff=1, cache_mode=1,
                grad_enabled=False, backend=None, kernel_id=None):
     V = x @ wkv.T
     G = x @ wgate.T
-    if ape is not None:
-        G = G + ape[pos % cmp_ratio]
     for each completed group g:
         V_g, G_g = gather(V, G, state_cache, state_block_table, start_pos, seqused)
         alpha = softmax(G_g, dim=group_axis)
@@ -117,7 +114,6 @@ def compressor(x, wkv, wgate, state_cache, norm_weight, ape=None,
 | `wgate` | `[C*D, H]` | 同 `x` | ND | gate 投影权重，形状须与 `wkv` 相同 |
 | `state_cache` | `[blocks, block_size, 2*C*D]` | float32 | ND / strided | 原地更新；允许仅在第 0 维非连续 |
 | `norm_weight` | `[D]` | 同 `x` | ND | RMSNorm 权重 |
-| `ape` | `[R, C*D]`（可选） | float32 | ND | gate 分数的加性位置偏置 |
 | `state_block_table` | `[B]`（`cache_mode=2`）或 `[B, maxBlockNumPerBatch]`（`cache_mode=1`） | int32 | ND | 状态块表；必填 |
 | `cu_seqlens` | `[B+1]`（可选） | int32 | ND | `[T,H]` 输入必填；非递减前缀且首元素为 `0` |
 | `seqused` | `[B]`（可选） | int32 | ND | 每个请求本次实际 token 数；缺省为段长 |
@@ -151,7 +147,6 @@ def compressor(x, wkv, wgate, state_cache, norm_weight, ape=None,
 - `wkv` 与 `wgate` 必须形状相同、为秩 2 的 `[C*D,H]`，且与 `x` 同 dtype；`wkv.shape[0]` 必须能被 `coff` 整除，`wkv.shape[0] // coff` 只能是 `128` 或 `512`。
 - `norm_weight` 形状必须为 `[D]` 且与 `x` 同 dtype；`state_cache` 必须为 float32、形状 `[blocks, block_size, 2*C*D]`，`blocks ≥ 1`，`1 ≤ block_size ≤ 1024`。
 - `state_cache` 仅允许第 0 维非连续：`stride(1) == 2*C*D`、`stride(2) == 1`、`stride(0) >= block_size*2*C*D`；其余输入不能非连续。
-- `ape` 提供时必须为 float32、形状 `[R, C*D]`。
 - `state_block_table` 必填且为 int32：`cache_mode=2` 时形状必须为 `[B]` 且 `blocks ≥ B`；`cache_mode=1` 时形状必须为 `[B,maxBlockNumPerBatch]` 且 `maxBlockNumPerBatch ≥ 1`。
 - `cu_seqlens` 仅 `[T,H]` 输入必填、`[B,S,H]` 输入必须为 `None`；提供时须为 int32、形状 `[B+1]`、首元素 `0`、单调不减。
 - `seqused`、`start_pos` 提供时须为 int32、形状 `[B]`；宿主侧已知值时必须非负，`cu_seqlens` 末项须等于 `T`。

@@ -98,9 +98,9 @@ extern "C" aclnnStatus aclnnFiMegaCompressorGetWorkspaceSize(
     const aclTensor* sin, const aclTensor* cos, const aclTensor* wkv, const aclTensor* wgate, CacheTensor* state,
     const aclTensor* gamma, const aclTensor* wK, const aclTensor* gammaK, const aclTensor* cacheIndex, CacheTensor* key,
     CacheTensor* scale, CacheTensor* longKv, const aclTensor* blockTable, const aclTensor* cuSeqlens,
-    const aclTensor* seqused, const aclTensor* startPos, const aclTensor* ape, int64_t cmpRatio, int64_t coff,
-    int64_t cacheMode, bool gradEnabled, double softmaxScale, double normEps, const aclTensor* q,
-    const aclTensor* qDescale, const aclTensor* weights,
+    const aclTensor* seqused, const aclTensor* startPos, int64_t cmpRatio, int64_t coff, int64_t cacheMode,
+    bool gradEnabled, double softmaxScale, double normEps, const aclTensor* q, const aclTensor* qDescale,
+    const aclTensor* weights,
 #ifdef FI_OP_PACKAGE
     const aclTensor* stateOut, const aclTensor* keyOut, const aclTensor* scaleOut, const aclTensor* longOut,
 #endif
@@ -187,9 +187,8 @@ extern "C" aclnnStatus aclnnFiMegaCompressorGetWorkspaceSize(
         !HasDenseStrides(state, 1)) {
         return ACLNN_ERR_PARAM_INVALID;
     }
-    for (const auto* tensor :
-         {x,      qr,         wqBScale,   wW,        sin,     cos,      wkv, wgate, gamma,    wK,
-          gammaK, cacheIndex, blockTable, cuSeqlens, seqused, startPos, ape, q,     qDescale, weights}) {
+    for (const auto* tensor : {x, qr, wqBScale, wW, sin, cos, wkv, wgate, gamma, wK, gammaK, cacheIndex, blockTable,
+                               cuSeqlens, seqused, startPos, q, qDescale, weights}) {
         if (!HasDenseStrides(tensor)) {
             return ACLNN_ERR_PARAM_INVALID;
         }
@@ -245,9 +244,8 @@ extern "C" aclnnStatus aclnnFiMegaCompressorGetWorkspaceSize(
 #ifdef FI_OP_PACKAGE
     // Torch supplies flat storage shapes even for dense tensors. Only rebind
     // the local parameters, leaving the caller's descriptors intact.
-    for (auto** operand :
-         {&x,      &qr,         &wqBScale,   &wW,        &sin,     &cos,      &wkv, &wgate, &gamma,    &wK,
-          &gammaK, &cacheIndex, &blockTable, &cuSeqlens, &seqused, &startPos, &ape, &q,     &qDescale, &weights}) {
+    for (auto** operand : {&x, &qr, &wqBScale, &wW, &sin, &cos, &wkv, &wgate, &gamma, &wK, &gammaK, &cacheIndex,
+                           &blockTable, &cuSeqlens, &seqused, &startPos, &q, &qDescale, &weights}) {
         if (*operand == nullptr) continue;
         *operand = ndView(*operand, (*operand)->GetViewShape());
         if (*operand == nullptr) return ACLNN_ERR_INNER_NULLPTR;
@@ -264,7 +262,7 @@ extern "C" aclnnStatus aclnnFiMegaCompressorGetWorkspaceSize(
     auto status = ADD_TO_LAUNCHER_LIST_AICORE(
         FiMegaCompressor,
         OP_INPUT(x, qr, logicalWeight, wqBScale, wW, sin, cos, wkv, wgate, stateView, gamma, wK, gammaK, cacheIndex,
-                 keyView, scaleView, longView, blockTable, cuSeqlens, seqused, startPos, ape),
+                 keyView, scaleView, longView, blockTable, cuSeqlens, seqused, startPos),
         OP_OUTPUT(q, qDescale, weights, stateView, keyView, scaleView, longView),
         OP_ATTR(cmpRatio, coff, cacheMode, gradEnabled, wScale, eps));
     if (status != ACLNN_SUCCESS) return status;

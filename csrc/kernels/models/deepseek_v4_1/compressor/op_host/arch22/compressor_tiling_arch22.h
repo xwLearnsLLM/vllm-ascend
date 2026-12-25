@@ -46,13 +46,12 @@ constexpr uint32_t WEIGHT_KV_INPUT_INDEX = 1;
 constexpr uint32_t WEIGHT_WGATE_INPUT_INDEX = 2;
 constexpr uint32_t STATE_CACHE_INPUT_INDEX = 3;
 constexpr uint32_t NORM_WEIGHT_INPUT_INDEX = 4;
-constexpr uint32_t APE_INPUT_INDEX = 5;
 
 // INPUT(OPTION)
-constexpr uint32_t STATE_BLOCK_TABLE_INPUT_INDEX = 6;
-constexpr uint32_t CU_SEQ_LEN_INPUT_INDEX = 7;
-constexpr uint32_t SEQ_USED_INPUT_INDEX = 8;
-constexpr uint32_t START_POS_INPUT_INDEX = 9;
+constexpr uint32_t STATE_BLOCK_TABLE_INPUT_INDEX = 5;
+constexpr uint32_t CU_SEQ_LEN_INPUT_INDEX = 6;
+constexpr uint32_t SEQ_USED_INPUT_INDEX = 7;
+constexpr uint32_t START_POS_INPUT_INDEX = 8;
 
 // ATTR
 constexpr uint32_t CMP_RATIO_ATTR_INDEX = 0;
@@ -90,7 +89,6 @@ static const std::string WKV_NAME = "wkv";
 static const std::string WGATE_NAME = "wgate";
 static const std::string STATE_CACHE_NAME = "state_cache";
 static const std::string NORM_WEIGHT_NAME = "norm_weight";
-static const std::string APE_NAME = "ape";
 static const std::string STATE_BLOCK_TABLE_NAME = "state_block_table";
 static const std::string CU_SEQLENS_NAME = "cu_seqlens";
 static const std::string SEQUSED_NAME = "seqused";
@@ -111,7 +109,6 @@ const std::map<std::string, std::vector<ge::DataType>> DTYPE_SUPPORT_MAP = {
     {WGATE_NAME, {ge::DT_BF16, ge::DT_FLOAT16}},
     {STATE_CACHE_NAME, {ge::DT_FLOAT}},
     {NORM_WEIGHT_NAME, {ge::DT_BF16, ge::DT_FLOAT16}},
-    {APE_NAME, {ge::DT_FLOAT}},
     {STATE_BLOCK_TABLE_NAME, {ge::DT_INT32}},
     {CU_SEQLENS_NAME, {ge::DT_INT32}},
     {SEQUSED_NAME, {ge::DT_INT32}},
@@ -126,7 +123,6 @@ const std::map<std::string, std::vector<uint32_t>> DIM_NUM_MAP = {
     {WGATE_NAME, {COMPRESSOR_DIM_NUM_2}},
     {STATE_CACHE_NAME, {COMPRESSOR_DIM_NUM_3}},
     {NORM_WEIGHT_NAME, {COMPRESSOR_DIM_NUM_1}},
-    {APE_NAME, {COMPRESSOR_DIM_NUM_2}},
     {STATE_BLOCK_TABLE_NAME, {COMPRESSOR_DIM_NUM_1, COMPRESSOR_DIM_NUM_2}},
     {CU_SEQLENS_NAME, {COMPRESSOR_DIM_NUM_1}},
     {SEQUSED_NAME, {COMPRESSOR_DIM_NUM_1}},
@@ -221,7 +217,6 @@ struct CompressorContext {
     RequiredParaInfo wgate;
     RequiredParaInfo stateCache;
     RequiredParaInfo normWeight;
-    RequiredParaInfo ape;
     OptionalParaInfo stateBlockTable;
     OptionalParaInfo cuSeqlens;
     OptionalParaInfo seqUsed;
@@ -292,7 +287,6 @@ private:
     ge::graphStatus CheckSingleParaWgate() const;
     ge::graphStatus CheckSingleParaStateCache() const;
     ge::graphStatus CheckSingleParaNormWeight() const;
-    ge::graphStatus CheckSingleParaApe() const;
     ge::graphStatus CheckSingleParaStateBlockTable() const;
     ge::graphStatus CheckSingleParaCuSeqlens() const;
     ge::graphStatus CheckSingleParaSeqused() const;

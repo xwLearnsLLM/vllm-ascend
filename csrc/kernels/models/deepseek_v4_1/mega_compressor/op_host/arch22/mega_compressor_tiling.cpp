@@ -364,7 +364,7 @@ ge::graphStatus TilingMegaCompressor(gert::TilingContext* context)
     if (!matches(0, {T, 5120}) || !matches(1, {T, 1280}) || !matches(3, {4096}) || !matches(4, {32, 5120}) ||
         !matches(5, {T, 64}) || !matches(6, {T, 64}) || !matches(7, {512, 5120}) || !matches(8, {512, 5120}) ||
         state.GetDim(2) != 1024 || !matches(10, {512}) || !matches(11, {128, 512}) || !matches(12, {128}) ||
-        !matches(13, {T, 2}) || !matches(17, {B}) || !matches(19, {B}) || !matches(20, {B}) || !matches(21, {2, 512}))
+        !matches(13, {T, 2}) || !matches(17, {B}) || !matches(19, {B}) || !matches(20, {B}))
         return ge::GRAPH_FAILED;
 
     *data = MegaTiling{};

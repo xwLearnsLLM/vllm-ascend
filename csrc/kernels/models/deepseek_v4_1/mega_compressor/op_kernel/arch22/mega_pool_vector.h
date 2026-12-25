@@ -40,9 +40,9 @@ public:
     __aicore__ inline void InitParams(const ConstInfo& constInfo, const optiling::MegaPoolRmsNormParams& rmsNormParams,
                                       const PoolTools& tools);
     __aicore__ inline void Init(__gm__ uint8_t* x, __gm__ uint8_t* wKv, __gm__ uint8_t* wGate,
-                                __gm__ uint8_t* stateCache, __gm__ uint8_t* normWeight, __gm__ uint8_t* ape,
-                                __gm__ uint8_t* stateBlockTable, __gm__ uint8_t* cuSeqlens, __gm__ uint8_t* seqUsed,
-                                __gm__ uint8_t* startPos, __gm__ uint8_t* cmpKvOut);
+                                __gm__ uint8_t* stateCache, __gm__ uint8_t* normWeight, __gm__ uint8_t* stateBlockTable,
+                                __gm__ uint8_t* cuSeqlens, __gm__ uint8_t* seqUsed, __gm__ uint8_t* startPos,
+                                __gm__ uint8_t* cmpKvOut);
     // =================================资源管理=================================
     __aicore__ inline void InitBuffers(TPipe* pipe);
     __aicore__ inline void ZeroInvalidOutputRows(uint32_t tokenSize);
@@ -67,9 +67,6 @@ private:
     __aicore__ inline uint32_t GetSeqLength(uint32_t bIdx);
     __aicore__ inline void DealVec1BaseBlock(const Vec1RunInfo& info, MegaPoolVec1SliceIterator& sliceIterator,
                                              uint32_t dStartIdx, uint32_t dDealSize);
-    __aicore__ inline void CopyInApe(const LocalTensor<T>& apeUb, uint32_t dStartIdx, uint32_t dDealSize);
-    __aicore__ inline void AddApeToScore(const LocalTensor<T>& scoreLocal, const LocalTensor<T>& apeUb,
-                                         const Vec1SliceInfo& sliceInfo, uint32_t dDealSize);
     template <typename O>
     __aicore__ inline void DataCopyAlignUbToUb(const LocalTensor<O> dstLocal, const LocalTensor<O> srcLocal,
                                                uint32_t copyRowCount, uint32_t copyColCount, uint32_t srcSingleRowCount,
@@ -142,7 +139,6 @@ private:
     uint32_t v1ScLoopTimes_ = 0;
     uint32_t v1DLoopTimes_ = 0;
     uint32_t dealTcNum_ = 0;
-    bool apeIsLoad_ = false;
     bool isExistSeqUsed = false;
     bool isExistStartPos = false;
     // vec2
@@ -159,8 +155,6 @@ private:
     GlobalTensor<X_T> normWeightGm_;
     GlobalTensor<T> stateCacheSnapshotGm_;
     bool isStateCacheSnapshotEnabled_ = false;
-    bool hasApe_ = false;
-    GlobalTensor<T> apeGm_;
     GlobalTensor<X_T> cmpKvOutGm_;
 
     // ================================Local Buffer区====================================
@@ -168,11 +162,9 @@ private:
     LocalTensor<T> mm1ResTensor;
     LocalTensor<T> leftStateTensor;
     LocalTensor<T> rightStateTensor;
-    LocalTensor<T> apeUb;
     // 临时tbuf
     TBuf<TPosition::VECCALC> tmpBuff1;
     TBuf<TPosition::VECCALC> tmpBuff2;
-    TBuf<TPosition::VECCALC> apeBuf;
     TBuf<TPosition::VECCALC> normWeightBuf;
     LocalTensor<X_T> normWeightInputUb_;
     LocalTensor<T> normWeightUb_;
@@ -193,17 +185,13 @@ __aicore__ inline void PoolVector::InitParams(const ConstInfo& constInfo,
 }
 
 __aicore__ inline void PoolVector::Init(__gm__ uint8_t* x, __gm__ uint8_t* wKv, __gm__ uint8_t* wGate,
-                                        __gm__ uint8_t* stateCache, __gm__ uint8_t* normWeight, __gm__ uint8_t* ape,
+                                        __gm__ uint8_t* stateCache, __gm__ uint8_t* normWeight,
                                         __gm__ uint8_t* stateBlockTable, __gm__ uint8_t* cuSeqlens,
                                         __gm__ uint8_t* seqUsed, __gm__ uint8_t* startPos, __gm__ uint8_t* cmpKvOut)
 {
     stateBlockTableGm_.SetGlobalBuffer((__gm__ int32_t*)stateBlockTable);
     stateCacheGm_.SetGlobalBuffer((__gm__ T*)stateCache);
     normWeightGm_.SetGlobalBuffer((__gm__ X_T*)normWeight);
-    hasApe_ = ape != nullptr;
-    if (hasApe_) {
-        apeGm_.SetGlobalBuffer((__gm__ T*)ape);
-    }
     cmpKvOutGm_.SetGlobalBuffer((__gm__ X_T*)cmpKvOut);
     isExistSeqUsed = (seqUsed != nullptr);
     isExistStartPos = (startPos != nullptr);
@@ -222,11 +210,9 @@ __aicore__ inline void PoolVector::InitBuffers(TPipe* pipe)
     pipe->InitBuffer(tmpBuff1, BUFFER_SIZE_BYTE_32K);
     pipe->InitBuffer(tmpBuff2, BUFFER_SIZE_BYTE_64K);
     pipe->InitBuffer(outputQue1, 1, BUFFER_SIZE_BYTE_16K);
-    pipe->InitBuffer(apeBuf, BUFFER_SIZE_BYTE_32K);
     pipe->InitBuffer(normWeightBuf, constInfo_.headDim * (sizeof(X_T) + sizeof(T)));
     normWeightInputUb_ = normWeightBuf.Get<X_T>();
     normWeightUb_ = normWeightBuf.Get<T>()[constInfo_.headDim * sizeof(X_T) / sizeof(T)];
-    apeUb = apeBuf.Get<T>();
     PipeBarrier<PIPE_V>();
 }
 
@@ -356,63 +342,6 @@ __aicore__ inline uint32_t PoolVector::GetSeqLength(uint32_t bIdx)
     return cuSeqlensGm_.GetValue(bIdx + 1) - cuSeqlensGm_.GetValue(bIdx);
 }
 
-__aicore__ inline void PoolVector::CopyInApe(const LocalTensor<T>& apeUb, uint32_t dStartIdx, uint32_t dDealSize)
-{
-    if (!hasApe_) {
-        return;
-    }
-    LocalTensor<T> apeUbTmp = inputQue1.AllocTensor<T>();
-
-    uint32_t copyRowCount = constInfo_.cmpRatio;
-    uint32_t copyColCount = dDealSize;
-    uint32_t dstSingleRowCount = dDealSize;
-    uint32_t srcSingleRowCount = constInfo_.headDim;
-
-    uint64_t gmOffset = dStartIdx;
-    DataCopyAlignGmToUb(apeUbTmp, apeGm_[gmOffset], copyRowCount, copyColCount, srcSingleRowCount, dstSingleRowCount);
-    inputQue1.EnQue(apeUbTmp);
-    inputQue1.DeQue<T>();
-    DataCopy(apeUb, apeUbTmp, dDealSize * constInfo_.cmpRatio);
-    inputQue1.FreeTensor(apeUbTmp);
-}
-
-__aicore__ inline void PoolVector::AddApeToScore(const LocalTensor<T>& scoreLocal, const LocalTensor<T>& apeUb,
-                                                 const Vec1SliceInfo& sliceInfo, uint32_t dDealSize)
-{
-    if (!hasApe_) {
-        return;
-    }
-    uint32_t singleRowElemNum = dDealSize;
-    uint64_t scoreOffset = sliceInfo.dealedSeqCnt * singleRowElemNum;
-
-    uint32_t tcDealSize = sliceInfo.dealTcSize;
-    if (sliceInfo.headHolderSeqCnt > 0) {
-        uint64_t apeOffset = sliceInfo.headHolderSeqCnt * singleRowElemNum;
-        uint32_t rCnt = tcDealSize == 1 ? sliceInfo.validSeqCnt * singleRowElemNum
-                                        : (constInfo_.cmpRatio - sliceInfo.headHolderSeqCnt) * singleRowElemNum;
-        Add(scoreLocal[scoreOffset], scoreLocal[scoreOffset], apeUb[apeOffset], rCnt);
-        scoreOffset += rCnt;
-        tcDealSize -= 1;
-    }
-    if (tcDealSize == 0) {
-        return;
-    }
-    if (sliceInfo.tailHolderSeqCnt > 0) {
-        tcDealSize -= 1;
-        uint64_t apeOffset = 0;
-        uint32_t rCnt = (constInfo_.cmpRatio - sliceInfo.tailHolderSeqCnt) * singleRowElemNum;
-        uint32_t tailScoreOffset = scoreOffset + tcDealSize * constInfo_.cmpRatio * singleRowElemNum;
-        Add(scoreLocal[tailScoreOffset], scoreLocal[tailScoreOffset], apeUb[apeOffset], rCnt);
-    }
-    if (tcDealSize == 0) {
-        return;
-    }
-    uint32_t rCnt = constInfo_.cmpRatio * singleRowElemNum;
-    for (uint32_t r = 0; r < tcDealSize; r++) {
-        Add(scoreLocal[scoreOffset + r * rCnt], scoreLocal[scoreOffset + r * rCnt], apeUb, rCnt);
-    }
-}
-
 template <typename O>
 __aicore__ inline void PoolVector::DataCopyAlignUbToUb(const LocalTensor<O> dstLocal, const LocalTensor<O> srcLocal,
                                                        uint32_t copyRowCount, uint32_t copyColCount,
@@ -513,11 +442,6 @@ __aicore__ inline void PoolVector::AssemblePair(const LocalTensor<T> dstLocal, c
 {
     if (sliceInfo.dealTcSize == 0) {
         return;
-    }
-
-    if constexpr (IS_SCORE) {
-        AddApeToScore(srcLocal, apeUb, sliceInfo, dDealSize);
-        PipeBarrier<PIPE_V>();
     }
 
     event_t eventId_V_MTE2 = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::V_MTE2));
@@ -1034,8 +958,6 @@ __aicore__ inline void PoolVector::ComputeVec1(const Vec1RunInfo& info)
     uint64_t baseOffset = (GetBlockIdx() % splitInfo.vec1GroupSize) * splitInfo.dBaseSize;
     for (uint32_t dLoopIdx = 0; dLoopIdx < splitInfo.dLoopCount; dLoopIdx++) {
         uint64_t dBaseOffset = baseOffset + dLoopIdx * splitInfo.dSplitSize;
-
-        CopyInApe(apeUb, dBaseOffset, splitInfo.dSplitSize);
 
         sliceIterator.Reset(splitInfo.curBStart, splitInfo.curSStart, splitInfo.dealSeqStartIdx, 0U);
         for (uint32_t tcIdx = 0; tcIdx < splitInfo.dealTcSize; tcIdx += splitInfo.tcSplitSize) {

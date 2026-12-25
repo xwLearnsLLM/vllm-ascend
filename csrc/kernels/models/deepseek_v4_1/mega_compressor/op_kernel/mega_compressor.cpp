@@ -21,9 +21,9 @@ extern "C" __global__ __aicore__ void fi_mega_compressor(
     GM_ADDR x, GM_ADDR qr, GM_ADDR wq_b_nz, GM_ADDR wq_b_scale, GM_ADDR w_w, GM_ADDR rope_sin, GM_ADDR rope_cos,
     GM_ADDR wkv, GM_ADDR wgate, GM_ADDR state_cache, GM_ADDR norm_weight, GM_ADDR w_k, GM_ADDR norm_weight_k,
     GM_ADDR cache_index, GM_ADDR index_kv_cache, GM_ADDR index_kv_descale_cache, GM_ADDR long_kv_cache,
-    GM_ADDR state_block_table, GM_ADDR cu_seqlens, GM_ADDR seqused, GM_ADDR start_pos, GM_ADDR ape, GM_ADDR q,
-    GM_ADDR q_descale, GM_ADDR weights, GM_ADDR state_cache_out, GM_ADDR index_kv_cache_out,
-    GM_ADDR index_kv_descale_cache_out, GM_ADDR long_kv_cache_out, GM_ADDR workspace, GM_ADDR tiling)
+    GM_ADDR state_block_table, GM_ADDR cu_seqlens, GM_ADDR seqused, GM_ADDR start_pos, GM_ADDR q, GM_ADDR q_descale,
+    GM_ADDR weights, GM_ADDR state_cache_out, GM_ADDR index_kv_cache_out, GM_ADDR index_kv_descale_cache_out,
+    GM_ADDR long_kv_cache_out, GM_ADDR workspace, GM_ADDR tiling)
 {
     REGISTER_TILING_DEFAULT(optiling::MegaTiling);
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
@@ -53,8 +53,8 @@ extern "C" __global__ __aicore__ void fi_mega_compressor(
         SyncAll<false>();
         TPipe pipe;
         PoolKernel pool(&pipe, &plan.cmp);
-        pool.Init(x, wkv, wgate, state_cache, norm_weight, ape, state_block_table, cu_seqlens, seqused, start_pos,
-                  latent, user);
+        pool.Init(x, wkv, wgate, state_cache, norm_weight, state_block_table, cu_seqlens, seqused, start_pos, latent,
+                  user);
         pool.Process();
     } else if (logical < split) {
         // One M tile. Preserve the original D tile number for the cyclic
@@ -107,7 +107,7 @@ extern "C" __global__ __aicore__ void fi_mega_compressor(
             r.dealSeqCnt = b.tokenSize;
             r.bStart = v.bStart;
             PoolCube cube;
-            cube.Init(x, wkv, wgate, state_cache, ape, state_block_table, cu_seqlens, seqused, start_pos, latent);
+            cube.Init(x, wkv, wgate, state_cache, state_block_table, cu_seqlens, seqused, start_pos, latent);
             cube.InitBuffers(&pipe);
             cube.InitGlobalBuffers(kv, score);
             cube.AllocEventID(&pipe);
@@ -122,7 +122,7 @@ extern "C" __global__ __aicore__ void fi_mega_compressor(
         } else {
             PoolVector vec;
             vec.InitParams(ci, plan.cmp.rmsNormParams, tools);
-            vec.Init(x, wkv, wgate, state_cache, norm_weight, ape, state_block_table, cu_seqlens, seqused, start_pos,
+            vec.Init(x, wkv, wgate, state_cache, norm_weight, state_block_table, cu_seqlens, seqused, start_pos,
                      latent);
             vec.InitBuffers(&pipe);
             vec.InitVec1GlobalTensor(kv, score, snapshot);

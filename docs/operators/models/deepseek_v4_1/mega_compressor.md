@@ -40,7 +40,6 @@ q, q_descale, weights = mega_compressor(
     cu_seqlens=None,
     seqused=None,
     start_pos=None,
-    ape=None,
     cmp_ratio=2,
     coff=1,
     cache_mode=2,
@@ -74,7 +73,7 @@ $$
 
 `Quant_Q` 对每个 token 的每个头独立量化：Q 的反量化系数为该头绝对值最大值除以 $Q_{\max}$，下限为 $2^{-24}$，存为 FP16；Q 除以该系数后取整并截断到 $[-Q_{\max},Q_{\max}]$。`weights` 是缩放后的投影结果，算子内不对它做 Softmax。
 
-**压缩与归一化。** 令 $V=XW_{kv}^T$、$G=XW_{gate}^T+APE$，位置偏置按逻辑位置模 $CR$ 选取，缺省为零。每组 $CR$ 个 token，可从 `state_cache` 补齐历史行。令 $I_t$ 为在 token $t$ 处完成的压缩组，按通道池化：
+**压缩与归一化。** 令 $V=XW_{kv}^T$、$G=XW_{gate}^T$。每组 $CR$ 个 token，可从 `state_cache` 补齐历史行。令 $I_t$ 为在 token $t$ 处完成的压缩组，按通道池化：
 
 $$
 P_{t,d}=\sum_{i\in I_t}\frac{\exp(G_{i,d})}{\sum_{j\in I_t}\exp(G_{j,d})}V_{i,d},
@@ -109,7 +108,7 @@ def mega_compressor(x, qr, wq_b_nz, wq_b_scale, w_w, rope_sin, rope_cos,
                     wkv, wgate, state_cache, norm_weight, w_k, norm_weight_k,
                     cache_index, index_kv_cache, index_kv_descale_cache,
                     long_kv_cache, state_block_table, cu_seqlens=None,
-                    seqused=None, start_pos=None, ape=None, cmp_ratio=2,
+                    seqused=None, start_pos=None, cmp_ratio=2,
                     coff=1, cache_mode=2, grad_enabled=False,
                     softmax_scale=128 ** -0.5, norm_eps=1e-6, *,
                     backend=None, kernel_id=None):
@@ -118,7 +117,7 @@ def mega_compressor(x, qr, wq_b_nz, wq_b_scale, w_w, rope_sin, rope_cos,
     q, q_descale = quant_q(b(rope_tail(Q_0, rope_sin, rope_cos)))
     weights = fp32(b(x @ w_w.T)) * softmax_scale / sqrt(NH)
     V = x @ wkv.T
-    G = x @ wgate.T + ape
+    G = x @ wgate.T
     P = grouped_softmax_pool(V, G, state_cache, state_block_table)
     L = b(rmsnorm(b(P), norm_weight, 1e-6))
     K_0 = b(rmsnorm(b(L @ w_k.T), norm_weight_k, norm_eps))
@@ -177,7 +176,6 @@ def mega_compressor(x, qr, wq_b_nz, wq_b_scale, w_w, rope_sin, rope_cos,
 | `cu_seqlens` | `[B+1]`（可选，默认 `None`） | int32 | ND | 非空 TH 必传，首项 `0`、末项 `T`，单调不减 |
 | `seqused` | `[B]`（可选，默认 `None`） | int32 | ND | 每个请求参与压缩的有效长度，默认取相邻累计长度之差 |
 | `start_pos` | `[B]`（可选，默认 `None`） | int32 | ND | 各请求的非负逻辑起始位置，默认 `0` |
-| `ape` | `[CR, DC]`（可选，默认 `None`） | float32 | ND | 压缩组内位置偏置 |
 
 ### 输出
 

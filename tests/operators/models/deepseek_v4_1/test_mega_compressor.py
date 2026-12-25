@@ -62,10 +62,9 @@ def test_fused_submission_preserves_inputs_mapping_and_cache_aliases(monkeypatch
 
     def submit(*args, **kwargs):
         calls.append("mega")
-        assert len(args) == 22
+        assert len(args) == 21
         for pos, name in enumerate(inputs):
             assert args[pos] is inputs[name], name
-        assert args[21] is None
         assert kwargs["cmp_ratio"] == 2
         assert kwargs["coff"] == 1
         assert kwargs["cache_mode"] == 2
@@ -95,7 +94,7 @@ def test_public_namespace_and_single_registration():
 
     assert mega_compressor is flashinfer.deepseek_v4_1.mega_compressor
     assert "mega_compressor" in flashinfer.deepseek_v4_1.__all__
-    assert not hasattr(flashinfer.deepseek, "mega_compressor")
+    assert not hasattr(getattr(flashinfer, "deepseek", None), "mega_compressor")
     assert not hasattr(flashinfer, "mega_compressor")
     matches = [decl for decl in torch_declarations() if decl.name == "flashinfer::mega_compressor"]
     assert len(matches) == 1
@@ -207,7 +206,6 @@ def _sample(tokens):
     if tokens > 128:
         inputs["start_pos"][0] = 1
         inputs["norm_weight_k"] = inputs["norm_weight_k"].float()
-    inputs["ape"] = torch.randn((2, 512), generator=generator) if tokens == 6 else None
     return tuple(inputs.values())
 
 
@@ -249,8 +247,6 @@ def test_fused_matches_torch_reference(npu_runtime, aot_runtime, tokens, graph_c
 
     _, torch_npu = npu_runtime
     inputs = _sample(tokens)
-    if graph_capture:
-        inputs = (*inputs[:-1], None)
     expected_outputs, expected_caches = reference.golden(*inputs)
     args = reference.device_inputs(inputs, torch_npu)
     caches = (args[9], *args[14:17])

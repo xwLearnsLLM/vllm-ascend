@@ -64,7 +64,7 @@ block) implements the operator in waves of ``M_TILE * m_parts`` tokens:
   branch-free path), and the RMS statistic is a two-level warp reduction.
   The new tokens of a request are persisted by the cores sharing it in the
   wave that projected them, each core writing its slice of the write range:
-  the gate half gets ape in UB and MTE3 writes every run of rows that land
+  MTE3 writes projected KV and gate values for every run of rows that land
   on consecutive cache rows, from the window when it covers the slice and
   from gathered blocks otherwise; when a ring wraps inside one call, the
   rows whose slots the prefix group read are gathered again (in batches of
@@ -89,7 +89,7 @@ block) implements the operator in waves of ``M_TILE * m_parts`` tokens:
 
 All tensors are bound as flat one-dimensional buffers so one kernel source
 covers the [B,S,H] and [T,H] layouts, strided state caches and absent optional
-operands (bound to one-element dummy buffers). Flags that are uniform for a
+operands (bound to a shared one-element control tensor). Flags that are uniform for a
 whole launch (``cmp_ratio``, ``coff``, ``cache_mode``, the operand presence
 flags and ``grad_enabled``) are ``tla.Constexpr``: the frontend folds their
 branches while compiling. The remaining runtime control flow only chooses
@@ -97,7 +97,7 @@ between data-dependent values that are initialized before the branch, which
 is what the TLA AST preprocessor requires of dynamic regions.
 
 The host side allocates the workspace declared by ``workspace_spec``
-(``proj`` ring and the dummy operands) with ``torch.empty`` on every call,
+(``proj`` ring and the dummy control tensor) with ``torch.empty`` on every call,
 binds the operands through DLPack, launches, and drops everything when the
 call returns: no tensor, workspace or binding outlives a call, and the host
 never touches tensor data. Only the compiled kernel program is cached on the
@@ -125,17 +125,16 @@ _DTYPE_BYTES = {"float32": 4, "int32": 4}
 
 
 def workspace_spec(ring_rows, n_total):
-    """GM workspace of one launch: the projection ring and the dummy operands.
+    """GM workspace of one launch: the projection ring and the dummy control tensor.
 
     ``proj`` is ``[ring_rows, n_total]`` FP32 (see ``_ring_rows``); absent
-    optional operands are bound to one-element dummies so one kernel source
+    optional operands are bound to a shared one-element tensor so one kernel source
     covers every configuration. Every buffer only needs the 256-byte base
     alignment the NPU allocator guarantees.
     """
     spec = []
     for name, shape, dtype in (
         ("proj", (ring_rows, n_total), "float32"),
-        ("dummy_f32", (1,), "float32"),
         ("dummy_i32", (1,), "int32"),
     ):
         nbytes = _DTYPE_BYTES[dtype]
@@ -278,7 +277,6 @@ def _persist_rows(
     out_done,
     state_cache,
     state_block_table,
-    ape,
     t_lo,
     n,
     ub_base,
@@ -288,52 +286,23 @@ def _persist_rows(
     write_start,
     g_start,
     b,
-    coff_dim,
     n_total,
     block_size,
     cmp_ratio,
     cache_mode,
-    has_ape,
     stride0,
     table_stride,
-    threads,
 ):
     """Write the ``n`` new tokens from token row ``t_lo`` into the state cache.
 
-    Token row ``t`` lives at UB row ``t - ub_base``. A SIMT region adds ape to
-    the gate half of every safe row in UB (the row then has the cache layout
-    ``[kv | gate + ape]``); one MTE3 then writes every run of consecutive safe
+    Token row ``t`` lives at UB row ``t - ub_base`` in cache order ``[kv | gate]``.
+    One MTE3 copy writes each run of safe
     rows that lands on consecutive cache rows. The ring-safety rules of the
     operator are applied per row: positions outside the write window and slots
     the prefix group still reads are left to the prefix rewrite. ``out_ready``
-    (VECTOR->MTE3) orders the copies after the region, ``out_done`` (MTE3->MTE2)
+    (VECTOR->MTE3) orders the copies after the staging window is ready, ``out_done`` (MTE3->MTE2)
     keeps the staging window valid until the copies have read it.
     """
-    with tla.vec.func(mode="simt", thread_block_dim=threads):
-        tid_p, _, _ = tla.arch.thread_idx()
-        nthreads_p, _, _ = tla.arch.thread_block_dim()
-        for r_p in tla.range(0, n, 1):
-            pos_w = start + t_lo - token_base + r_p
-            safe_p = tla.Int32(1)
-            if tla.const_expr(cache_mode == 2):
-                if pos_w < write_start:
-                    safe_p = tla.Int32(0)
-                if start + used > block_size:
-                    if (pos_w - g_start * cmp_ratio) % block_size < start % cmp_ratio:
-                        safe_p = tla.Int32(0)
-            else:
-                blk_idx_p = pos_w // block_size
-                if blk_idx_p >= table_stride:
-                    safe_p = tla.Int32(0)
-                else:
-                    if state_block_table[b * table_stride + blk_idx_p] == 0:
-                        safe_p = tla.Int32(0)
-            if safe_p != 0:
-                if tla.const_expr(has_ape):
-                    ws_p = (t_lo - ub_base + r_p) * n_total
-                    for idx_p in tla.range(tid_p, coff_dim, nthreads_p):
-                        sc_p = ub_flat[ws_p + coff_dim + idx_p]
-                        ub_flat[ws_p + coff_dim + idx_p] = sc_p + ape[(pos_w % cmp_ratio) * coff_dim + idx_p]
     tla.set_flag(out_ready)
     tla.wait_flag(out_ready)
     # Runs of safe rows on consecutive cache rows: one MTE3 each.
@@ -407,7 +376,6 @@ def _rewrite_prefix(
     ub_flat,
     state_cache,
     state_block_table,
-    ape,
     rows_free,
     rows_ready,
     held,
@@ -422,7 +390,6 @@ def _rewrite_prefix(
     n_total,
     block_size,
     cmp_ratio,
-    has_ape,
     stride0,
     ring_rows,
     threads,
@@ -482,8 +449,6 @@ def _rewrite_prefix(
                         if pos_s - start < persist_hi:
                             kv_s = ub_flat[(i_s - i0) * n_total + col_s]
                             score_s = ub_flat[(i_s - i0) * n_total + coff_dim + col_s]
-                            if tla.const_expr(has_ape):
-                                score_s = score_s + ape[(pos_s % cmp_ratio) * coff_dim + col_s]
                             ring_off_s = ring_blk * stride0 + (pos_s % block_size) * n_total + col_s
                             state_cache[ring_off_s] = kv_s
                             state_cache[ring_off_s + coff_dim] = score_s
@@ -575,7 +540,6 @@ def compressor_fused(
     proj: tla.Tensor,
     state_cache: tla.Tensor,
     norm_weight: tla.Tensor,
-    ape: tla.Tensor,
     state_block_table: tla.Tensor,
     cu_seqlens: tla.Tensor,
     seqused: tla.Tensor,
@@ -603,7 +567,6 @@ def compressor_fused(
     coff: tla.Constexpr[int],
     cache_mode: tla.Constexpr[int],
     is_th: tla.Constexpr[bool],
-    has_ape: tla.Constexpr[bool],
     has_seqused: tla.Constexpr[bool],
     has_startpos: tla.Constexpr[bool],
     grad_enabled: tla.Constexpr[bool],
@@ -700,7 +663,7 @@ def compressor_fused(
     ub_acc = tla.make_tensor(ub_acc_ptr, tla.make_layout(tla.make_shape(3 * threads), tla.make_stride(1)))
     rows_ready = tla.flag("rows_ready", tla.pipes.MTE2, tla.pipes.VECTOR)
     rows_free = tla.flag("rows_free", tla.pipes.VECTOR, tla.pipes.MTE2)
-    # SIMT persist: ape added in UB by the vector unit, rows written by MTE3.
+    # Order staging window reads and MTE3 writes before reusing the buffer.
     persist_out = tla.flag("persist_out", tla.pipes.VECTOR, tla.pipes.MTE3)
     persist_done = tla.flag("persist_done", tla.pipes.MTE3, tla.pipes.MTE2)
     fast_dtype = tla.Float16 if is_fp16 else tla.BFloat16
@@ -732,15 +695,6 @@ def compressor_fused(
         )
         ub_out1 = tla.make_tensor(
             ub_out_ptr, tla.make_layout(tla.make_shape(2 * MAXG * CHUNKS * 64), tla.make_stride(1))
-        )
-        ub_ape_ptr = tla.allocate(rows_c * (N_TOTAL // 2), tla.Float32, tla.AddressSpace.ub, 256)
-        ub_ape = tla.make_tensor(
-            ub_ape_ptr,
-            tla.make_layout(tla.make_shape(rows_c * (N_TOTAL // 2)), tla.make_stride(1)),
-        )
-        ub_ape64 = tla.make_tensor(
-            ub_ape_ptr,
-            tla.make_layout(tla.make_shape(rows_c * (N_TOTAL // 2) // 64, 64), tla.make_stride(64, 1)),
         )
         ub_inv_ptr = tla.allocate(64, tla.Float32, tla.AddressSpace.ub, 256)
         ub_inv = tla.make_tensor(ub_inv_ptr, tla.make_layout(tla.make_shape(1, 64), tla.make_stride(64, 1)))
@@ -1056,12 +1010,7 @@ def compressor_fused(
             tla.arch.sync_threads()
             if tla.const_expr(fast_ok):
                 if ub_meta[6 * META + 1] >= FAST_MIN:
-                    # Staging for the batched path: ape as FP32 and the zero
-                    # rows of the output buffer (only its even rows are ever
-                    # read as zeros; the outputs go to the odd rows).
-                    if tla.const_expr(has_ape):
-                        for i_ape in tla.range(tid, rows_c * (N_TOTAL // 2), nthreads):
-                            ub_ape[i_ape] = ape[i_ape].to(tla.Float32)
+                    # Batched output uses even rows for zeros and odd rows for results.
                     if tla.const_expr(token_aligned):
                         for i_zero in tla.range(tid, MAXG * CHUNKS * 64, nthreads):
                             ub_out1[(i_zero // (CHUNKS * 64)) * 2 * CHUNKS * 64 + i_zero % (CHUNKS * 64)] = tla.Float32(
@@ -1282,15 +1231,6 @@ def compressor_fused(
                                                     tla.make_shape(1, 64),
                                                     tla.make_coord(row_s_j + r * row_n_j + c, 0),
                                                 ).load()
-                                                if tla.const_expr(has_ape):
-                                                    s_c = tla.add(
-                                                        s_c,
-                                                        tla.tile_view(
-                                                            ub_ape64,
-                                                            tla.make_shape(1, 64),
-                                                            tla.make_coord(r * CHUNKS + c, 0),
-                                                        ).load(),
-                                                    )
                                                 s_v = s_v + [s_c]
                                         for cc in tla.range_constexpr(stage_c):
                                             mx_c = s_v[cc]
@@ -1482,11 +1422,6 @@ def compressor_fused(
                                                         for idx_w in tla.range(tid_w, coff_dim, nthreads_w):
                                                             kv_w = ub_rows[ws_w + idx_w]
                                                             score_w = ub_rows[ws_w + coff_dim + idx_w]
-                                                            if tla.const_expr(has_ape):
-                                                                score_w = (
-                                                                    score_w
-                                                                    + ub_ape[(pos_w % cmp_ratio) * coff_dim + idx_w]
-                                                                )
                                                             st_off_w = (
                                                                 blk_w * stride0 + (pos_w % block_size) * n_total + idx_w
                                                             )
@@ -1525,7 +1460,6 @@ def compressor_fused(
                                     persist_done,
                                     state_cache,
                                     state_block_table,
-                                    ape,
                                     token_base_f + tail_lo_f,
                                     persist_hi_f - tail_lo_f,
                                     token_base_f + tail_lo_f,
@@ -1535,15 +1469,12 @@ def compressor_fused(
                                     write_start_f,
                                     g_start_f,
                                     b_f,
-                                    coff_dim,
                                     N_TOTAL,
                                     block_size,
                                     cmp_ratio,
                                     cache_mode,
-                                    has_ape,
                                     stride0,
                                     table_stride,
-                                    threads,
                                 )
                                 tla.set_flag(rows_free)
                         if tla.const_expr(cache_mode == 2):
@@ -1561,7 +1492,6 @@ def compressor_fused(
                                                 ub_stage,
                                                 state_cache,
                                                 state_block_table,
-                                                ape,
                                                 rows_free,
                                                 rows_ready,
                                                 0,
@@ -1576,7 +1506,6 @@ def compressor_fused(
                                                 N_TOTAL,
                                                 block_size,
                                                 cmp_ratio,
-                                                has_ape,
                                                 stride0,
                                                 RING_ROWS,
                                                 threads,
@@ -1849,8 +1778,6 @@ def compressor_fused(
                                                 chunk_r = c_pool + (r % 2) * head_dim
                                                 pos_r = (g - 1 + r % 2) * cmp_ratio + r // 2
                                             s_r = ub_stage[(wbase + pos_r) * N_TOTAL + coff_dim + chunk_r]
-                                            if tla.const_expr(has_ape):
-                                                s_r = s_r + ape[(pos_r % cmp_ratio) * coff_dim + chunk_r]
                                             max_value = tla.max(max_value, s_r)
                                         for r in tla.range_constexpr(rows):
                                             pos_r = g * cmp_ratio + r
@@ -1860,8 +1787,6 @@ def compressor_fused(
                                                 pos_r = (g - 1 + r % 2) * cmp_ratio + r // 2
                                             s_r = ub_stage[(wbase + pos_r) * N_TOTAL + coff_dim + chunk_r]
                                             k_r = ub_stage[(wbase + pos_r) * N_TOTAL + chunk_r]
-                                            if tla.const_expr(has_ape):
-                                                s_r = s_r + ape[(pos_r % cmp_ratio) * coff_dim + chunk_r]
                                             e_r = tla.exp(s_r - max_value)
                                             sum_exp = sum_exp + e_r
                                             sum_weighted = sum_weighted + k_r * e_r
@@ -1901,8 +1826,6 @@ def compressor_fused(
                                                         s_r = state_cache[st_r + coff_dim]
                                                     else:
                                                         s_r = ub_stage[(wbase + pos_r) * N_TOTAL + coff_dim + chunk_r]
-                                                        if tla.const_expr(has_ape):
-                                                            s_r = s_r + ape[(pos_r % cmp_ratio) * coff_dim + chunk_r]
                                             else:
                                                 if pos_r < start:
                                                     blk_r = tla.Int32(0)
@@ -1916,8 +1839,6 @@ def compressor_fused(
                                                     s_r = state_cache[st_r + coff_dim]
                                                 else:
                                                     s_r = ub_stage[(wbase + pos_r) * N_TOTAL + coff_dim + chunk_r]
-                                                    if tla.const_expr(has_ape):
-                                                        s_r = s_r + ape[(pos_r % cmp_ratio) * coff_dim + chunk_r]
                                             max_value = tla.max(max_value, s_r)
                                         for r in tla.range_constexpr(rows):
                                             pos_r = g * cmp_ratio + r
@@ -1950,8 +1871,6 @@ def compressor_fused(
                                                     else:
                                                         s_r = ub_stage[(wbase + pos_r) * N_TOTAL + coff_dim + chunk_r]
                                                         k_r = ub_stage[(wbase + pos_r) * N_TOTAL + chunk_r]
-                                                        if tla.const_expr(has_ape):
-                                                            s_r = s_r + ape[(pos_r % cmp_ratio) * coff_dim + chunk_r]
                                             else:
                                                 if pos_r < start:
                                                     blk_r = tla.Int32(0)
@@ -1967,8 +1886,6 @@ def compressor_fused(
                                                 else:
                                                     s_r = ub_stage[(wbase + pos_r) * N_TOTAL + coff_dim + chunk_r]
                                                     k_r = ub_stage[(wbase + pos_r) * N_TOTAL + chunk_r]
-                                                    if tla.const_expr(has_ape):
-                                                        s_r = s_r + ape[(pos_r % cmp_ratio) * coff_dim + chunk_r]
                                             e_r = tla.exp(s_r - max_value)
                                             sum_exp = sum_exp + e_r
                                             sum_weighted = sum_weighted + k_r * e_r
@@ -2007,8 +1924,6 @@ def compressor_fused(
                                                 s_val = state_cache[st_base + coff_dim]
                                             else:
                                                 s_val = ub_stage[(wbase + pos) * N_TOTAL + coff_dim + chunk_off]
-                                                if tla.const_expr(has_ape):
-                                                    s_val = s_val + ape[(pos % cmp_ratio) * coff_dim + chunk_off]
                                         if s_val > max_value:
                                             max_value = s_val
                                     for r_sum in tla.range(0, rows, 1):
@@ -2044,8 +1959,6 @@ def compressor_fused(
                                             else:
                                                 s_k = ub_stage[(wbase + pos_k) * N_TOTAL + coff_dim + chunk_k]
                                                 k_val = ub_stage[(wbase + pos_k) * N_TOTAL + chunk_k]
-                                                if tla.const_expr(has_ape):
-                                                    s_k = s_k + ape[(pos_k % cmp_ratio) * coff_dim + chunk_k]
                                         e_k = tla.exp(s_k - max_value)
                                         sum_exp = sum_exp + e_k
                                         sum_weighted = sum_weighted + k_val * e_k
@@ -2206,8 +2119,6 @@ def compressor_fused(
                                                 else:
                                                     s_r = ubh[(r - c0r) * N_TOTAL + coff_dim + chunk_r]
                                                     k_r = ubh[(r - c0r) * N_TOTAL + chunk_r]
-                                                    if tla.const_expr(has_ape):
-                                                        s_r = s_r + ape[(pos_r % cmp_ratio) * coff_dim + chunk_r]
                                             if tla.const_expr(pass_c == 0):
                                                 m_c = tla.max(m_c, s_r)
                                             else:
@@ -2266,11 +2177,6 @@ def compressor_fused(
                                                         s_r_m = state_cache[st_r_m + coff_dim]
                                                     else:
                                                         s_r_m = ubh[(r_m - c0r) * N_TOTAL + coff_dim + chunk_r_m]
-                                                        if tla.const_expr(has_ape):
-                                                            s_r_m = (
-                                                                s_r_m
-                                                                + ape[(pos_r_m % cmp_ratio) * coff_dim + chunk_r_m]
-                                                            )
                                                 m_h = tla.max(m_h, s_r_m)
                                             # The first chunk starts from zero sums: no
                                             # rescale (exp of the -3.4e38 init is NaN).
@@ -2308,8 +2214,6 @@ def compressor_fused(
                                                 else:
                                                     s_r = ubh[(r - c0r) * N_TOTAL + coff_dim + chunk_r]
                                                     k_r = ubh[(r - c0r) * N_TOTAL + chunk_r]
-                                                    if tla.const_expr(has_ape):
-                                                        s_r = s_r + ape[(pos_r % cmp_ratio) * coff_dim + chunk_r]
                                             if tla.const_expr(pass_c == 0):
                                                 e_r = tla.exp(s_r - m_c)
                                                 se_c = se_c + e_r
@@ -2373,7 +2277,6 @@ def compressor_fused(
                                 persist_done,
                                 state_cache,
                                 state_block_table,
-                                ape,
                                 ps_lo,
                                 ps_hi - ps_lo,
                                 win_lo,
@@ -2383,15 +2286,12 @@ def compressor_fused(
                                 write_start,
                                 g_start,
                                 b,
-                                coff_dim,
                                 N_TOTAL,
                                 block_size,
                                 cmp_ratio,
                                 cache_mode,
-                                has_ape,
                                 stride0,
                                 table_stride,
-                                threads,
                             )
                     else:
                         if held != 0:
@@ -2424,7 +2324,6 @@ def compressor_fused(
                                 persist_done,
                                 state_cache,
                                 state_block_table,
-                                ape,
                                 p0,
                                 pn,
                                 p0,
@@ -2434,15 +2333,12 @@ def compressor_fused(
                                 write_start,
                                 g_start,
                                 b,
-                                coff_dim,
                                 N_TOTAL,
                                 block_size,
                                 cmp_ratio,
                                 cache_mode,
-                                has_ape,
                                 stride0,
                                 table_stride,
-                                threads,
                             )
                             tla.set_flag(rows_free)
                             held = tla.Int32(0)
@@ -2464,7 +2360,6 @@ def compressor_fused(
                                         ub_stage,
                                         state_cache,
                                         state_block_table,
-                                        ape,
                                         rows_free,
                                         rows_ready,
                                         held,
@@ -2479,7 +2374,6 @@ def compressor_fused(
                                         N_TOTAL,
                                         block_size,
                                         cmp_ratio,
-                                        has_ape,
                                         stride0,
                                         RING_ROWS,
                                         threads,
@@ -2591,7 +2485,6 @@ def make_plan(
     wgate,
     state_cache,
     norm_weight,
-    ape,
     state_block_table,
     cu_seqlens,
     seqused,
@@ -2622,7 +2515,6 @@ def make_plan(
     block_size = int(state_cache.shape[1])
     stride0 = int(state_cache.stride(0))
     table_stride = int(state_block_table.shape[1]) if state_block_table.dim() >= 2 else 1
-    has_ape = ape is not None
     has_seqused = seqused is not None
     has_startpos = start_pos is not None
     cmp_ratio = int(cmp_ratio)
@@ -2654,7 +2546,7 @@ def make_plan(
     # rows buffer when that path exists.
     fixed = 2 * threads * 4 + 32 + (6 * meta + 2) * 4 + 3 * threads * 4
     if fast:
-        fixed += 2 * maxg * chunks * 64 * 2 + rows * (n_total // 2) * 4 + 256 + meta * 4
+        fixed += 2 * maxg * chunks * 64 * 2 + 256 + meta * 4
         if grad_enabled:
             fixed += 2 * maxg * rows * chunks * 64 * 4
     stage_rows = max(1, min(SIMT_STAGE_BYTES, UB_BUDGET_BYTES - fixed) // (n_total * 4))
@@ -2665,7 +2557,6 @@ def make_plan(
     wkv_flat = _flat_tensor(wkv, "wkv")
     wgate_flat = _flat_tensor(wgate, "wgate")
     norm_flat = _flat_tensor(norm_weight, "norm_weight")
-    ape_flat = _flat_tensor(ape, "ape") if has_ape else None
     table_flat = _flat_tensor(state_block_table, "state_block_table")
     cu_flat = _flat_tensor(cu_seqlens, "cu_seqlens") if cu_seqlens is not None else None
     seq_flat = _flat_tensor(seqused, "seqused") if has_seqused else None
@@ -2674,13 +2565,11 @@ def make_plan(
     softmax_flat = _flat_tensor(softmax_score, "softmax_score")
     kv_out_flat = _flat_tensor(kv, "kv")
     state_flat = _flat_state_cache(torch, state_cache)
-    # Workspace of this call: the projection ring and the dummy operands, all
+    # Workspace of this call: the projection ring and the dummy control tensor, all
     # fresh ``torch.empty`` allocations released when the launch returns.
     spec = workspace_spec(ring_rows, n_total)
     workspace = allocate_workspace(torch, device, spec)
     proj = workspace["proj"]
-    if ape_flat is None:
-        ape_flat = workspace["dummy_f32"]
     if cu_flat is None:
         cu_flat = workspace["dummy_i32"]
     if seq_flat is None:
@@ -2695,7 +2584,6 @@ def make_plan(
         proj.view(-1),
         state_flat,
         norm_flat,
-        ape_flat,
         table_flat,
         cu_flat,
         seq_flat,
@@ -2718,7 +2606,6 @@ def make_plan(
         coff,
         cache_mode,
         is_th,
-        has_ape,
         has_seqused,
         has_startpos,
         grad_enabled,

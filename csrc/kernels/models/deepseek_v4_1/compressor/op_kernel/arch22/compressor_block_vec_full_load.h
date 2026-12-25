@@ -47,10 +47,9 @@ public:
                                       const optiling::CompressorRmsNormParams& rmsNormParams,
                                       const CompressorTools<COMP>& tools);
     __aicore__ inline void Init(__gm__ uint8_t* x, __gm__ uint8_t* wKv, __gm__ uint8_t* wGate,
-                                __gm__ uint8_t* stateCache, __gm__ uint8_t* normWeight, __gm__ uint8_t* ape,
-                                __gm__ uint8_t* stateBlockTable, __gm__ uint8_t* cuSeqlens, __gm__ uint8_t* seqUsed,
-                                __gm__ uint8_t* startPos, __gm__ uint8_t* cmpKvOut, __gm__ uint8_t* softmaxScoreOut,
-                                __gm__ uint8_t* kvOut);
+                                __gm__ uint8_t* stateCache, __gm__ uint8_t* normWeight, __gm__ uint8_t* stateBlockTable,
+                                __gm__ uint8_t* cuSeqlens, __gm__ uint8_t* seqUsed, __gm__ uint8_t* startPos,
+                                __gm__ uint8_t* cmpKvOut, __gm__ uint8_t* softmaxScoreOut, __gm__ uint8_t* kvOut);
     // =================================资源管理=================================
     __aicore__ inline void InitBuffers(TPipe* pipe);
     __aicore__ inline void AllocEventID();
@@ -99,14 +98,6 @@ private:
     __aicore__ inline void AddMultiDataToUb(const LocalTensor<O>& dstLocal, const GlobalTensor<O>& srcGm,
                                             uint32_t dealRowCount, uint32_t dealColCount, uint32_t srcSingleRowCount,
                                             uint32_t dstSingleRowCount, uint32_t repeatTimes, uint64_t offset);
-    __aicore__ inline void CopyInApe(uint32_t dStartIdx, uint32_t dDealSize);
-    template <bool IS_FULLLOAD>
-    __aicore__ inline void AddApe(const LocalTensor<T>& scoreLocal, uint32_t dealRowCount, uint32_t dealColCount,
-                                  uint32_t scoreSingleRowCount, uint32_t apeSingleRowCount, uint64_t scoreOffset,
-                                  uint64_t apeOffset);
-    __aicore__ inline void AddApeToScore(const LocalTensor<T>& scoreLocal, const Vec1SliceInfo& sliceInfo,
-                                         uint32_t dDealSize, uint32_t dBaseSize, uint32_t dStartIdx,
-                                         bool isApeFullLoad);
     __aicore__ inline void FromWokrSpaceToUb(const LocalTensor<T>& dstLocal, const GlobalTensor<T>& srcGm,
                                              uint32_t preDealSeqCnt, uint32_t dealSeqCnt, uint32_t dStartIdx,
                                              uint32_t dDealSize);
@@ -189,8 +180,6 @@ private:
     GlobalTensor<int32_t> stateBlockTableGm_;
     GlobalTensor<T> stateCacheGm_;
     GlobalTensor<X_T> normWeightGm_;
-    bool hasApe_ = false;
-    GlobalTensor<T> apeGm_;
     GlobalTensor<X_T> cmpKvOutGm_;
     GlobalTensor<T> softmaxScoreOutGm_;
     GlobalTensor<T> kvOutGm_;
@@ -199,7 +188,6 @@ private:
     // TBuf<TPosition::VECIN> mm1ResUb;
     LocalTensor<T> scoreUb;
     LocalTensor<T> kvUb;
-    LocalTensor<T> apeUb;
     // 临时tbuf
     TBuf<TPosition::VECCALC> tmpBuf1;
     TBuf<TPosition::VECCALC> tmpBuf2;
@@ -209,7 +197,6 @@ private:
     // in queue
     TQue<QuePosition::VECIN, 1> inputQue1;
     TQue<QuePosition::VECIN, 1> inputQue2;
-    TQue<QuePosition::VECIN, 1> inputQueApe;
     // out queue
     TQue<QuePosition::VECOUT, 1> outputQue1;
 };
@@ -227,21 +214,14 @@ __aicore__ inline void CompressorBlockVectorFullLoad<COMP>::InitParams(
 }
 
 template <typename COMP>
-__aicore__ inline void CompressorBlockVectorFullLoad<COMP>::Init(__gm__ uint8_t* x, __gm__ uint8_t* wKv,
-                                                                 __gm__ uint8_t* wGate, __gm__ uint8_t* stateCache,
-                                                                 __gm__ uint8_t* normWeight, __gm__ uint8_t* ape,
-                                                                 __gm__ uint8_t* stateBlockTable,
-                                                                 __gm__ uint8_t* cuSeqlens, __gm__ uint8_t* seqUsed,
-                                                                 __gm__ uint8_t* startPos, __gm__ uint8_t* cmpKvOut,
-                                                                 __gm__ uint8_t* softmaxScoreOut, __gm__ uint8_t* kvOut)
+__aicore__ inline void CompressorBlockVectorFullLoad<COMP>::Init(
+    __gm__ uint8_t* x, __gm__ uint8_t* wKv, __gm__ uint8_t* wGate, __gm__ uint8_t* stateCache,
+    __gm__ uint8_t* normWeight, __gm__ uint8_t* stateBlockTable, __gm__ uint8_t* cuSeqlens, __gm__ uint8_t* seqUsed,
+    __gm__ uint8_t* startPos, __gm__ uint8_t* cmpKvOut, __gm__ uint8_t* softmaxScoreOut, __gm__ uint8_t* kvOut)
 {
     stateBlockTableGm_.SetGlobalBuffer((__gm__ int32_t*)stateBlockTable);
     stateCacheGm_.SetGlobalBuffer((__gm__ T*)stateCache);
     normWeightGm_.SetGlobalBuffer((__gm__ X_T*)normWeight);
-    hasApe_ = ape != nullptr;
-    if (hasApe_) {
-        apeGm_.SetGlobalBuffer((__gm__ T*)ape);
-    }
     cmpKvOutGm_.SetGlobalBuffer((__gm__ X_T*)cmpKvOut);
     softmaxScoreOutGm_.SetGlobalBuffer((__gm__ T*)softmaxScoreOut);
     kvOutGm_.SetGlobalBuffer((__gm__ T*)kvOut);
@@ -263,7 +243,6 @@ __aicore__ inline void CompressorBlockVectorFullLoad<COMP>::InitBuffers(TPipe* p
 {
     pipe->InitBuffer(inputQue1, 1, BUFFER_SIZE_BYTE_32K);
     pipe->InitBuffer(inputQue2, 1, BUFFER_SIZE_BYTE_32K);
-    pipe->InitBuffer(inputQueApe, 1, BUFFER_SIZE_BYTE_16K);
     pipe->InitBuffer(tmpBuf1, BUFFER_SIZE_BYTE_32K);
     pipe->InitBuffer(tmpBuf2, BUFFER_SIZE_BYTE_32K);
     pipe->InitBuffer(normWeightBuf, constInfo_.headDim * (sizeof(X_T) + sizeof(T)));
@@ -466,23 +445,6 @@ __aicore__ inline void CompressorBlockVectorFullLoad<COMP>::DataCopyWithInputQue
 }
 
 template <typename COMP>
-__aicore__ inline void CompressorBlockVectorFullLoad<COMP>::CopyInApe(uint32_t dStartIdx, uint32_t dDealSize)
-{
-    if (!hasApe_) {
-        return;
-    }
-    uint32_t copyRowCount = coff_ * cmpRatio_;
-    uint32_t copyColCount = dDealSize;
-    uint32_t dstSingleRowCount = dDealSize;
-    uint32_t srcSingleRowCount = constInfo_.headDim;
-
-    uint64_t gmOffset = dStartIdx;
-
-    DataCopyWithInputQue(apeUb, apeGm_[gmOffset], copyRowCount, copyColCount, srcSingleRowCount, dstSingleRowCount);
-    PipeBarrier<PIPE_V>();
-}
-
-template <typename COMP>
 template <typename O>
 __aicore__ inline void CompressorBlockVectorFullLoad<COMP>::AddMultiDataToUb(
     const LocalTensor<O>& dstLocal, const GlobalTensor<O>& srcGm, uint32_t dealRowCount, uint32_t dealColCount,
@@ -529,87 +491,6 @@ __aicore__ inline void CompressorBlockVectorFullLoad<COMP>::AddMultiDataToUb(
         inputQue.FreeTensor(splitLocal);
     }
     PipeBarrier<PIPE_V>();
-}
-
-template <typename COMP>
-template <bool IS_FULLLOAD>
-__aicore__ inline void CompressorBlockVectorFullLoad<COMP>::AddApe(const LocalTensor<T>& scoreLocal,
-                                                                   uint32_t dealRowCount, uint32_t dealColCount,
-                                                                   uint32_t scoreSingleRowCount,
-                                                                   uint32_t apeSingleRowCount, uint64_t scoreOffset,
-                                                                   uint64_t apeOffset)
-{
-    if (!hasApe_) {
-        return;
-    }
-    if constexpr (IS_FULLLOAD) {
-        Add(scoreLocal[scoreOffset], scoreLocal[scoreOffset], apeUb[apeOffset], coff_ * dealRowCount * dealColCount);
-    } else {
-        apeUb = inputQueApe.AllocTensor<T>();
-        DataCopyAlignGmToUb(apeUb, apeGm_[apeOffset], coff_ * dealRowCount, dealColCount, constInfo_.headDim,
-                            apeSingleRowCount);
-        inputQueApe.EnQue(apeUb);
-        inputQueApe.DeQue<T>();
-        Add(scoreLocal[scoreOffset], scoreLocal[scoreOffset], apeUb, coff_ * dealRowCount * dealColCount);
-        inputQueApe.FreeTensor(apeUb);
-    }
-}
-
-template <typename COMP>
-__aicore__ inline void CompressorBlockVectorFullLoad<COMP>::AddApeToScore(const LocalTensor<T>& scoreLocal,
-                                                                          const Vec1SliceInfo& sliceInfo,
-                                                                          uint32_t dDealSize, uint32_t dBaseSize,
-                                                                          uint32_t dStartIdx, bool isApeFullLoad)
-{
-    if (!hasApe_) {
-        return;
-    }
-    uint32_t singleUbRowElemNum = dBaseSize * coff_;
-    uint32_t singleApeRowElemNum = isApeFullLoad ? singleUbRowElemNum : constInfo_.headDim * coff_;
-    uint64_t scoreOffset = sliceInfo.dealedSeqCnt * singleUbRowElemNum;
-
-    uint32_t tcDealSize = sliceInfo.dealTcSize;
-    if (sliceInfo.headHolderSeqCnt > 0) {
-        uint32_t row = tcDealSize == 1 ? sliceInfo.validSeqCnt : (cmpRatio_ - sliceInfo.headHolderSeqCnt);
-
-        if (isApeFullLoad) {
-            uint64_t apeOffset = sliceInfo.headHolderSeqCnt * singleApeRowElemNum;
-            AddApe<true>(scoreLocal, row, dDealSize, dBaseSize, dBaseSize, scoreOffset, apeOffset);
-
-        } else {
-            uint64_t apeOffset = sliceInfo.headHolderSeqCnt * singleApeRowElemNum + dStartIdx;
-            AddApe<false>(scoreLocal, row, dDealSize, dBaseSize, dDealSize, scoreOffset, apeOffset);
-        }
-        scoreOffset += row * singleUbRowElemNum;
-        tcDealSize -= 1;
-    }
-    if (tcDealSize == 0) {
-        return;
-    }
-    if (sliceInfo.tailHolderSeqCnt > 0) {
-        tcDealSize -= 1;
-        uint32_t row = cmpRatio_ - sliceInfo.tailHolderSeqCnt;
-        uint32_t tailScoreOffset = scoreOffset + tcDealSize * cmpRatio_ * singleUbRowElemNum;
-        if (isApeFullLoad) {
-            uint64_t apeOffset = 0;
-            AddApe<true>(scoreLocal, row, dDealSize, dBaseSize, dBaseSize, tailScoreOffset, apeOffset);
-
-        } else {
-            uint64_t apeOffset = dStartIdx;
-            AddApe<false>(scoreLocal, row, dDealSize, dBaseSize, dDealSize, tailScoreOffset, apeOffset);
-        }
-    }
-    if (tcDealSize == 0) {
-        return;
-    }
-
-    if (isApeFullLoad) {
-        uint32_t row = cmpRatio_;
-        for (uint32_t r = 0; r < tcDealSize; r++) {
-            uint64_t curScoreOffset = scoreOffset + r * row * singleUbRowElemNum;
-            AddApe<true>(scoreLocal, row, dDealSize, dBaseSize, dDealSize, curScoreOffset, 0U);
-        }
-    }
 }
 
 template <typename COMP>
@@ -1271,15 +1152,6 @@ __aicore__ inline void CompressorBlockVectorFullLoad<COMP>::PrepareForComputeVec
     loopInfo_.coreColIdx = GetBlockIdx() % vec1SplitInfo_.vec1GroupSize;
     loopInfo_.isCoreRowLast = loopInfo_.coreRowIdx == vec1SplitInfo_.vec1GroupNum - 1;
     loopInfo_.isCoreRowFirst = loopInfo_.coreRowIdx == 0;
-
-    bool isApeFullLoad = coff_ * cmpRatio_ * vec1SplitInfo_.dBaseSize * sizeof(T) <= BUFFER_SIZE_BYTE_16K;
-    if (hasApe_ && isApeFullLoad) {
-        uint64_t baseOffset = loopInfo_.coreColIdx * vec1SplitInfo_.dBaseSize;
-        apeUb = inputQueApe.AllocTensor<T>();
-        CopyInApe(baseOffset, vec1SplitInfo_.dBaseSize);
-        inputQueApe.EnQue(apeUb);
-        inputQueApe.DeQue<T>();
-    }
 }
 
 template <typename COMP>
@@ -1298,7 +1170,6 @@ __aicore__ inline void CompressorBlockVectorFullLoad<COMP>::ComputeVec1()
     uint32_t cnt = constInfo_.sSize * vec1SplitInfo_.dBaseSize * coff_;
     uint32_t singleLoopBatchNum = BUFFER_SIZE_BYTE_16K / (cnt * sizeof(T));
     uint32_t loopTimes = CeilDivT(vec1SplitInfo_.dealBatchNum, singleLoopBatchNum);
-    bool isApeFullLoad = coff_ * cmpRatio_ * vec1SplitInfo_.dBaseSize * sizeof(T) <= BUFFER_SIZE_BYTE_16K;
     for (uint32_t idx = 0; idx < loopTimes; idx++) {
         uint32_t curLoopBatchNum = min(singleLoopBatchNum, vec1SplitInfo_.dealBatchNum - singleLoopBatchNum * idx);
         scoreUb = inputQue1.AllocTensor<T>();
@@ -1317,18 +1188,6 @@ __aicore__ inline void CompressorBlockVectorFullLoad<COMP>::ComputeVec1()
             vec1SplitInfo_.dealTcNum += CeilDivT(startPos + seqLength, cmpRatio_) - (startPos / cmpRatio_);
             curLoopCompressedCnt += (startPos + seqLength) / cmpRatio_ - startPos / cmpRatio_;
         }
-        sliceIterator.Reset(vec1SplitInfo_.curBStart, vec1SplitInfo_.curSStart, 0U, 0U);
-        sliceIterator.SetNeedDealTcSize(vec1SplitInfo_.dealTcNum);
-        sliceIterator.SetDealedTcCnt(0U);
-        Vec1SliceInfo& sliceInfo = sliceIterator.GetSlice();
-        while (!sliceIterator.IsEnd()) {
-            sliceIterator.GetSlice();
-            AddApeToScore(scoreUb, sliceInfo, vec1SplitInfo_.dBaseSize, vec1SplitInfo_.dBaseSize, baseOffset,
-                          isApeFullLoad);
-            PipeBarrier<PIPE_V>();
-            sliceIterator.IteratorSlice();
-        }
-
         for (uint32_t dLoopIdx = 0; dLoopIdx < vec1SplitInfo_.dLoopCount && curLoopCompressedCnt > 0; dLoopIdx++) {
             uint64_t dBaseOffset = baseOffset + dLoopIdx * vec1SplitInfo_.dSplitSize;
             loopInfo_.dLoopIdx = dLoopIdx;
@@ -1354,7 +1213,7 @@ __aicore__ inline void CompressorBlockVectorFullLoad<COMP>::ComputeVec1()
         sliceIterator.SetNeedDealTcSize(vec1SplitInfo_.dealTcNum);
         sliceIterator.SetDealedTcCnt(0U);
         while (!sliceIterator.IsEnd()) {
-            sliceIterator.GetSlice();
+            const auto& sliceInfo = sliceIterator.GetSlice();
             SaveState(kvUb, stateCacheGm_, stateBlockTableGm_, sliceInfo, baseOffset, vec1SplitInfo_.dBaseSize,
                       vec1SplitInfo_.dBaseSize, kvStateIdx_);
             SaveState(scoreUb, stateCacheGm_, stateBlockTableGm_, sliceInfo, baseOffset, vec1SplitInfo_.dBaseSize,
@@ -1365,9 +1224,6 @@ __aicore__ inline void CompressorBlockVectorFullLoad<COMP>::ComputeVec1()
         vec1SplitInfo_.curBStart += curLoopBatchNum;
         vec1SplitInfo_.dealSeqStartIdx += curLoopBatchNum * constInfo_.sSize;
         vec1SplitInfo_.preCompressedCnt += curLoopCompressedCnt;
-    }
-    if (hasApe_ && isApeFullLoad) {
-        inputQueApe.FreeTensor(apeUb);
     }
 }
 

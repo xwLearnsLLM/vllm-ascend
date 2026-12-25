@@ -31,9 +31,8 @@ public:
     __aicore__ inline CompressorBlockCubePerf(){};
     __aicore__ inline void InitParams(const ConstInfo& constInfo, const CompressorTools<COMP>& tools);
     __aicore__ inline void Init(__gm__ uint8_t* x, __gm__ uint8_t* wKv, __gm__ uint8_t* wGate,
-                                __gm__ uint8_t* stateCache, __gm__ uint8_t* ape, __gm__ uint8_t* stateBlockTable,
-                                __gm__ uint8_t* cuSeqlens, __gm__ uint8_t* seqUsed, __gm__ uint8_t* startPos,
-                                __gm__ uint8_t* cmpKvOut);
+                                __gm__ uint8_t* stateCache, __gm__ uint8_t* stateBlockTable, __gm__ uint8_t* cuSeqlens,
+                                __gm__ uint8_t* seqUsed, __gm__ uint8_t* startPos, __gm__ uint8_t* cmpKvOut);
     __aicore__ inline void InitBuffers(TPipe* pipe);
     __aicore__ inline void InitGlobalBuffers(const GlobalTensor<MM1_OUT_T>& kvMm1ResGm,
                                              const GlobalTensor<MM1_OUT_T>& scoreMm1ResGm);
@@ -123,9 +122,9 @@ __aicore__ inline void CompressorBlockCubePerf<COMP>::InitParams(const ConstInfo
 template <typename COMP>
 __aicore__ inline void CompressorBlockCubePerf<COMP>::Init(__gm__ uint8_t* x, __gm__ uint8_t* wKv,
                                                            __gm__ uint8_t* wGate, __gm__ uint8_t* stateCache,
-                                                           __gm__ uint8_t* ape, __gm__ uint8_t* stateBlockTable,
-                                                           __gm__ uint8_t* cuSeqlens, __gm__ uint8_t* seqUsed,
-                                                           __gm__ uint8_t* startPos, __gm__ uint8_t* cmpKvOut)
+                                                           __gm__ uint8_t* stateBlockTable, __gm__ uint8_t* cuSeqlens,
+                                                           __gm__ uint8_t* seqUsed, __gm__ uint8_t* startPos,
+                                                           __gm__ uint8_t* cmpKvOut)
 {
     xGm_.SetGlobalBuffer((__gm__ X_T*)x);
     wkvGm_.SetGlobalBuffer((__gm__ X_T*)wKv);

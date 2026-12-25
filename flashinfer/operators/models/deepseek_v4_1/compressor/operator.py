@@ -32,7 +32,6 @@ INPUT_NAMES = (
     "wgate",
     "state_cache",
     "norm_weight",
-    "ape",
     "state_block_table",
     "cu_seqlens",
     "seqused",
@@ -93,7 +92,6 @@ def infer(arguments, layouts):
     wgate = arguments["wgate"]
     state_cache = arguments["state_cache"]
     norm_weight = arguments["norm_weight"]
-    ape = arguments["ape"]
     state_block_table = arguments["state_block_table"]
     cu_seqlens = arguments["cu_seqlens"]
     seqused = arguments["seqused"]
@@ -155,8 +153,6 @@ def infer(arguments, layouts):
     if strides[0] < contiguous_stride0:
         raise ValueError("state_cache stride 0 must be at least %d" % contiguous_stride0)
 
-    _require_optional_tensor("ape", ape, (cmp_ratio, coff_dim), "float32")
-
     if len(_shape(x)) == 3:
         batch_size, seq_len, _ = _shape(x)
         if cu_seqlens is not None:
@@ -201,7 +197,7 @@ def infer(arguments, layouts):
     # host: only state_cache may be non-contiguous (first axis, checked above).
     for name in ("x", "wkv", "wgate", "norm_weight", "state_block_table"):
         _require_contiguous(name, arguments[name])
-    for name in ("ape", "cu_seqlens", "seqused", "start_pos"):
+    for name in ("cu_seqlens", "seqused", "start_pos"):
         if arguments[name] is not None:
             _require_contiguous(name, arguments[name])
 
@@ -282,7 +278,7 @@ OPERATOR = OperatorDefinition(
         "kv intermediates that are meaningful when grad_enabled=True. Supports "
         "[B,S,H] and [T,H] layouts, BF16/FP16 hidden states, D=128 or 512, coff=1 or 2, "
         "linear (cache_mode=1) and ring (cache_mode=2, coff=1 only) state caches, "
-        "optional ape, and token-aligned [T,D] cmp_kv output for TH ring inference "
+        "and token-aligned [T,D] cmp_kv output for TH ring inference "
         "with cmp_ratio=2, coff=1 and grad_enabled=False (invalid rows zeroed). "
         "Implemented for Ascend950 (CATLASS DSL); the implementation is NPUGraph "
         "capture safe."

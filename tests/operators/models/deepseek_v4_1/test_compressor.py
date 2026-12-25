@@ -43,7 +43,6 @@ def _metadata_case(shape=(6, 5120), cmp_ratio=2, cache_mode=2, grad_enabled=Fals
         wgate=wkv.clone(),
         state_cache=torch.empty((4, 128, 1024)),
         norm_weight=torch.ones((512,), dtype=torch.bfloat16),
-        ape=None,
         state_block_table=torch.empty((1,), dtype=torch.int32),
         cu_seqlens=torch.tensor([0, 6], dtype=torch.int32),
         seqused=torch.tensor([6], dtype=torch.int32),
@@ -159,8 +158,6 @@ def test_only_state_cache_may_be_non_contiguous():
         infer(_metadata_case(wkv=wkv, wgate=wkv), None)
     with pytest.raises(ValueError, match="norm_weight must be contiguous"):
         infer(_metadata_case(norm_weight=torch.ones((512, 2), dtype=torch.bfloat16)[:, 0]), None)
-    with pytest.raises(ValueError, match="ape must be contiguous"):
-        infer(_metadata_case(ape=torch.zeros((2, 1024), dtype=torch.float32)[:, ::2]), None)
     with pytest.raises(ValueError, match="cu_seqlens must be contiguous"):
         infer(_metadata_case(cu_seqlens=torch.tensor([0, 0, 6, 0], dtype=torch.int32)[::2]), None)
     # A one-element tensor is always contiguous, so the per-request controls
@@ -202,7 +199,6 @@ def _plan_for(case, cmp_ratio=2, coff=1, cache_mode=2, grad_enabled=False):
         case["wgate"],
         case["state_cache"],
         case["norm_weight"],
-        None,
         case["state_block_table"],
         case["cu_seqlens"],
         case["seqused"],
@@ -229,13 +225,13 @@ def test_projection_workspace_is_fixed_and_fresh_per_call():
         m_tile, n_tile, _k_l1, _k_l0, _threads, _meta, ratio, coff, _mode = plan.constexpr[:9]
         ring_rows, stage_rows = plan.constexpr[-2:]
         spec = {buffer.name: buffer for buffer in plan.workspace}
-        assert set(spec) == {"proj", "dummy_f32", "dummy_i32"}
+        assert set(spec) == {"proj", "dummy_i32"}
         assert tuple(spec["proj"].shape) == (ring_rows, 1024) and spec["proj"].dtype == "float32"
         m_parts = plan.blocks // (1024 // n_tile)
         assert ring_rows == kernels._ring_rows(m_tile, m_parts, coff * ratio) and ring_rows % m_tile == 0
         assert ring_rows >= 2 * m_tile * m_parts + coff * ratio
         assert spec["proj"].nbytes == ring_rows * 1024 * 4
-        assert kernels.workspace_bytes(plan.workspace) == ring_rows * 1024 * 4 + 8
+        assert kernels.workspace_bytes(plan.workspace) == ring_rows * 1024 * 4 + 4
         assert plan.tensors[3].shape == (ring_rows * 1024,) and plan.tensors[3].dtype == torch.float32
         assert stage_rows >= 1
         rings[tokens] = (ring_rows, plan.tensors[3])
@@ -268,7 +264,7 @@ def test_projection_workspace_is_fixed_and_fresh_per_call():
         case["seqused"] = torch.tensor([4096], dtype=torch.int32)
         plan = _plan_for(case, **kwargs)
         ring_rows = plan.constexpr[-2]
-        assert kernels.workspace_bytes(plan.workspace) == ring_rows * plan.tensors[3].numel() // ring_rows * 4 + 8
+        assert kernels.workspace_bytes(plan.workspace) == ring_rows * plan.tensors[3].numel() // ring_rows * 4 + 4
         assert kernels.workspace_bytes(plan.workspace) <= 11 * 1024 * 1024
 
 
@@ -286,8 +282,6 @@ def test_physical_storage_is_checked_on_every_call():
 
 
 def test_optional_operands_are_shape_checked():
-    with pytest.raises(ValueError, match="ape must have shape"):
-        infer(_metadata_case(ape=torch.zeros((4, 512))), None)
     with pytest.raises(ValueError, match="seqused must have shape"):
         infer(_metadata_case(seqused=torch.zeros((2,), dtype=torch.int32)), None)
     with pytest.raises(ValueError, match="cu_seqlens must be int32"):
@@ -376,7 +370,6 @@ def test_coff2_prefix_group_maps_absolute_group_indices():
         values[6:],
         gates[6:],
         torch.ones(d),
-        None,
         prefix,
         torch.zeros_like(prefix),
         1,
@@ -415,16 +408,6 @@ def test_cpu_oracle_shapes_and_softmax():
     assert tuple(expected[0].shape) == (3, 512)
     assert tuple(expected[1].shape) == (3, 2, 512)
     torch.testing.assert_close(expected[1].sum(1), torch.ones((3, 512)))
-    ape = torch.randn((2, 512))
-    with_ape = cases.golden_with_ratio(
-        torch.randn((6, 5120)),
-        torch.randn((512, 5120)) * 0.01,
-        torch.randn((512, 5120)) * 0.01,
-        torch.ones((512,)),
-        2,
-        ape=ape,
-    )
-    assert not torch.allclose(with_ape[1], expected[1])
 
 
 def test_bf16_pooling_rounds_before_rms_norm():
@@ -469,7 +452,7 @@ def test_overlap_rows_pool_previous_and_current_groups():
     proj_gate = torch.randn((tokens, 2 * d), generator=generator)
     weight = torch.ones(d)
     normed, weights, values = cases.compress_rows(
-        proj_kv, proj_gate, weight, None, torch.zeros((0, 2 * d)), torch.zeros((0, 2 * d)), 0, ratio, 2
+        proj_kv, proj_gate, weight, torch.zeros((0, 2 * d)), torch.zeros((0, 2 * d)), 0, ratio, 2
     )
     assert normed.shape == (2, d) and weights.shape == (2, 2 * ratio, d)
     # The first group has no predecessor: its even rows are absent.
@@ -485,22 +468,19 @@ def test_overlap_rows_pool_previous_and_current_groups():
     torch.testing.assert_close(weights[1].sum(0), torch.ones(d))
 
 
-def test_prefix_rows_come_from_the_cache_and_gate_carries_ape():
+def test_prefix_rows_come_from_the_cache_and_new_gate_uses_projection():
     ratio, d = 2, 4
     generator = torch.Generator().manual_seed(11)
     cache_kv = torch.randn((1, d), generator=generator)
     cache_gate = torch.randn((1, d), generator=generator)
-    ape = torch.randn((ratio, d), generator=generator)
     seg_kv = torch.randn((3, d), generator=generator)
     seg_gate = torch.randn((3, d), generator=generator)
     # start_pos=1: the first group reads position 0 from the cache and token 0.
-    normed, weights, values = cases.compress_rows(
-        seg_kv, seg_gate, torch.ones(d), ape, cache_kv, cache_gate, 0, ratio, 1
-    )
+    normed, weights, values = cases.compress_rows(seg_kv, seg_gate, torch.ones(d), cache_kv, cache_gate, 0, ratio, 1)
     assert normed.shape == (2, d)
     torch.testing.assert_close(values[0, 0], cache_kv[0])
     torch.testing.assert_close(values[0, 1], seg_kv[0])
-    expected_scores = torch.stack((cache_gate[0], seg_gate[0] + ape[1]))
+    expected_scores = torch.stack((cache_gate[0], seg_gate[0]))
     torch.testing.assert_close(weights[0], torch.softmax(expected_scores, dim=0))
     assert cases.cache_prefix_rows(5, 2, 1) == 1 and cases.cache_prefix_rows(5, 2, 2) == 3
     assert cases.cache_prefix_rows(1, 2, 2) == 1 and cases.cache_prefix_rows(4, 4, 1) == 0
@@ -522,7 +502,7 @@ def _persisted_state(args, options, configuration):
     """The state cache after a call: new tokens persisted, everything else untouched."""
     x, wkv, wgate, _, gamma = args
     state = args[3].clone()
-    ratio, coff = options["cmp_ratio"], options["coff"]
+    coff = options["coff"]
     d = gamma.shape[0]
     width = coff * d
     block_size = state.shape[1]
@@ -536,7 +516,6 @@ def _persisted_state(args, options, configuration):
     seq_len = configuration.get("s", 0)
     xf = x.float().reshape(-1, x.shape[-1])
     proj_kv, proj_gate = xf @ wkv.float().T, xf @ wgate.float().T
-    ape = options["ape"]
     table = options["state_block_table"]
     ring = options["cache_mode"] == 2
     for b in range(len(lengths)):
@@ -550,7 +529,7 @@ def _persisted_state(args, options, configuration):
                 continue
             slot = pos % block_size
             state[blk, slot, :width] = proj_kv[token]
-            state[blk, slot, width:] = proj_gate[token] + ape[pos % ratio]
+            state[blk, slot, width:] = proj_gate[token]
     return state
 
 
@@ -565,7 +544,7 @@ def test_state_cache_is_updated_in_place(npu_runtime, name):
     args, options, _ = cases.sample(torch, torch_npu, **configuration)
     state = args[3]
     pointer = state.data_ptr()
-    host = dict(options, ape=options["ape"].cpu(), state_block_table=options["state_block_table"].cpu())
+    host = dict(options, state_block_table=options["state_block_table"].cpu())
     persisted = _persisted_state(
         (args[0].cpu(), args[1].cpu(), args[2].cpu(), state.cpu(), args[4].cpu()), host, configuration
     )
@@ -612,7 +591,6 @@ BATCHED_TAIL_CONFIGURATIONS = (
         cache_mode=2,
         seqused=(131, 131),
         start_pos=(0, 0),
-        ape="random",
     ),
     # Same shape with the auxiliaries: grad requests take the batched path too,
     # so their trailing tokens are persisted by the same first-core persist.
@@ -626,7 +604,6 @@ BATCHED_TAIL_CONFIGURATIONS = (
         cache_mode=2,
         seqused=(131, 131),
         start_pos=(0, 0),
-        ape="random",
         grad=True,
     ),
     dict(
@@ -684,7 +661,6 @@ BATCHED_TAIL_CONFIGURATIONS = (
         cache_mode=2,
         seqused=(1501, 1501, 1501),
         start_pos=(0, 0, 0),
-        ape="random",
         block_size=1024,
     ),
     dict(
@@ -739,7 +715,7 @@ def test_batched_path_persists_the_trailing_tokens(npu_runtime, configuration):
         assert not state.is_contiguous()
     args = (x, wkv, wgate, state, gamma)
     options = dict(options, state_block_table=table)
-    host = dict(options, ape=options["ape"].cpu(), state_block_table=table.cpu())
+    host = dict(options, state_block_table=table.cpu())
     persisted = _persisted_state((x.cpu(), wkv.cpu(), wgate.cpu(), state.cpu(), gamma.cpu()), host, configuration)
     pointer = state.data_ptr()
     outputs = flashinfer.deepseek_v4_1.compressor(*args, **dict(options, backend=BACKEND))
@@ -799,7 +775,6 @@ SMALL_TOKEN_CONFIGURATIONS = tuple(
         seqused=(t,),
         start_pos=(start,),
         **({"cached": True} if start else {}),
-        **({"ape": "random"} if t % 2 else {}),
     )
     for t, ratio, start, mode, coff in (
         (1, 2, 0, 2, 1),
@@ -828,7 +803,6 @@ LONG_SEQUENCE_CONFIGURATIONS = (
         seqused=(3584,),
         start_pos=(1001,),
         cached=True,
-        ape="random",
     ),
     # Five waves, ring wrapping twice inside the call, chunked groups (128 rows).
     dict(
@@ -883,7 +857,6 @@ LONG_SEQUENCE_CONFIGURATIONS = (
         seqused=(3000, 3000),
         start_pos=(129, 700),
         cached=True,
-        ape="random",
     ),
 )
 
@@ -1015,9 +988,7 @@ def _check_graph_capture(npu_runtime, name, entry, **selectors):
         ensure_registered()
         attributes = {key: options[key] for key in ("cmp_ratio", "coff", "cache_mode", "grad_enabled")}
         attributes.update(selectors)
-        operands = args + tuple(
-            options[key] for key in ("ape", "state_block_table", "cu_seqlens", "seqused", "start_pos")
-        )
+        operands = args + tuple(options[key] for key in ("state_block_table", "cu_seqlens", "seqused", "start_pos"))
 
         def run():
             return torch.ops.flashinfer.compressor(*operands, **attributes)

@@ -46,8 +46,6 @@ ge::graphStatus CompressorTiling::ConvertRequiredParams(gert::TilingContext& con
     compressorContext.stateCache.shape = context.GetRequiredInputShape(STATE_CACHE_INPUT_INDEX);
     compressorContext.normWeight.desc = context.GetRequiredInputDesc(NORM_WEIGHT_INPUT_INDEX);
     compressorContext.normWeight.shape = context.GetRequiredInputShape(NORM_WEIGHT_INPUT_INDEX);
-    compressorContext.ape.desc = context.GetOptionalInputDesc(APE_INPUT_INDEX);
-    compressorContext.ape.shape = context.GetOptionalInputShape(APE_INPUT_INDEX);
 
     compressorContext.cmpKv.desc = context.GetOutputDesc(CMP_KV_OUTPUT_INDEX);
     compressorContext.cmpKv.shape = context.GetOutputShape(CMP_KV_OUTPUT_INDEX);
@@ -405,7 +403,6 @@ ge::graphStatus CompressorTiling::CheckEmptyTensor() const
             context_->wkv.shape->GetStorageShape().GetShapeSize() == 0 ||
             context_->wgate.shape->GetStorageShape().GetShapeSize() == 0 ||
             context_->stateCache.shape->GetStorageShape().GetShapeSize() == 0 ||
-            (context_->ape.shape != nullptr && context_->ape.shape->GetStorageShape().GetShapeSize() == 0) ||
             context_->stateBlockTable.shape->GetStorageShape().GetShapeSize() == 0) {
             std::string emptyParaName = X_NAME;
             if (context_->wkv.shape->GetStorageShape().GetShapeSize() == 0) {
@@ -414,8 +411,6 @@ ge::graphStatus CompressorTiling::CheckEmptyTensor() const
                 emptyParaName = WGATE_NAME;
             } else if (context_->stateCache.shape->GetStorageShape().GetShapeSize() == 0) {
                 emptyParaName = STATE_CACHE_NAME;
-            } else if (context_->ape.shape != nullptr && context_->ape.shape->GetStorageShape().GetShapeSize() == 0) {
-                emptyParaName = APE_NAME;
             } else if (context_->stateBlockTable.shape->GetStorageShape().GetShapeSize() == 0) {
                 emptyParaName = STATE_BLOCK_TABLE_NAME;
             }
@@ -518,10 +513,9 @@ ge::graphStatus CompressorTiling::CheckSinglePara() const
         ge::GRAPH_SUCCESS != CheckSingleParaCacheMode() || ge::GRAPH_SUCCESS != CheckSingleParaX() ||
         ge::GRAPH_SUCCESS != CheckSingleParaWkv() || ge::GRAPH_SUCCESS != CheckSingleParaWgate() ||
         ge::GRAPH_SUCCESS != CheckSingleParaStateCache() || ge::GRAPH_SUCCESS != CheckSingleParaNormWeight() ||
-        ge::GRAPH_SUCCESS != CheckSingleParaApe() || ge::GRAPH_SUCCESS != CheckSingleParaStateBlockTable() ||
-        ge::GRAPH_SUCCESS != CheckSingleParaCuSeqlens() || ge::GRAPH_SUCCESS != CheckSingleParaSeqused() ||
-        ge::GRAPH_SUCCESS != CheckSingleParaStartPos() || ge::GRAPH_SUCCESS != CheckSingleParaCmpKv() ||
-        ge::GRAPH_SUCCESS != CheckSingleParaGradEnabled()) {
+        ge::GRAPH_SUCCESS != CheckSingleParaStateBlockTable() || ge::GRAPH_SUCCESS != CheckSingleParaCuSeqlens() ||
+        ge::GRAPH_SUCCESS != CheckSingleParaSeqused() || ge::GRAPH_SUCCESS != CheckSingleParaStartPos() ||
+        ge::GRAPH_SUCCESS != CheckSingleParaCmpKv() || ge::GRAPH_SUCCESS != CheckSingleParaGradEnabled()) {
         return ge::GRAPH_FAILED;
     }
     return ge::GRAPH_SUCCESS;
@@ -761,22 +755,6 @@ ge::graphStatus CompressorTiling::CheckSingleParaNormWeight() const
 {
     if (ge::GRAPH_SUCCESS != CheckDtypeSupport(context_->normWeight.desc, NORM_WEIGHT_NAME) ||
         ge::GRAPH_SUCCESS != CheckDimNumSupport(context_->normWeight.shape, NORM_WEIGHT_NAME)) {
-        return ge::GRAPH_FAILED;
-    }
-    return ge::GRAPH_SUCCESS;
-}
-
-ge::graphStatus CompressorTiling::CheckSingleParaApe() const
-{
-    OP_CHECK_IF((context_->ape.shape == nullptr) != (context_->ape.desc == nullptr),
-                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(context_->opName, "ape",
-                                                         "shape and desc must both be present or absent"),
-                return ge::GRAPH_FAILED);
-    if (context_->ape.shape == nullptr && context_->ape.desc == nullptr) {
-        return ge::GRAPH_SUCCESS;
-    }
-    if (ge::GRAPH_SUCCESS != CheckDtypeSupport(context_->ape.desc, APE_NAME) ||
-        ge::GRAPH_SUCCESS != CheckDimNumSupport(context_->ape.shape, APE_NAME)) {
         return ge::GRAPH_FAILED;
     }
     return ge::GRAPH_SUCCESS;
@@ -1037,11 +1015,7 @@ ge::graphStatus CompressorTiling::CheckShapeConsistency() const
                                                       COMPRESSOR_DIM_INDEX_2, "2*coff*headDim",
                                                       stateNum * static_cast<uint32_t>(coffD)) ||
         ge::GRAPH_SUCCESS != LogErrorShapeConsistency(NORM_WEIGHT_NAME, context_->normWeight.shape,
-                                                      COMPRESSOR_DIM_INDEX_0, "headDim", baseParams_->headDim) ||
-        ge::GRAPH_SUCCESS != LogErrorShapeConsistency(APE_NAME, context_->ape.shape, COMPRESSOR_DIM_INDEX_1,
-                                                      "coff*headDim", static_cast<uint32_t>(coffD)) ||
-        ge::GRAPH_SUCCESS != LogErrorShapeConsistency(APE_NAME, context_->ape.shape, COMPRESSOR_DIM_INDEX_0,
-                                                      CMP_RATIO_NAME, baseParams_->cmpRatio)) {
+                                                      COMPRESSOR_DIM_INDEX_0, "headDim", baseParams_->headDim)) {
         return ge::GRAPH_FAILED;
     }
     if (static_cast<uint8_t>(*context_->cacheMode) == static_cast<uint8_t>(CACHE_MODE::LINEAR_BUFFER) &&
