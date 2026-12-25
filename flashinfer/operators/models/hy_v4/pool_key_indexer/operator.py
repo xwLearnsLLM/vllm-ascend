@@ -1,6 +1,10 @@
 from flashinfer.operators import Invocation, OperatorDefinition, OutputSpec
 from flashinfer.runtime import InferenceSpec
 
+FP8 = 'float8_e4m3fn'
+PLAN_WORDS = 2176
+MAX_CORE_GROUPS = 36
+STATUS_SHAPE = (MAX_CORE_GROUPS, 16)  # Private native output, including inactive groups.
 MAX_BATCH = 256
 MAX_ROWS = 32768  # Query tokens per request, including each TND segment.
 MAX_POOLS = 262144  # Complete pools per request, including each segment of a packed key.
@@ -41,15 +45,15 @@ def infer(arguments, layouts):
             f'BSND key requires matching batch and 0..{MAX_POOLS} pools per request; PA requires block_table'
         )
     specs = dict(
-        query=(q.shape, 'float8_e4m3fn'),
-        key=(k.shape, 'float8_e4m3fn'),
+        query=(q.shape, FP8),
+        key=(k.shape, FP8),
         weights=(q.shape[:-1], 'float32'),
         query_dequant_scale=(q.shape[:-1], 'float32'),
         key_dequant_scale=(k.shape[:-1], 'float32'),
     )
     if pa:
         specs.update(block_table=((b, table.shape[1]), 'int32'))
-    specs['metadata'] = ((2176,), 'int32')
+    specs['metadata'] = ((PLAN_WORDS,), 'int32')
     for name, (shape, dtype) in specs.items():
         x = a[name]
         if (
@@ -68,7 +72,7 @@ def infer(arguments, layouts):
         tuple(a[n] for n in (*names, 'metadata')),
         (OutputSpec((*q.shape[:-2], a['topk']), 'int32', q.device), OutputSpec((0,), 'float32', q.device)),
         {'mode': mode, 'topk': a['topk']},
-        InferenceSpec(compute_dtype='float8_e4m3fn'),
+        InferenceSpec(compute_dtype=FP8),
     )
 
 
@@ -90,7 +94,9 @@ OPERATOR = OperatorDefinition(
         f'Queries support up to {MAX_ROWS} tokens per request (up to {MAX_ROWS}*B total for TND). '
         f'Keys support 0..{MAX_POOLS} complete pools per request (up to 2**26 total for TND). '
         f'Pass block_table only for paged keys, with width 1..{MAX_TABLE_WIDTH} and up to 2**24 physical blocks. '
-        f'Optimized BSND decode with paged keys supports B=1..{MAX_BATCH} at every valid table width with '
-        '6 active rows per request, Hq=16, D=128, pool_size=4 and topk=2048.'
+        'The BSND FP8 model path uses Hq=16, D=128, one key head, pool_size=4 and topk=2048. '
+        f'For B=1..{MAX_BATCH}, paged keys are fast-kernel candidates at any valid S1 and can mix decode lengths '
+        'of 1..8 rows without extra query padding. Each request must fit its page table. '
+        'Dense BSND is a fast-kernel candidate at S1>=8.'
     ),
 )

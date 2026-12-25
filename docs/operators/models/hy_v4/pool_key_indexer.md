@@ -15,7 +15,7 @@ Ascend950（A5）推理，`ascendc` 后端。图捕获要求见 [ACL Graph](#acl
 
 ### 长度与单位
 
-**单请求 K 上限由 65536 提高到 262144 个完整池**。`seqused_k`、`cu_seqlens_k`、`max_seqlen_k` 以完整池计；Q 长度、尾数、`topk` 和输出索引以原始 token 计。
+`seqused_k`、`cu_seqlens_k`、`max_seqlen_k` 以完整池计；Q 长度、尾数、`topk` 和输出索引以原始 token 计。
 
 请求 `b` 有 $0\le G\le 262144$ 个有效完整池，每池 $1\le P\le 128$ 个 token（`pool_size`），尾数 $0\le R<P$（`pool_tail_k[b]`）。逻辑 KV 长度为 $GP+R$，连续的 $L$ 行查询与其右对齐，要求 $L\le\min(32768,GP+R)$。
 
@@ -224,7 +224,7 @@ BSND 示例按位置传入尾数和计划，分页示例使用同名关键字。
 import torch
 import torch_npu
 import flashinfer
-from flashinfer.ascendc.models.hy_v4.pool_key_indexer.runner import check_status, validation_status
+from flashinfer.ascendc.models.hy_v4.pool_key_indexer.runner import STATUS_SHAPE, check_status, validation_status
 
 q = torch.ones(1, 2, 4, 128).to(torch.float8_e4m3fn).npu()
 k = torch.ones(1, 1, 1, 128).to(q.dtype).npu()
@@ -235,7 +235,7 @@ metadata = flashinfer.hy_v4.pool_key_indexer_metadata(
     4, topk, pool_size, tail, max_seqlen_q=2, max_seqlen_k=1,
 )
 assert metadata[1].item() == 0
-status = metadata.new_empty((32, 16))
+status = metadata.new_empty(STATUS_SHAPE)
 with validation_status(status):
     idx, values = flashinfer.hy_v4.pool_key_indexer(
         q, k, w, w.clone(), w.new_ones((1, 1, 1)), topk, pool_size, metadata,
@@ -255,7 +255,7 @@ assert idx[0, :, :7].cpu().tolist() == [
 import torch
 import torch_npu
 import flashinfer
-from flashinfer.ascendc.models.hy_v4.pool_key_indexer.runner import check_status, validation_status
+from flashinfer.ascendc.models.hy_v4.pool_key_indexer.runner import STATUS_SHAPE, check_status, validation_status
 
 q = torch.ones(3, 4, 128).to(torch.float8_e4m3fn).npu()
 k = torch.ones(2, 16, 1, 128).to(q.dtype).npu()
@@ -267,7 +267,7 @@ metadata = flashinfer.hy_v4.pool_key_indexer_metadata(
     cu_seqlens_q=cu, seqused_k=cu.new_tensor([0, 1]), layout_q='TND', layout_k='PA_BBND',
 )
 assert metadata[1].item() == 0
-status = metadata.new_empty((32, 16))
+status = metadata.new_empty(STATUS_SHAPE)
 with validation_status(status):
     idx, values = flashinfer.hy_v4.pool_key_indexer(
         q, k, w, w.clone(), w.new_ones((2, 16, 1)),
@@ -299,27 +299,38 @@ assert idx[:, :6].cpu().tolist() == [
 
 ### 调度策略
 
-**模型分页解码**：BSND Q、PA_BBND K，每请求有效 `Q=6` 行，`N1=16, D=128, pool_size=4, topk=2048`。`B=1..256`、`block_num=1..16384`、每请求 `G` 至 262144 的所有合法组合均走 Fast。传 `seqused_q` 时可省略 `max_seqlen_q`，按 Q 的物理跨度寻址，未使用的行填 `-1`。
+计划生成端和索引端从硬件能力取混合核组数 `C = min(36, AIC, AIV // 2)`，每组含 1 个 AIC 和 2 个 AIV；索引端最多发射 36 个核组、72 个向量 lane。以下计划偏移均以 32 位字计，区间右端不包含。
 
-按批内最大**有效完整池数** $G_{\max}=\max_b G_b$ 选择调度，预留容量和页表宽度不决定分支。任一请求超过 65536 池即为超长批次。
+模型 Fast 适用于 `B=1..256`、BSND Q、FP8 E4M3FN Q/K，且 `N1=16, N2=1, D=128, pool_size=4, topk=2048`。上限不变：每请求 `L <= S1 <= 32768`、`G <= 262144`，分页 K 还须满足 [页表容量](#参数说明)。按实际长度 `L` 和池数 `G` 选计划，物理填充不算有效行。
+
+| K 布局 | Fast 条件 | 计划 |
+| --- | --- | --- |
+| BSND（稠密 Prefill） | 批内至少一个请求 `L >= 8` | `B=1`、`G <= 65536` 且任务表装得下：`C<=32` 用 v6，`C>32` 用 v9；其余用 v7 |
+| PA_BBND | 任意合法 `L`；`L=1..8` 可混合 Decode，`L>8` 为分页 Prefill，允许长短同批 | 全部请求 `L=6` 保留 v6，其余用 v7 |
+
+**General v5/v8**：TND Q、非模型配置，以及所有实际 `L < 8` 的稠密批次用 General。任一请求 `G > 65536` 时整批不分 K。`C<=32` 继续使用 v5，行任务表保留在 `[2080,2176)`；`C=33..36` 用 v8，`metadata[9]=C`，行任务表改用 `[2064,2172)`，未用槽及末尾 `[2172,2176)` 清零。`2064 = 16 + 256×8`，紧接最大批次的请求记录。普通循环步长 `RowAdvance` 在单行和双行任务下分别为 `C`、`2C`，版本决定行任务起点。
+
+**Fast v7**：`metadata[2]=C`，`metadata[14]` 为 2（稠密）或 3（分页）。直接路径的各核组按请求级累计块数轮转领取 8 行块，不设逐块任务表，不跨核归并。同批短请求及不足 8 行的尾块只读取有效 Q 行；BSND 无效输出行填 `-1`。Q/K、权重、缩放、页表和输出使用 64 位 GM 偏移，输出索引仍为 `int32`。
+
+**Fast v6 全 Q6 分页**：按批内最大有效池数 $G_{\max}=\max_b G_b$ 选调度，预留容量和页表宽度不决定分支。若 `C=28`、`B=8/16` 且 `G_max>=6144`，优先采用均衡分片（`metadata[14]=2`）：每请求至少保留一组，剩余核组优先分给长请求，每请求最多八片；分片须按 128 池对齐，且每行的每个分片至少有 511 个历史候选。其余情况按下表选择。
 
 | 批量 | $G_{\max}\le 65536$ | $65536<G_{\max}\le 262144$ |
 | --- | --- | --- |
-| B=6/7 | 固定 4 槽 | 固定 4 槽 |
-| B=8 | 保留原 B=8 调度 | 固定 4 槽 |
-| B=16 | 保留原 B=16 调度 | 6 行直写 |
+| B=6/7 | `4B <= C` 时固定 4 槽，否则 6 行直写 | 同左 |
+| B=8 | `C<24` 直写；`24<=C<32` 用 compact 24 槽；`C>=32` 按原策略在 `G_max<6144` 时用 compact，否则用分片 | `C>=32` 时固定 4 槽，否则 6 行直写 |
+| B=16 | `C>=32` 保留原分片与短请求配对，否则 6 行直写 | 6 行直写 |
 | 其余批量（含 B=1、32） | 6 行直写 | 6 行直写 |
 
-- **固定 4 槽**：每请求预留 4 个核槽，沿 K 分 4 片后归并；候选不足的请求仅用单片直写。B=6/7 的 4 份候选列表存放在输出行内，[主算子 Host](../../../../csrc/kernels/models/hy_v4/pool_key_indexer/op_host/pool_key_indexer_host.cpp) 仅申请 `SyncAll` 所需的系统 workspace。
-- **6 行直写**：每核按 `for (b = core; b < B; b += 32)` 处理请求，每次写出该请求全部 6 行，不分 K、无需归并。此 Fast 计划以 `metadata[14]=1` 标识，`Cores=32, Tasks=B, RowTile=6`，容量字段位于 `metadata[2064]`，无任务表。
+- **固定槽 wave**：每请求预留 4 槽的路径沿 K 分片并归并，候选不足的请求单片直写。legacy 分片仍使用固定 32 槽，以保留任务布局、K 容量字（113/400）和 B16 短请求配对表的位置；增加发射核组不重新分配这些槽。header 写实际 `C`（compact 写 24）。全组屏障路径中的闲置核组也要到达屏障，但不读取槽表；28 核的固定槽归并只等待同一请求的分片。
+- **6 行直写**：以 `metadata[14]=1` 标识，组 `c` 轮转处理 `c, c+C, …`，一次写出请求的 6 行，不分 K、不归并。
 
-**B=1 预填充**：Q、K 均为 BSND，`N1=16, D=128, pool_size=4, topk=2048`。有效查询行数 $L$ 和有效完整池数 $G$ 满足 $8\le L\le S_1\le 32768$、$\lfloor L/4\rfloor\le G\le 65536$ 且 $L\le 4G+R$ 时走 Fast。`G = L // 4` 时须有 `R >= L % 4`，例如 `L=S1=32768, G=8192, R=0` 也走 Fast。没有历史池的行只输出当前池的可见前缀，其余位置填 `-1`。
+**Fast v7 分页 Q8 分片**：只对 `B=6..8` 且每请求恰有 8 个有效查询行的批次尝试分片。`C=28` 且每页 128 池时，若每请求 `G>=4096` 且候选数足够，B6/B7 用四片，B8 按请求分为三片或四片。短分片可写出原始评分键，其他分片先选候选列表；需要时用 32 位分片局部池号。该路径只等待本请求的分片归并，也可覆盖 `G=262144`。
 
-每次 Cube 启动处理 8 行。调度器按需将每个任务的启动次数上限设为 1、2、4、8 或 16，长 Q 每个任务最多打包 16 次启动（共 128 行）。每次启动按该组末行可见的历史池数独立选择紧凑单窗口（≤6144）、宽单窗口（6145 至 9216）或多窗口（>9216），组内逐行截断。末尾不足 8 行按单行处理。
+未选中上述路径时，`4B<=C` 可使用原四片策略：令 `a=ceil(G/512)×128`，每请求须有 `511<=a<=65536`，首行历史池数至少为 `3a+511`，末行的各片局部索引须可用 u16 表示。`24<=C<32` 的 B8 还可在每页 128 池、所有请求 `G>=32768` 时尝试满足 u16 边界的混合三/四片。无法安全分片的批次走轮转直写。上述调度均使用 v7，不以版本号区分。
 
-其他合法输入（如 TND、分页解码有效行数不全为 6、BSND 预填充时 $L<8$ 或 $G>65536$）走 General。General 计划中只要一个请求超过 65536 池，整批都不分 K。
+**Fast v6/v9 单请求稠密 Prefill**：Cube 每次处理 8 行，每任务最多打包 16 次启动（128 行）。逐核组计算所需任务数并累加，256 项装不下时回退 v7。每次启动按末行的历史池数选择紧凑单窗口（≤6144）、宽单窗口（6145 至 9216）或多窗口（>9216），组内逐行截断；尾部不足 8 行仍按单行处理。v9 延续 v6 打包规则，wave 描述符用 `[24,78)`，前缀用 `[80,117)`，K 容量、tag、Q 容量、wave 分片数和 wave 行数依次在 117–121，任务表仍从 128 开始。`C<=32` 的稠密 v6 不改布局。
 
-[计划布局](../../../../csrc/kernels/models/hy_v4/common/pool_key_indexer_plan.h)仍为 Fast v6、General v5，共用 `int32[2176]`。两个算子须配套升级，升级后重新生成计划并重新捕获图。
+各版本的[计划](../../../../csrc/kernels/models/hy_v4/common/pool_key_indexer_plan.h)均为 `int32[2176]`，公开的 `metadata[1]` 状态语义不变。两个算子须配套升级，升级后重新生成计划并重新捕获图。
 
 ## 数值验证
 
@@ -327,6 +338,7 @@ HY V4 典型网络取 `N1=16, D=128, pool_size=4, topk=2048`。**这里的 32K �
 
 - BSND 预填充：动态用例将 1008、1824、2256、3488 行与 10 种池数组合。`Q=4096, R=0` 另测 `G=31248、32768、33231、33282`，末个 token 索引依次为 124991、131071、132923、133127。`G=31248` 的最后一个 128 池块仅含 16 池。
 - PA 解码：既有 `B=8/16, Q=6` 精度用例遍历全部合法页大小；随机页表长序列用例将每页 `16/128` 池与 `G=32768/33231/33282` 交叉组合，共 12 档，含未满末页。
+- [模型 Fast 回归](../../../../tests/operators/models/hy_v4/pool_key_indexer/test_pool_key_indexer_network.py)覆盖分页 Q8、`L=1..8` 混合解码、稠密和分页 Prefill 尾块、`B=256` 仅一个请求达到 8 行，以及 `G=262144` 时最高池号作为历史池入选。B32 的 Q6/Q8 图回放还覆盖轮转调度、长历史、坏页隔离和原址修复后的恢复。[元数据回归](../../../../tests/operators/models/hy_v4/pool_key_indexer/test_pool_key_indexer_metadata.py)检查各版本分流和 `B=256, S1=32768, G=262144` 的计划边界（该档仅生成计划）。
 - [通用路径](../../../../tests/operators/models/hy_v4/pool_key_indexer/test_pool_key_indexer_general.py)：检查逻辑池号 ≥65536 时的选择、TND 多段的请求内索引，以及每页 16 池、表宽 16384、`G=262144, P=128, R=127` 的分页边界。
 
 对照 [CPU 参考实现](../../../../flashinfer/operators/models/hy_v4/pool_key_indexer/cases.py) 时，逐行检查历史池成员及重复次数、池内连续性、当前池可见部分及 `-1` 的位置。所有分数相同且历史超过预算时，应选中从池 0 开始的前 `topk // pool_size - 1` 个池。
@@ -345,26 +357,83 @@ HY V4 典型网络取 `N1=16, D=128, pool_size=4, topk=2048`。**这里的 32K �
 
 参数缺失或互斥关系可由布局和形状确定时，入口直接报错。四维 K 的形状可能同时符合 BSND 和 PA，此时只能在设备上检查计划。请按示例绑定 `validation_status`，在调用或图回放完成后执行 `check_status`；仅调用索引算子不会同步抛出设备错误。
 
-为每个在途调用绑定独立的状态缓冲区。该缓冲区必须是与输入位于同一设备的连续张量，数据类型为 `torch.int32`，形状为 `[32,16]`，不得与输入或输出共享存储。`check_status` 会同步并在检测到负值时抛出 `ValueError`。捕获时将 `validation_status` 包在图捕获上下文外，回放后检查。
+为每个在途调用绑定独立的状态缓冲区。它是私有 native 输出，不是公开返回值。该张量必须与输入位于同一设备、连续、`torch.int32`，形状由 `STATUS_SHAPE` 给出（`[36,16]`，含未发射核组的保留行），不得与输入或输出共享存储。`check_status` 会同步并在检测到负值时抛出 `ValueError`。捕获时将 `validation_status` 包在图捕获上下文外，回放后检查。
 
 ### 测试
 
-在 Ascend950 上按[测试指南](../../../development/testing.md)准备两个 AOT 包和适配器，验证数值、必传参数和图回放：
+[CPU wire 测试](../../../../tests/operators/models/hy_v4/pool_key_indexer/test_pool_key_indexer_cpu.py)可验证 18/28/32/33/35/36 核组的计划生成、偏移和边界条件，不需要 AOT 包或 NPU：
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=-1 TORCH_DEVICE_BACKEND_AUTOLOAD=0 \
+  python -B -m pytest -q tests/operators/models/hy_v4/pool_key_indexer/test_pool_key_indexer_cpu.py
+```
+
+在 Ascend950 上按[测试指南](../../../development/testing.md)准备两个配套 AOT 包和适配器，验证数值、必传参数、`B>C` 和脏状态缓冲区的图回放：
 
 ```bash
 python -B -m pytest -q tests/operators/models/hy_v4/pool_key_indexer/
 ```
 
+设备回归覆盖运行时实际发射的 `C`。`PKI_TEST_CORE_GROUPS=1..36` 只设置测试期望，不修改 Host tiling 或硬件分配。验证 28 核时，使用隔离的 A5 包，在原生 32 核卡上把 PKI 和 Metadata 的有效核组上限设为 28。35/36 核已通过 CPU、合成 Host tiling 和 AOT 检查；物理设备上的运行、同步和性能仍待验证。
+
 ## 长序列性能矩阵
 
-Ascend950DT（物理卡 4，进程内 0）、CANN 9.3.0 实测：**12 档同质解码均通过精度检查和默认主核门限**（PKI / QLIV2 ≤ 1）。仅 `B=6, G=65536` 触发反序复测，两轮合并 62 对主核样本后，中位数相差 0.055 µs，接近持平。
+128 列动态核数组版本在 34 个重点场景中，原生 32 核有 29 档达到主核比 `≤1.00`，模拟 28 核有 6 档达到 `≤1.10`。两个门限都以各自同卡的原生 32 核 QLIV2 为参照。此结果只覆盖这 34 档；相对原 PKI 的逐档不劣化还缺同卡交错 A/B 验证。下列矩阵和选型记录为历史参考。
 
-[性能脚本](../../../../tests/operators/models/hy_v4/pool_key_indexer/perf_pool_key_indexer_network.py)使用相同的 FP8 输入和随机页表（种子 950），固定 BSND Q、PA_BBND K、`Q=6, N1=16, N2=1, D=128, P=4, block_size=128`。批内每请求完整池数 `G` 相同，`R=b % 4`。`G=32768/65536/262144` 对应 `block_num=256/512/2048`。PoolKeyIndexer（PKI）输出 2048 个 token 索引槽位，CANN QuantLightningIndexerV2（QLIV2，`mask_mode=3, cmp_ratio=4`）返回最多 512 个可见完整池的池号，分别按各自语义对照 CPU 参考。
+[性能脚本](../../../../tests/operators/models/hy_v4/pool_key_indexer/perf_pool_key_indexer_network.py)用相同的 FP8 输入和随机页表（种子 950）比较 PKI 与 CANN QuantLightningIndexerV2（QLIV2，`mask_mode=3, cmp_ratio=4`）。同质矩阵采用 BSND Q、PA_BBND K、`N1=16, N2=1, D=128, P=4, block_size=128`，批内每请求 `G` 相同，`R=b % 4`。PKI 输出 2048 个 token 索引槽位，QLIV2 返回最多 512 个可见完整池的池号，各按自身语义对照 CPU 参考。
 
-每轮预热 8 对、交错采样 31 对。下表为每批设备耗时中位数（µs），比值均为 PKI / QLIV2。
+默认每轮预热 8 对、交错采样 31 对，取每批设备耗时中位数（µs），比值为 PKI / QLIV2。
 
 - **主核**：预生成计划，仅计索引核。只有主核比参与门限判定。
-- **组合**：另采 31 对，按提交顺序匹配每次调用的元数据核（含 QLIV2 的 AICPU 核）与索引核，逐次相加后取中位数。不计 Host 提交间隔或同步等待，不代表端到端延迟。
+- **组合**：另采一轮，对每次调用的元数据核（含 QLIV2 的 AICPU 核）、实际发射的 PKI 状态清零 `MemSet`（如有）和索引核求和，再取中位数。不计 Host 提交间隔和同步等待。
+
+### 既有 wheel 性能矩阵
+
+既有数据来自独立安装 A5 wheel 的 Ascend950DT_9582：CANN 9.3、物理卡 2，13 个 AOT 包和 14 个命名空间通过。每个主核样本 31 对交错采样；临界比值或 MAD 触发复测。组合口径含 Metadata 设备核。`P=4` 下 G=8192/32768/262144 分别是 32768/131072/1048576 个 token；下表 Q6/Q8 的 G 始终是池数。耗时单位 µs，三元组为 PKI 主核 / 主核比 / 含 Metadata 组合比。
+
+| Q | G | block_num | B=6 | B=7 | B=8 | B=32 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 6 | 8192 | 64 | 13.833 / 0.911 / 0.396 | 14.660 / 0.855 / 0.381 | 13.526 / 0.758 / 0.386 | 28.000 / 0.872 / 0.493 |
+| 6 | 32768 | 256 | 29.966 / 0.961 / 0.544 | 30.602 / 0.873 / 0.502 | 30.674 / 0.780 / 0.543 | 97.656 / 0.688 / 0.580 |
+| 6 | 262144 | 2048 | 197.861 / 0.826 / 0.698 | 200.971 / 0.695 / 0.600 | 203.469 / 0.663 / 0.566 | 777.571 / 0.641 / 0.626 |
+| 8 | 8192 | 64 | 16.206 / 0.954 / 0.395 | 16.630 / 0.953 / 0.395 | 17.007 / 0.963 / 0.403 | **38.523 / 1.122 / 0.616 失败** |
+| 8 | 32768 | 256 | **34.163 / 1.120 / 0.584 失败** | **34.634 / 1.014 / 0.556 失败** | 34.760 / 0.967 / 0.543 | 118.540 / 0.791 / 0.665 |
+| 8 | 262144 | 2048 | 216.100 / 0.915 / 0.771 | 217.009 / 0.788 / 0.672 | 219.480 / 0.737 / 0.647 | 866.136 / 0.679 / 0.664 |
+
+Q6 为 12/12、Q8 为 9/12 主核比 ≤1；全部 24 档含 Metadata 的设备组合比 ≤1。Q8 三个主核门限失败档复测：B6/G32768 为 33.679 vs 30.399 µs（1.1079）；B7/G32768 为 34.608 vs 33.711 µs（1.0266）；B32/G8192 为 38.293 vs 34.051 µs（1.1246）。B8/G8192 Q8 主核 17.007125 µs、有效 MFU 14.594%、逻辑 MBU 13.711%；同形态 Q6 为 13.526 µs、13.763%、16.933%。数据为热态：同一输入、KV 和页表重复使用；B32/Q8/G8192 的 31 次独立 PMU 样本 L2 AIC/AIV 读命中率为 99.9995%/99.9976%。逻辑 MBU 按有效张量字节各计一次，不代表物理 HBM 流量或利用率。
+
+### 复现 Q8 模型矩阵
+
+12 档：`Q=8 × B=6/7/8/32 × G=8192/32768/262144`，对应页表宽度 64/256/2048。脚本核对 Fast v7 分页计划；同 `B/G` 的 Q8 在 Q6 前加两行，保留后六行的输入及因果位置。单独复现门限失败档时使用 `PKI_PERF_MAX_RATIO=1.0`。
+
+上面的 wheel 数据取自外部隔离 harness：在安装 wheel 的环境、仓库目录之外运行，固定 NPU 到物理卡 2，只使用 wheel 内的 `op_packages` 和 `aclnn`，禁用 JIT；设备名为 `Ascend950DT_9582`。CSV 的审计要求 31 对主核样本、交错次序、Profiler trace 校验及复测后门限判定。以下命令用于在源码环境重跑性能脚本。
+
+```bash
+PKI_PERF_PAIRS=31 PKI_PERF_MAX_RATIO=1.0 python -B -m pytest -qs --soc A5 \
+  tests/operators/models/hy_v4/pool_key_indexer/perf_pool_key_indexer_network.py \
+  -k 'decode-pa and q8 and page128 and (b6 or b7 or b8 or b32) and (g8192 or g32768 or g262144)'
+```
+
+把筛选中的 `q8` 换为 `q6` 可运行同 `B/G` 的对照。QLIV2 探测报错时，脚本保留错误和 PKI 样本，但该用例失败；单次报错不能证明 Q8 不受支持。显式设置 `PKI_PERF_Q8_PKI_ONLY=1` 可只测 PKI，此时比值和门限结论为空。
+
+### Q8 同卡选型记录
+
+B8/Q8/G8192 的同卡直写、两片、四片实验见既有选择记录：四片复测 16.091–16.326 µs，直写 33.884–33.9315 µs，两片 22.78675–22.825125 µs。初轮部分变体有同卡并发进程，故仅引用复测观察。现行准入见上文，不能将旧结论外推到窄核组混合路径或其他 B/G。
+
+### 有效 MFU、逻辑 MBU 与缓存
+
+两项指标都使用**主核**中位数 $T$（µs）。Ascend950DT 单卡按稠密 FP8 `865.0752 TFLOP/s`、HBM `4.0 TB/s` 的十进制峰值归一化；其他卡型不套用此峰值。
+
+- **有效 MFU**：严格历史池点积工作量 $F=2N_1D\sum_{b,i}c_{b,i}$，$c_{b,i}$ 是[当前池逻辑号](#每行索引如何选取)，每次 FMA 计 2 FLOP。两算子用相同分子；即使 QLIV2 在池边界评分当前池，也不计入。扣除当前池后，不另计 Cube 补齐、加权或 TopK。有效 TFLOP/s 为 $F/(T\cdot10^6)$，除以 FP8 峰值得 MFU。
+- **逻辑 MBU**：Q、权重、Q 缩放、有效 Key/K 缩放、已用页表项各按逻辑载荷计一次，再加各自读取的计划和写出的索引（PKI 另计状态，QLIV2 另计长度与尾数输入）。字节数除以 $T\cdot10^3$ 得逻辑 GB/s，再除以 HBM 峰值 `4000 GB/s`。这不计重复访问、页填充及内部搬运，不能当作实测 HBM 带宽或利用率。
+
+脚本复用同一组输入和页表并预热；缓存命中取决于工作集，结果不代表冷 KV。若另测冷缓存，应记录冷却方法（如轮换超过 L2 容量的独立 KV），与预热结果分开报告；实际 HBM 流量以设备计数器为准。
+
+每档结果保存在 `PKI_PERF_DIR`（默认 `build/pki-perf`）下的 `summary.json`。`median_us`、`ratio` 是主核结果，`metadata_and_main_*` 是组合结果，`joint_device_kernels_us` 保留组合核明细；`effective_metrics` 包含峰值、严格历史池 FLOP、分张量的逻辑字节数和归一化比率。可设 `PKI_PERF_MAX_RATIO=0.8` 检查 80% 挑战目标，临界复测随门限调整。
+
+### 历史 Q6 长序列实测
+
+Ascend950DT（物理卡 4，进程内 0）、CANN 9.3.0：历史 12 档 `Q=6` 同质解码均通过精度检查和默认主核门限（PKI / QLIV2 ≤ 1）。`G=32768/65536/262144` 对应表宽 256/512/2048。仅 `B=6, G=65536` 触发反序复测，合并 62 对主核样本后中位数相差 0.055 µs，接近持平。
 
 | G | B | PKI 主核 | QLIV2 主核 | 主核比 | PKI 组合 | QLIV2 组合 | 组合比 |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -381,7 +450,7 @@ Ascend950DT（物理卡 4，进程内 0）、CANN 9.3.0 实测：**12 档同质�
 | 262144 | 8 | 202.41625 | 306.34925 | 0.66074 | 207.73925 | 367.73225 | 0.56492 |
 | 262144 | 32 | 777.02175 | 1210.67325 | 0.64181 | 781.93175 | 1246.041 | 0.62753 |
 
-### B=8 → B=32 的单请求摊销与吞吐
+#### B=8 → B=32 的单请求摊销与吞吐
 
 每请求计一次 Q6 解码。以每批设备耗时中位数 $T$（µs）折算，单请求摊销为 $T/B$，吞吐为 $1000B/T$ 千请求/秒，不含排队、主机提交和同步等待。
 
@@ -397,14 +466,14 @@ Ascend950DT（物理卡 4，进程内 0）、CANN 9.3.0 实测：**12 档同质�
 | 65536 | QLIV2 主核 | 8.282 → 9.617 | 120.74 → 103.99 | −13.88% |
 | 262144 | QLIV2 主核 | 38.294 → 37.834 | 26.11 → 26.43 | +1.22% |
 
-### 复现 12 档同质解码
+这里及上方历史矩阵为先前卡 4 数据；与最终安装 wheel 卡 2 数据分开引用，不拼接为同一批样本。
+
+#### 复现历史 Q6 矩阵
 
 ```bash
 PKI_PERF_PAIRS=31 PKI_PERF_MAX_RATIO=1.0 python -B -m pytest -qs --soc A5 \
   tests/operators/models/hy_v4/pool_key_indexer/perf_pool_key_indexer_network.py \
-  -k '(b6 or b7 or b8 or b32) and page128-longkv and (g32768 or g65536 or g262144)'
+  -k 'q6 and (b6 or b7 or b8 or b32) and page128-longkv and (g32768 or g65536 or g262144)'
 ```
 
-去掉 `-k` 运行全部性能用例。`-k longkv` 还包括既有 B=8/16 的 12 档，与同质矩阵共用 `B=8, page=128, G=32768` 一档。`-k sweep` 选取 B=8/16、每页 16/32/64/128 池的 8 档长短混排；`-k omitmax` 选取省略 PKI 查询容量的两档。
-
-结果写入 `PKI_PERF_DIR`（默认 `build/pki-perf`）下各场景目录的 `summary.json`。`median_us`、`ratio` 记录主核中位数与比值；`metadata_and_main_median_us`、`metadata_and_main_ratio` 记录组合结果，`metadata_and_main_samples_us`、`joint_device_kernels_us` 保留组合样本和核明细。另设 `PKI_PERF_MAX_RATIO=0.8` 可检查 80% 挑战目标，临界复测随门限调整。
+去掉 `-k` 运行全部性能用例。`-k sweep` 选取不同页大小的长短混排，`-k omitmax` 选取省略 PKI 查询容量的用例。

@@ -1,11 +1,12 @@
 from itertools import product
-from flashinfer.jit.aclnn_contract import AttributeParameter
+
 from flashinfer.ascendc.definition import AscendCImplementation, BuildConfig, NativeBinding
+from flashinfer.jit.aclnn_contract import AttributeParameter
 from flashinfer.jit.recipe import TensorParameter
-from flashinfer.runtime import CapabilityCase, GraphCapability
 from flashinfer.operators.author_api import DimRange, Support
-from flashinfer.operators.models.hy_v4.pool_key_indexer.operator import MAX_POOLS, MAX_ROWS
+from flashinfer.operators.models.hy_v4.pool_key_indexer.operator import MAX_BATCH, MAX_POOLS, MAX_ROWS, PLAN_WORDS
 from flashinfer.operators.models.hy_v4.pool_key_indexer_metadata.operator import OPERATOR
+from flashinfer.runtime import CapabilityCase, GraphCapability
 
 IMPLEMENTATION = AscendCImplementation(
     operator=OPERATOR,
@@ -16,7 +17,12 @@ IMPLEMENTATION = AscendCImplementation(
         layout='ND',
         contiguous=True,
         cases=(CapabilityCase(name='suffix_plan', compute_dtypes=('int64', 'int32')),),
-        dimensions={'Q': DimRange(1, 257), 'K': DimRange(1, 257), 'B': DimRange(1, 256), 'P': DimRange(2176, 2176)},
+        dimensions={
+            'Q': DimRange(1, MAX_BATCH + 1),
+            'K': DimRange(1, MAX_BATCH + 1),
+            'B': DimRange(1, MAX_BATCH),
+            'P': DimRange(PLAN_WORDS, PLAN_WORDS),
+        },
     ),
     build=BuildConfig(
         device='op_kernel/pool_key_indexer_metadata.cpp',

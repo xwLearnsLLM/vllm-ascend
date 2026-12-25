@@ -74,7 +74,7 @@ struct GeneralLayout {
 using General = GeneralLayout<2048, 1, 8192, 64>;
 
 constexpr uint32_t ShardWords = 2 * plan::Slots, RowWords = plan::FastTokens * sizeof(int32_t) / sizeof(uint16_t);
-constexpr uint32_t LocalShards = plan::CoreGroups / plan::DecodeBatch;
+constexpr uint32_t LocalShards = plan::LocalShards;
 static_assert(LocalShards == 4 && LocalShards * ShardWords <= RowWords, "four split lists must fit the output row");
 static_assert(plan::LegacyMaxPools - 1 <= UINT16_MAX && plan::MaxPools <= LocalShards * plan::LegacyMaxPools,
               "four-way relative IDs must fit in one u16 per pool");
@@ -104,7 +104,8 @@ struct FastLayout {
     static constexpr uint32_t carryBase = Pairs::offset + 3 * window * sizeof(uint16_t);
     static constexpr uint32_t carryPitch = Buffers * ShardWords;
     using Output = Region<int32_t, Larger(Temp::end, Pairs::end), plan::FastTokens, 8192>;
-    using Params = Region<float, Output::end, Rows * 2 * plan::FastHeads>;
+    // Odd row counts round up to a 64-float pair of Q rows, with one more head vector for the shifted load.
+    using Params = Region<float, Output::end, (2 * Rows + (Rows % 2 ? 3 : 0)) * plan::FastHeads>;
     static_assert(Fix::end <= Keys::offset && window % ScanKeys == 0 && Params::end <= UbBudget, "fast UB");
     static_assert(!dense || Pairs::end <= Keys::offset, "dense post-FIX alias");
     static_assert(Rows != 1 || (Temp::end <= Keys::offset && Scores::end <= Scales::offset), "decode gaps");
@@ -167,6 +168,34 @@ struct VectorLayout<3, true> : DecodeLayout<true> {};
 template <>
 struct VectorLayout<4, true> : LongLayout {};
 
+// BSND blocks stream wide logical IDs without borrowing the FIX or scale arenas.
+struct BlockLayout {
+    static constexpr uint32_t rows = 4, window = 8192, dots = CubeLayout<rows>::dots;
+    static constexpr uint32_t keyPitch = window + plan::Slots;
+    static constexpr uint32_t carryCount = rows * Buffers * plan::Slots;
+    using Fix = Region<float, 0, Buffers * dots>;
+    using Keys = Region<uint16_t, Fix::end, rows * keyPitch>;
+    using Scales = Region<float, Keys::end, window>;
+    using List = Region<uint16_t, Scales::end, keyPitch>;
+    using CarryKeys = Region<uint16_t, List::end, carryCount>;
+    using CarryIds = Region<uint32_t, CarryKeys::end, carryCount>;
+    using State = Region<uint32_t, CarryIds::end, StatePitch>;
+    using Output = Region<int32_t, State::end, plan::FastTokens>;
+    // PrepareWeights loads one extra head vector past the last parameter pair.
+    using Params = Region<float, Output::end, (2 * rows + 1) * plan::FastHeads>;
+    static_assert(2 * rows == plan::LaunchRows && window % (Buffers * Tile) == 0 && window % ScanKeys == 0 &&
+                      keyPitch <= UINT16_MAX - ScanKeys && Params::end <= UbBudget,
+                  "BSND block UB and ping-pong bounds");
+};
+
+// Shards keep relative IDs. Four independent CDF states let the rows share
+// the barriers between histogram passes; carry slots are stored row-major.
+struct BlockShardLayout : BlockLayout {
+    using Carry = Region<uint16_t, List::end, Buffers * rows * ShardWords>;
+    using States = Region<uint32_t, Carry::end, rows * StatePitch>;
+    static_assert(States::end <= Params::offset, "Q8 shard UB");
+};
+
 // Merges start after SyncAll: the entire FIX/selector arena is dead.
 template <bool Raw>
 struct MergeLayout {
@@ -179,5 +208,17 @@ struct MergeLayout {
     using Wide = Region<uint32_t, State::end, plan::Slots, alignment>;
     using Output = Region<int32_t, Wide::end, plan::FastTokens, alignment>;
     static_assert(pools % ScanKeys == 0 && pools < UINT16_MAX && Output::end <= UbBudget, "merge scan");
+};
+
+struct WideMergeLayout {
+    static constexpr uint32_t pools = plan::MaxWaveParts * plan::Slots;
+    using Keys = Region<uint16_t, 0, pools>;
+    using Ids = Region<uint32_t, Keys::end, pools>;
+    using List = Region<uint16_t, Ids::end, pools>;
+    using State = Region<uint32_t, List::end, StateWords>;
+    using Wide = Region<uint32_t, State::end, plan::Slots>;
+    using Output = Region<int32_t, Wide::end, plan::FastTokens>;
+    static_assert(plan::MaxWaveParts * plan::WideListWords <= plan::RawPoolsPerRow && Output::end <= UbBudget,
+                  "wide decode merge storage");
 };
 }  // namespace pki_storage

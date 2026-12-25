@@ -6,7 +6,6 @@
 #define PKI_INLINE __aicore__ inline
 
 namespace pki {
-constexpr uint32_t CandidateScoreBytes = sizeof(float), CandidateIdBytes = sizeof(uint32_t);
 constexpr uint32_t kNoMerge = UINT32_MAX;
 
 struct Header {
@@ -26,12 +25,7 @@ struct Task {
     uint32_t kEnd, split, merge, reserved;
 };
 
-struct Merge {
-    uint64_t partialOffset, outputRow;
-    uint32_t splits, rows, batch, reserved;
-};
-
-static_assert(sizeof(Header) == 64 && sizeof(Batch) == 32 && sizeof(Task) == 32 && sizeof(Merge) == 32, "PKI plan ABI");
+static_assert(sizeof(Header) == 64 && sizeof(Batch) == 32 && sizeof(Task) == 32, "PKI plan ABI");
 
 enum Status : uint32_t { Ready, BadConfig, BadLength, CapacityExceeded, Building };
 
@@ -59,7 +53,7 @@ PKI_INLINE uint32_t CurrentOffset(uint32_t position)
 // Assign the incomplete wave to the shortest histories. The final shard
 // absorbs the residue after aligning the other shards to the Cube tile.
 template <class JobPtr>
-PKI_INLINE void ScheduleWave(JobPtr jobs, uint32_t groups, uint32_t parts, uint32_t start)
+PKI_INLINE void ScheduleWave(JobPtr jobs, uint32_t groups, uint32_t parts, uint32_t start, uint32_t cores)
 {
     for (uint32_t group = 0; group < groups; ++group) {
         const uint32_t row = group * pki_plan::LaunchRows;
@@ -72,25 +66,82 @@ PKI_INLINE void ScheduleWave(JobPtr jobs, uint32_t groups, uint32_t parts, uint3
             jobs[core].count = part + 1 == parts ? end - part * stride : stride;
         }
     }
-    for (uint32_t core = 0; core < pki_plan::CoreGroups; ++core)
-        jobs[core].mergeRow = pki_plan::VectorLanesPerCore * core;
+    for (uint32_t core = 0; core < cores; ++core) jobs[core].mergeRow = pki_plan::VectorLanesPerCore * core;
 }
 
-// Inputs are normalized lengths, never cumulative endpoints or physical PA capacity.
-// The caller supplies physical row offsets (packed, padded or paged).
-PKI_INLINE bool Normalize(Batch& b, int64_t rows, int64_t pools, int64_t tail, uint64_t qOffset, uint64_t poolOffset)
+// The table stores contiguous ranges per core, so round up each range before summing.
+PKI_INLINE uint32_t PrefillPacking(uint32_t launches, uint32_t cores)
 {
-    if (rows < 0 || pools < 0 || pools > pki_plan::MaxPools || tail < 0 || tail >= pki_plan::PoolTokens ||
-        rows > pki_plan::PoolTokens * pools + tail) {
-        return false;
+    using namespace pki_plan;
+    const uint32_t full = launches / cores, extra = launches % cores;
+    for (uint32_t pack = 1; pack <= MaxLaunchesPerTask; pack *= 2) {
+        if ((cores - extra) * PrefillTaskCount(full, pack) + extra * PrefillTaskCount(full + 1, pack) <= MaxTasks)
+            return pack;
     }
-    b = {qOffset,
-         poolOffset,
-         static_cast<uint32_t>(rows),
-         static_cast<uint32_t>(pools),
-         static_cast<uint32_t>(pki_plan::PoolTokens * pools + tail - rows),
-         1};
-    return true;
+    return 0;
+}
+
+// Give the groups with an extra launch shorter histories in the skewed case.
+template <class OffsetPtr, class WordPtr>
+PKI_INLINE uint32_t SchedulePrefill(OffsetPtr offsets, WordPtr tasks, uint32_t cores, uint32_t launches,
+                                    uint32_t firstBlock, uint32_t perTask, uint32_t start, bool skew)
+{
+    using namespace pki_plan;
+    const uint32_t full = launches / cores, extra = launches % cores;
+    uint32_t issued = 0;
+    for (uint32_t core = 0; core < cores; ++core) {
+        offsets[core] = issued;
+        const uint32_t launchesOnCore = full + (core < extra);
+        const uint32_t width = !skew ? cores : (core < extra ? extra : cores - extra);
+        const uint32_t shift = skew && core >= extra ? extra * full : 0;
+        for (uint32_t j = 0; j < launchesOnCore; j += perTask) {
+            auto dst = tasks + issued++ * TaskWords;
+            const uint32_t count = Min(launchesOnCore - j, perTask);
+            const uint32_t first = firstBlock + core + shift + j * width;
+            uint32_t policy = 0, end = 0;
+            for (uint32_t l = 0; l < count; ++l) {
+                const uint32_t row = (first + l * width) * LaunchRows;
+                end = History(start + row + LaunchRows - 1);
+                const uint32_t kind = end <= MaxPrefillPools ? Compact : end <= LongWindow ? Wide : Streaming;
+                policy |= kind << (l * StrategyBits);
+            }
+            dst[BeginRow] = first * LaunchRows;
+            dst[BeginPool] = skew ? width * LaunchRows : 0;
+            dst[RowCount] = count * LaunchRows;
+            dst[EndPool] = end;
+            dst[Merge] = kNoMerge;
+            dst[pki_plan::Reserved] = policy;
+        }
+    }
+    offsets[cores] = issued;
+    return issued;
+}
+
+// One cyclic launch per query block, with no per-core prefixes or task table.
+template <class WordPtr>
+PKI_INLINE void ScheduleBlocks(WordPtr words, uint32_t batchCount, uint32_t totalRows, uint32_t cores, bool paged,
+                               uint32_t poolLimit, uint32_t rowLimit)
+{
+    // Also used when a dense B1 wave can't fit the task table, before
+    // writing any dense-only fields into the initially cleared plan.
+    uint32_t blocks = 0;
+    for (uint32_t i = 0; i < batchCount; ++i) {
+        auto record = words + pki_plan::HeaderWords + i * pki_plan::BatchWords;
+        blocks += CeilDiv(record[pki_plan::FastRows], pki_plan::LaunchRows);
+        record[pki_plan::QueryBlockEnd] = blocks;
+    }
+    words[pki_plan::Version] = pki_plan::BlockVersion;
+    words[pki_plan::Cores] = cores;
+    words[pki_plan::Batches] = batchCount;
+    words[pki_plan::Tasks] = blocks;
+    words[pki_plan::TaskLimit] = pki_plan::MaxQueryBlocks;
+    words[pki_plan::RowsLow] = totalRows;
+    words[pki_plan::RowTile] = pki_plan::LaunchRows;
+    words[pki_plan::PoolTile] = pki_plan::TilePools;
+    words[pki_plan::BlockMode] = paged ? pki_plan::PagedBlocks : pki_plan::DenseBlocks;
+    words[pki_plan::BlockCapacity] = poolLimit;
+    words[pki_plan::BlockRowLimit] = rowLimit;
+    words[pki_plan::Status] = Ready;
 }
 
 // B6, B7 and long B8 reserve four consecutive slots per request. Unused
@@ -98,8 +149,8 @@ PKI_INLINE bool Normalize(Batch& b, int64_t rows, int64_t pools, int64_t tail, u
 template <class BatchPtr, class WordPtr>
 PKI_INLINE void ScheduleFourWay(BatchPtr batches, WordPtr tasks, uint32_t batchCount)
 {
-    constexpr uint32_t slots = 4;
-    static_assert(pki_plan::CoreGroups == slots * pki_plan::DecodeBatch &&
+    constexpr uint32_t slots = pki_plan::LocalShards;
+    static_assert(pki_plan::LegacyCoreGroups == slots * pki_plan::DecodeBatch &&
                       pki_plan::LegacyMaxPools % pki_plan::ShardAlignment == 0 &&
                       pki_plan::MaxPools <= slots * pki_plan::LegacyMaxPools,
                   "four-way shard-local u16 IDs");
@@ -127,102 +178,57 @@ PKI_INLINE void ScheduleFourWay(BatchPtr batches, WordPtr tasks, uint32_t batchC
     }
 }
 
-// Only small batches split. Keep at least minTiles K tiles per shard; zero
-// history still needs one task to emit the current prefix without touching K.
-PKI_INLINE uint32_t SplitCount(uint32_t tiles, uint32_t budget, uint32_t minTiles)
+// Reserve one group per request and spend the rest on the most expensive
+// remaining tiles. Try a larger split only when every row can fill all lists.
+template <class BatchPtr>
+PKI_INLINE uint32_t BalanceDecode(BatchPtr batches, uint32_t batchCount, uint32_t cores)
 {
-    uint32_t splits = 1;
-    while (splits < pki_plan::MaxWaveParts && splits * 2 <= budget && splits * 2 <= tiles / minTiles) {
-        splits *= 2;
+    using namespace pki_plan;
+    uint32_t counts[LargeBatch], pools[LargeBatch], starts[LargeBatch];
+    for (uint32_t b = 0; b < batchCount; ++b) {
+        counts[b] = 1;
+        pools[b] = batches[b].pools;
+        starts[b] = batches[b].start;
     }
-    return splits;
+    uint32_t used = batchCount;
+    for (; used < cores; ++used) {
+        uint32_t best = batchCount, cost = 0;
+        for (uint32_t b = 0; b < batchCount; ++b) {
+            const uint32_t n = counts[b], g = pools[b];
+            if (g < 4096 || n >= MaxWaveParts || !SafeDecodeSplit(g, starts[b], n + 1)) continue;
+            const uint32_t longest = DecodeStride(g, n);
+            if (longest > cost) {
+                best = b;
+                cost = longest;
+            }
+        }
+        if (best == batchCount) break;
+        ++counts[best];
+    }
+    for (uint32_t b = 0; b < batchCount; ++b) batches[b].splits = counts[b];
+    return used;
 }
 
-// Template address-space pointers keep the same code executable on CPU and AIV.
-template <class HeaderPtr, class BatchPtr, class OffsetPtr, class TaskPtr, class MergePtr>
-PKI_INLINE void Schedule(HeaderPtr h, BatchPtr batches, OffsetPtr offsets, TaskPtr tasks, MergePtr merges,
-                         uint32_t minTiles)
+// Compact B8/Q6: always 24 tasks in request/row order and one task per
+// working group, even when the last few MIX groups in the launch are idle.
+template <class HeaderPtr, class BatchPtr, class OffsetPtr, class TaskPtr>
+PKI_INLINE void ScheduleCompactDecode(HeaderPtr h, BatchPtr batches, OffsetPtr offsets, TaskPtr tasks)
 {
-    const uint32_t cores = h->cores;
-    if (!cores || cores > pki_plan::CoreGroups || !minTiles || !h->batches) {
-        h->status = BadConfig;
-        return;
-    }
-    const uint32_t tile = h->qTile ? h->qTile : pki_plan::PrefillTile;
-    uint64_t tiles = 0;
-    for (uint32_t i = 0; i < h->batches; ++i) {
-        tiles += CeilDiv(batches[i].rows, tile);
-    }
-    const uint32_t budget = tiles && tiles < cores ? cores / static_cast<uint32_t>(tiles) : 1;
-    uint64_t count = 0;
-    uint32_t groups = 0;
-    for (uint32_t i = 0; i < h->batches; ++i) {
-        const uint32_t rows = batches[i].rows;
-        uint32_t splits = 1;
-        if (rows && rows <= tile && budget > 1) {
-            const uint32_t end = History(batches[i].start + rows - 1);
-            splits = SplitCount(CeilDiv(end, pki_plan::TilePools), budget, minTiles);
-        }
-        batches[i].splits = splits;
-        count += static_cast<uint64_t>(CeilDiv(rows, tile)) * splits;
-        groups += splits > 1;
-    }
-    if (count > h->maxTasks || groups > h->maxMerges) {
-        h->status = CapacityExceeded;
-        return;
-    }
-    // Store round-robin issue order in contiguous per-core ranges. Each
-    // compute group reads only its own [offsets[c], offsets[c+1]).
-    const uint32_t n = static_cast<uint32_t>(count);
-    for (uint32_t c = 0; c <= cores; ++c) {
-        offsets[c] = (n / cores) * c + Min(c, n % cores);
-    }
-    uint32_t issued = 0, group = 0;
-    uint64_t bytes = 0;
-    for (uint32_t i = 0; i < h->batches; ++i) {
-        const uint32_t splits = batches[i].splits;
-        for (uint32_t q = 0; q < batches[i].rows; q += tile) {
-            const uint32_t rows = Min(tile, batches[i].rows - q);
-            const uint32_t end = History(batches[i].start + q + rows - 1);
-            const uint32_t units = CeilDiv(end, pki_plan::TilePools);
-            if (splits > 1) {
-                merges[group].partialOffset = bytes;
-                merges[group].outputRow = batches[i].qOffset + q;
-                merges[group].splits = splits;
-                merges[group].rows = rows;
-                merges[group].batch = i;
-                merges[group].reserved = 0;
-                bytes +=
-                    static_cast<uint64_t>(rows) * splits * pki_plan::Slots * (CandidateScoreBytes + CandidateIdBytes);
-            }
-            for (uint32_t j = 0; j < splits; ++j, ++issued) {
-                const uint32_t slot = offsets[issued % cores] + issued / cores;
-                tasks[slot].batch = i;
-                tasks[slot].qBegin = q;
-                tasks[slot].rows = rows;
-                tasks[slot].kBegin = (units * j / splits) * pki_plan::TilePools;
-                tasks[slot].kEnd = Min(end, (units * (j + 1) / splits) * pki_plan::TilePools);
-                tasks[slot].split = j;
-                tasks[slot].merge = splits > 1 ? group : kNoMerge;
-                uint32_t policy = 0;
-                if (h->batches == 1 && tile == pki_plan::PrefillTile && splits == 1 && rows == tile) {
-                    for (uint32_t half = 0; half < 2; ++half) {
-                        const uint32_t history = end - (1 - half) * (pki_plan::LaunchRows / pki_plan::PoolTokens);
-                        const uint32_t kind =
-                            history <= pki_plan::MaxPrefillPools
-                                ? pki_plan::Compact
-                                : (history <= pki_plan::LongWindow ? pki_plan::Wide : pki_plan::Streaming);
-                        policy |= kind << (half * pki_plan::StrategyBits);
-                    }
-                }
-                tasks[slot].reserved = policy;
-            }
-            group += splits > 1;
+    using namespace pki_plan;
+    uint32_t issued = 0;
+    for (uint32_t b = 0; b < DecodeBatch; ++b) {
+        for (uint32_t row = 0; row < DecodeRows; row += DecodeTile, ++issued) {
+            offsets[issued] = issued;
+            tasks[issued].batch = b;
+            tasks[issued].qBegin = row;
+            tasks[issued].rows = DecodeTile;
+            tasks[issued].kEnd = History(batches[b].start + row + DecodeTile - 1);
+            tasks[issued].merge = kNoMerge;
         }
     }
-    h->tasks = n;
-    h->merges = groups;
-    h->partialBytes = bytes;
+    offsets[issued] = issued;
+    h->cores = issued;
+    h->tasks = issued;
     h->status = Ready;
 }
 }  // namespace pki

@@ -3,13 +3,14 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from flashinfer.ascendc._runtime import native_admission
 from flashinfer.jit.tensor_adapter import package_tensor_runner
+from flashinfer.operators.models.hy_v4.pool_key_indexer.operator import MAX_BATCH, STATUS_SHAPE
 
 _status = ContextVar('pki_status', default=None)
 
 
 @contextmanager
 def validation_status(buffer):
-    """Bind one private [32,16] int32 device buffer to a launch or capture."""
+    """Bind one private int32 device buffer of STATUS_SHAPE to a launch or capture."""
     token = _status.set(buffer)
     try:
         yield buffer
@@ -48,11 +49,11 @@ def admission(recipe, signature):
         expand(s[2], 3),
         expand(s[3], 3),
         key[:-1],
-        s[5] if len(s[5]) == 2 else (256 if len(s[0]) == 3 else s[0][0], 1),
+        s[5] if len(s[5]) == 2 else (MAX_BATCH if len(s[0]) == 3 else s[0][0], 1),
         s[6],
         expand(s[7], 3),
+        STATUS_SHAPE,
     )
-    shapes += ((32, 16),)
     dtypes = signature.dtypes[:5] + ('int32',) * 4
     attrs = dict(signature.specializations)
     attrs['tensor_contiguity'] = '1' * 9
@@ -75,7 +76,7 @@ def make_runner(module, spec, recipe):
 
     def run(q, k, weights, qs, ks, table, metadata, indices, values, **attrs):
         packed = q.ndim == 3
-        b = 256 if packed else q.shape[0]
+        b = MAX_BATCH if packed else q.shape[0]
         if packed:
             q, weights, qs, indices = (x.unsqueeze(0) for x in (q, weights, qs, indices))
             if table is None:
@@ -89,14 +90,15 @@ def make_runner(module, spec, recipe):
             table = indices.new_empty((b, 1))
         status = _status.get()
         if status is None:
-            status = indices.new_empty((32, 16))
+            status = indices.new_empty(STATUS_SHAPE)
         elif (
-            status.shape != (32, 16)
+            status.shape != STATUS_SHAPE
             or status.dtype != torch.int32
             or status.device != q.device
             or not status.is_contiguous()
         ):
-            raise ValueError('PKI status must be contiguous int32 [32,16] on query device')
+            rows, words = STATUS_SHAPE
+            raise ValueError(f'PKI status must be contiguous int32 [{rows},{words}] on query device')
         native(nd(q), nd(k), nd(weights), nd(qs), nd(ks), table, nd(metadata), indices, status, **attrs)
 
     return run

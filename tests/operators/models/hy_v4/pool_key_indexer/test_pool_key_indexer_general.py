@@ -1,5 +1,9 @@
 import pytest
 
+from flashinfer.operators.models.hy_v4.pool_key_indexer.operator import STATUS_SHAPE
+from flashinfer.operators.models.hy_v4.pool_key_indexer_metadata.cases import LEGACY_CORE_SLOTS
+from tests.operators.models.hy_v4.pool_key_indexer._support import general_version
+
 pytestmark = [pytest.mark.real_compile, pytest.mark.requires_soc('Ascend950')]
 
 
@@ -16,7 +20,10 @@ def _check_row(row, p, winners, current, count):
     'p,h,top,n,page,rows',
     [
         pytest.param(1, 4, 2048, 65536, 0, 2, id='bsnd-pool1-max-g65536-topk2048'),
-        pytest.param(4, 16, 2048, 65537, 0, 8, id='bsnd-prefill-q8-g65537-over-fast-limit'),
+        # H16/P4/topk2048 now uses v7 at Q8/G65537. Keep the same lengths and
+        # token budget with non-model H8 to retain the General wide-ID regression.
+        pytest.param(4, 8, 2048, 65537, 0, 8, id='bsnd-non-model-h8-q8-g65537'),
+        pytest.param(4, 16, 2048, 65537, 0, 7, id='bsnd-model-q7-g65537-stays-general'),
         pytest.param(1, 4, 2048, 262144, 0, 1, id='bsnd-pool1-max-g262144-topk2048'),
         pytest.param(3, 8, 1024, 8193, 48, 3, id='pa-block48-pool3-past-8k-g8193'),
         pytest.param(7, 32, 512, 32769, 80, 1, id='pa-block80-pool7-past-32k-g32769'),
@@ -26,7 +33,9 @@ def _check_row(row, p, winners, current, count):
         pytest.param(127, 4, 512, 259, 0, 32768, id='bsnd-pool127-max-query-q32768'),
     ],
 )
-def test_general_window_logical_ids_for_random_scores_and_ties(npu_runtime, aot_runtime, p, h, top, n, page, rows):
+def test_general_window_logical_ids_for_random_scores_and_ties(
+    npu_runtime, aot_runtime, pki_core_groups, p, h, top, n, page, rows
+):
     """Exact logical-ID oracle, independent of the device's selection order."""
     import flashinfer
     from flashinfer.ascendc.models.hy_v4.pool_key_indexer.runner import validation_status, check_status
@@ -52,12 +61,23 @@ def test_general_window_logical_ids_for_random_scores_and_ties(npu_runtime, aot_
     plan = flashinfer.hy_v4.pool_key_indexer_metadata(
         h, top, p, max_seqlen_q=rows, max_seqlen_k=n, pool_tail_k=tail, **mk
     )
-    status = plan.new_empty(32, 16)
+    assert plan[:2].tolist() == [general_version(pki_core_groups), 0]
+    paired = not page and h <= 32 and n <= 65536 and rows % 2 == 0 and rows >= 2 * pki_core_groups
+    assert plan[14].item() == pki_core_groups * (2 if paired else 1)
+    wide = pki_core_groups > LEGACY_CORE_SLOTS
+    assert plan[9].item() == (pki_core_groups if wide else 0)
+    assert not plan[(2064 if wide else 2080) + 3 * pki_core_groups :].cpu().any()
+    status = plan.new_empty(STATUS_SHAPE)
+    if (p, h, n, page, rows) == (7, 32, 32769, 80, 1) and pki_core_groups >= 4:
+        # This General case really merges, including idle AIVs at a narrow launch.
+        assert plan[15].item() == 1
     for tied in (False, True):
         if tied:
             scale.fill_(-1)
         scores = scale[table.long()].flatten() * 128 * h
         scores = ((scores.view(torch.int32) + 32768) & -65536).view(torch.float32)
+        status.fill_(-99)
+        status[0, 15] = 2 * pki_core_groups
         with validation_status(status):
             out, _ = flashinfer.hy_v4.pool_key_indexer(
                 q,
@@ -71,12 +91,15 @@ def test_general_window_logical_ids_for_random_scores_and_ties(npu_runtime, aot_
                 **kw,
             )
         check_status(status)
+        assert not status.cpu().any()
         got = out.cpu()[0]
         for r in sorted({0, rows // 2, rows - 1}):
             pos = n * p + p - 1 - rows + r
             hist = pos // p
             ids = scores[:hist].argsort(descending=True, stable=True)[: top // p - 1]
             _check_row(got[r], p, ids.tolist(), hist, pos % p + 1)
+        if not tied and not page and n > 65536:
+            assert p * 65536 in got[-1, : top - p : p]
 
 
 def test_general_tnd_long_history_uses_request_local_ids(npu_runtime, aot_runtime):
@@ -243,30 +266,40 @@ def test_general_path_causal_token_membership_and_padding(npu_runtime, aot_runti
         assert (row[len(want) :] == -1).all()
 
 
-def test_bsnd_max_batch256_all_pool128_tail_lengths(npu_runtime, aot_runtime):
+def test_bsnd_max_batch256_all_pool128_tail_lengths(npu_runtime, aot_runtime, pki_core_groups):
     import flashinfer
+    from flashinfer.ascendc.models.hy_v4.pool_key_indexer.runner import check_status, validation_status
+    from flashinfer.operators.models.hy_v4.pool_key_indexer_metadata.cases import golden
 
     torch, _ = npu_runtime
     q = torch.ones(256, 1, 4, 128).to(torch.float8_e4m3fn).npu()
     k = q[:, :, :1].contiguous()
     w = torch.ones(q.shape[:-1]).npu()
-    tails = torch.arange(256).remainder(128).npu()
-    plan = flashinfer.hy_v4.pool_key_indexer_metadata(4, 512, 128, max_seqlen_q=1, max_seqlen_k=1, pool_tail_k=tails)
+    tails = torch.arange(256).remainder(128)
+    opts = dict(num_heads_q=4, topk=512, pool_size=128, max_seqlen_q=1, max_seqlen_k=1)
+    plan = flashinfer.hy_v4.pool_key_indexer_metadata(**opts, pool_tail_k=tails.npu())
+    lengths = torch.stack((torch.ones_like(tails), torch.ones_like(tails), tails), dim=1)
+    snapshot = plan.cpu()
+    assert torch.equal(snapshot, golden(torch, lengths, core_groups=pki_core_groups, options=opts))
+    args = q, k, w, w, w[:, :, :1].contiguous(), 512, 128
     out, _ = flashinfer.hy_v4.pool_key_indexer(
-        q,
-        k,
-        w,
-        w,
-        w[:, :, :1].contiguous(),
-        512,
-        128,
+        *args,
         metadata=plan,
     )
     ids = torch.arange(512)[None, :].expand(256, -1)
-    assert torch.equal(out.cpu()[:, 0], torch.where(ids < 128 + tails.cpu()[:, None], ids, -1))
+    assert torch.equal(out.cpu()[:, 0], torch.where(ids < 128 + tails[:, None], ids, -1))
+
+    # A mismatched version would read a differently aligned row-job array.
+    # Flip only the wire tag, then verify rejection without interpreting jobs.
+    plan[0] = 5 if snapshot[0].item() == 8 else 8
+    with validation_status(plan.new_full(STATUS_SHAPE, -99)) as status:
+        bad, _ = flashinfer.hy_v4.pool_key_indexer(*args, metadata=plan)
+    with pytest.raises(ValueError, match='length or plan'):
+        check_status(status)
+    assert (bad.cpu() == -1).all()
 
 
-def test_fast_decode_pa_pads_unused_query_rows_when_only_one_is_valid(npu_runtime, aot_runtime):
+def test_fast_v7_decode_pa_pads_unused_query_rows_when_only_one_is_valid(npu_runtime, aot_runtime):
     import flashinfer
 
     torch, _ = npu_runtime
@@ -285,6 +318,7 @@ def test_fast_decode_pa_pads_unused_query_rows_when_only_one_is_valid(npu_runtim
         seqused_k=lengths,
         pool_tail_k=lengths,
     )
+    assert plan[:2].tolist() == [7, 0] and plan[14].item() == 3
     out, _ = flashinfer.hy_v4.pool_key_indexer(
         q,
         k,
@@ -299,6 +333,61 @@ def test_fast_decode_pa_pads_unused_query_rows_when_only_one_is_valid(npu_runtim
     expected = torch.full((8, 6, 2048), -1, dtype=torch.int32)
     expected[:, 0, :5] = torch.arange(5)
     assert torch.equal(out.cpu(), expected)
+
+
+def test_fast_v7_pa_rejects_bad_used_pages_and_insufficient_table_capacity(npu_runtime, aot_runtime):
+    import flashinfer
+    from flashinfer.ascendc.models.hy_v4.pool_key_indexer.runner import check_status, validation_status
+
+    torch, _ = npu_runtime
+    q = torch.ones(2, 19, 16, 128).to(torch.float8_e4m3fn).npu()
+    k = torch.ones(34, 16, 1, 128, dtype=torch.int8).to(q.dtype).npu()
+    w = torch.ones(q.shape[:-1]).npu()
+    ks = torch.arange(544, dtype=torch.float32).view(34, 16, 1).npu()
+    table = torch.stack((torch.arange(34, dtype=torch.int32), torch.arange(33, -1, -1, dtype=torch.int32)))
+    table[1, -1] = -1  # Not used by G=513, and must not invalidate the request.
+    table = table.npu()
+    plan = flashinfer.hy_v4.pool_key_indexer_metadata(
+        16,
+        2048,
+        4,
+        table.new_tensor([3, 0]),
+        max_seqlen_q=19,
+        seqused_q=table.new_tensor([17, 5]),
+        seqused_k=table.new_tensor([529, 513]),
+        layout_k='PA_BBND',
+    )
+    assert plan[:2].tolist() == [7, 0] and plan[14].item() == 3
+    status = plan.new_empty(STATUS_SHAPE)
+    dst = plan.new_empty((2, 19, 2048)), w.new_empty(0)
+
+    def run(pages):
+        dst[0].fill_(-99)
+        with validation_status(status):
+            return flashinfer.hy_v4.pool_key_indexer(q, k, w, w, ks, 2048, 4, plan, block_table=pages, out=dst)[0].cpu()
+
+    good = run(table)
+    check_status(status)
+    # Row zero of request 0 has 525 historical pools, with increasing scores at the cutoff.
+    _check_row(good[0, 0], 4, range(14, 525), 525, 3)
+    # Row zero of request 1 can fit the entire visible prefix.
+    _check_row(good[1, 0], 4, range(511), 511, 4)
+    assert (good[0, 17:] == -1).all() and (good[1, 5:] == -1).all()
+
+    for col, bad_page in ((0, -1), (33, 34)):
+        broken = table.clone()
+        broken[0, col] = bad_page
+        actual = run(broken)
+        with pytest.raises(ValueError, match='page or capacity'):
+            check_status(status)
+        assert (actual[0] == -1).all()
+        assert torch.equal(actual[1], good[1])
+
+    # The same plan now needs 529 pools from a table that can only hold 528.
+    actual = run(table[:, :-1].contiguous())
+    with pytest.raises(ValueError, match='stale PKI metadata'):
+        check_status(status)
+    assert (actual == -1).all()
 
 
 def test_bsnd_pool32_random_fp8_scores_select_bf16_top_history(npu_runtime, aot_runtime):
@@ -371,7 +460,7 @@ def test_tnd_pa_graph_replays_length_changes_and_reports_bad_pages_and_offsets(n
         for _ in range(3):
             run()
         graph = torch.npu.NPUGraph()
-        with validation_status(table.new_empty((32, 16))) as status, torch.npu.graph(graph, stream=stream):
+        with validation_status(table.new_empty(STATUS_SHAPE)) as status, torch.npu.graph(graph, stream=stream):
             result = run()
         graph.replay()
         assert result[0, :384].cpu().sort().values.tolist() == list(range(384))
@@ -417,18 +506,20 @@ def test_tnd_query_prefix_rejects_invalid_offsets_but_accepts_empty_request(npu_
     assert plan([0, 0, 2])[1].item() == 0
 
 
-def test_fast_decode_pa_split_k_isolates_bad_pages_and_snapshots_tail(npu_runtime, aot_runtime):
+@pytest.mark.parametrize('batch', [7, 8])
+def test_fast_decode_pa_isolates_bad_pages_and_snapshots_tail(npu_runtime, aot_runtime, pki_core_groups, batch):
     from flashinfer.ascendc.models.hy_v4.pool_key_indexer.runner import validation_status, check_status
+    from tests.operators.models.hy_v4.pool_key_indexer._support import assert_q6_header
     import flashinfer
 
     torch, _ = npu_runtime
-    q = torch.ones(8, 6, 16, 128).to(torch.float8_e4m3fn).npu()
+    q = torch.ones(batch, 6, 16, 128).to(torch.float8_e4m3fn).npu()
     k = torch.ones(1, 16, 1, 128).to(q.dtype).npu()
     w = torch.ones(q.shape[:-1]).npu()
     scales = torch.ones(k.shape[:-1]).npu()
-    lengths = torch.full((8,), 6144, dtype=torch.int32).npu()
-    tail = torch.zeros(8, dtype=torch.int64).npu()
-    table = torch.zeros(8, 384, dtype=torch.int32).npu()
+    lengths = torch.full((batch,), 6144, dtype=torch.int32).npu()
+    tail = torch.zeros(batch, dtype=torch.int64).npu()
+    table = torch.zeros(batch, 384, dtype=torch.int32).npu()
     plan = flashinfer.hy_v4.pool_key_indexer_metadata(
         16,
         2048,
@@ -439,6 +530,7 @@ def test_fast_decode_pa_split_k_isolates_bad_pages_and_snapshots_tail(npu_runtim
         max_seqlen_k=6144,
         layout_k='PA_BBND',
     )
+    assert_q6_header(plan.cpu(), batch, 6144, pki_core_groups)
 
     def run():
         return flashinfer.hy_v4.pool_key_indexer(
@@ -453,10 +545,13 @@ def test_fast_decode_pa_split_k_isolates_bad_pages_and_snapshots_tail(npu_runtim
             metadata=plan,
         )[0].cpu()
 
-    status = table.new_empty((32, 16))
+    status = table.new_empty(STATUS_SHAPE)
+    status.fill_(-99)
+    status[0, 15] = 2 * pki_core_groups
     with validation_status(status):
         ref = run()
     check_status(status)
+    assert not status.cpu().any()
     assert (ref[:, :, 0] >= 0).all()
     for page in (0, 192, 383):
         table[0, page] = -1
@@ -471,6 +566,7 @@ def test_fast_decode_pa_split_k_isolates_bad_pages_and_snapshots_tail(npu_runtim
     with validation_status(status):
         out = run()
     check_status(status)
+    assert not status.cpu().any()
     assert torch.equal(out, ref)
     for old_version in (2, 4):
         plan[0] = old_version
@@ -494,7 +590,7 @@ def test_bsnd_dynamic_stride_and_plan_contract(npu_runtime, aot_runtime):
         seqused_q=torch.tensor([2, 3]).npu(),
         seqused_k=torch.tensor([1, 2]).npu(),
     )
-    status = torch.empty(32, 16, dtype=torch.int32, device='npu')
+    status = torch.empty(STATUS_SHAPE, dtype=torch.int32, device='npu')
 
     def run(h=4, budget=512, p=4, version=None, **kw):
         plan = flashinfer.hy_v4.pool_key_indexer_metadata(h, budget, p, **(lengths | kw))

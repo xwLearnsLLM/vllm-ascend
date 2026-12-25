@@ -1,19 +1,21 @@
 from flashinfer.ascendc.definition import AscendCImplementation, BuildConfig, NativeBinding
-from flashinfer.jit.recipe import TensorParameter, ShapeConstraint
 from flashinfer.jit.aclnn_contract import AttributeParameter
+from flashinfer.jit.recipe import ShapeConstraint, TensorParameter
 from flashinfer.operators.author_api import Support
-from flashinfer.runtime import CapabilityCase, GraphCapability
 from flashinfer.operators.models.hy_v4.pool_key_indexer.operator import (
+    FP8,
     MAX_BATCH,
     MAX_BLOCKS,
     MAX_POOLS,
     MAX_ROWS,
     MAX_TABLE_WIDTH,
     OPERATOR,
+    PLAN_WORDS,
+    STATUS_SHAPE,
 )
-from .runner import admission, make_runner
+from flashinfer.runtime import CapabilityCase, GraphCapability
 
-FP8 = 'float8_e4m3fn'
+from .runner import admission, make_runner
 
 IMPLEMENTATION = AscendCImplementation(
     operator=OPERATOR,
@@ -32,7 +34,7 @@ IMPLEMENTATION = AscendCImplementation(
         tiling='FiPkiTiling',
         task_type='aic_aiv',
         sync_policy='cross_core_flags',
-        workspace_bytes='dynamic',
+        workspace_bytes='dynamic',  # Keep host sizing for legacy v6 wave/shard schedules.
         compile_options=('-O2', '--cce-auto-sync=off'),
     ),
     binding=NativeBinding(
@@ -43,9 +45,9 @@ IMPLEMENTATION = AscendCImplementation(
             TensorParameter('q_descale', 'input', 'float32', ('B', 'S', 'H')),
             TensorParameter('k_descale', 'input', 'float32', ('N', 'K', 1)),
             TensorParameter('block_table', 'input', 'int32', ('A', 'C')),
-            TensorParameter('metadata', 'input', 'int32', (2176,)),
+            TensorParameter('metadata', 'input', 'int32', (PLAN_WORDS,)),
             TensorParameter('indices', 'output', 'int32', ('B', 'S', 'L')),
-            TensorParameter('status', 'output', 'int32', (32, 16)),
+            TensorParameter('status', 'output', 'int32', STATUS_SHAPE),
         ),
         attributes=(
             AttributeParameter('mode', 'int64', 4, 1, 2047),

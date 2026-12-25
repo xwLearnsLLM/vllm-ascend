@@ -1,5 +1,5 @@
 from flashinfer.operators import Invocation, OperatorDefinition, OutputSpec
-from flashinfer.operators.models.hy_v4.pool_key_indexer.operator import MAX_BATCH, MAX_POOLS, MAX_ROWS
+from flashinfer.operators.models.hy_v4.pool_key_indexer.operator import MAX_BATCH, MAX_POOLS, MAX_ROWS, PLAN_WORDS
 from flashinfer.runtime import InferenceSpec
 
 # Metadata length_mask ABI, mirrored in common/pool_key_indexer_plan.h.
@@ -7,6 +7,7 @@ HEAD_COUNTS = (4, 8, 16, 32, 64)
 HAS_QUERY, HAS_KEY, GENERAL, PACKED, PAGED = 1, 2, 4, 8, 16
 POOL_SHIFT, SLOT_SHIFT, HEAD_SHIFT = 5, 13, 25
 UNKNOWN_ROWS, UNKNOWN_POOLS = 1 << 28, 1 << 29
+LAUNCH_ROWS = 8  # Dense fast schedules require at least one full block in a request.
 
 
 def infer(arguments, layouts):
@@ -61,17 +62,13 @@ def infer(arguments, layouts):
             raise ValueError(f'expected contiguous {name} int32/int64 [{size}] on tail device')
     # Missing vectors alias the mandatory residual; the device never reads those slots.
     inputs = (tail if q is None else q, tail if k is None else k, tail)
-    special = (
-        not packed
-        and p == 4
-        and a['topk'] == 2048
-        and a['num_heads_q'] == 16
-        and ((not pa and b == 1) or (pa and (rows == 6 or (q is not None and rows >= 6))))
-    )
+    # This is eligibility only: the device picks General, a packed fast schedule, or v7.
+    # Unknown max_seqlen_q uses MAX_ROWS here and retains the UNKNOWN_ROWS bit below.
+    model = not packed and p == 4 and a['topk'] == 2048 and a['num_heads_q'] == 16
+    fast_candidate = model and (pa or rows >= LAUNCH_ROWS)
     flags = (HAS_QUERY if q is not None else 0) | (HAS_KEY if k is not None else 0)
-    # Fast B1 can be either dense prefill or paged decode.
     flags |= (PACKED if packed else 0) | (PAGED if pa else 0)
-    if not special:
+    if not fast_candidate:
         pool_slots = a['topk'] // p
         flags |= GENERAL | (p << POOL_SHIFT) | (pool_slots << SLOT_SHIFT)
     flags |= HEAD_COUNTS.index(a['num_heads_q']) << HEAD_SHIFT
@@ -82,7 +79,7 @@ def infer(arguments, layouts):
     attrs = dict(max_seqlen_q=rows, max_seqlen_k=cap, length_mask=flags)
     return Invocation(
         inputs,
-        (OutputSpec((2176,), 'int32', tail.device),),
+        (OutputSpec((PLAN_WORDS,), 'int32', tail.device),),
         attrs,
         InferenceSpec(compute_dtype=str(tail.dtype).removeprefix('torch.')),
     )
@@ -110,7 +107,8 @@ OPERATOR = OperatorDefinition(
         f'If omitted, provide seqused_q or cu_seqlens_q; the per-request limit is {MAX_ROWS}. '
         f'max_seqlen_k limits complete pools per request to 0..{MAX_POOLS}, including each TND segment. '
         f'If omitted, provide seqused_k or cu_seqlens_k; the per-request limit is {MAX_POOLS}. '
-        'For six-row BSND decode with PA_BBND keys and padded queries, set every seqused_q entry to 6. '
-        'If supplied, max_seqlen_q must match the padded BSND length.'
+        'PA_BBND always requires seqused_k in complete pools. Use seqused_q for mixed or padded BSND lengths. '
+        'If supplied, max_seqlen_q must match the physical BSND query length. '
+        'The device selects the schedule from the active query lengths and pool counts.'
     ),
 )

@@ -11,15 +11,14 @@ __aicore__ inline int64_t ReadLength(GM_ADDR x, uint32_t i, uint32_t wide)
 {
     return wide ? reinterpret_cast<__gm__ int64_t*>(x)[i] : reinterpret_cast<__gm__ int32_t*>(x)[i];
 }
-// The final 96 words are reserved for the general schedule.
-__aicore__ inline void RowPlan(__gm__ uint32_t* words, uint32_t total, uint32_t group)
+__aicore__ inline void RowPlan(__gm__ uint32_t* words, uint32_t total, uint32_t group, uint32_t cores, uint32_t jobBase)
 {
     bool sync = false;
     uint32_t b = 0;
-    for (uint32_t core = 0; core < wire::CoreGroups; ++core) {
-        auto job = words + wire::JobBase + wire::JobWords * core;
+    for (uint32_t core = 0; core < cores; ++core) {
+        auto job = words + jobBase + wire::JobWords * core;
         uint32_t row = core * group, part = 0, merge = 0;
-        if (total && total <= wire::CoreGroups / 2) {
+        if (total && total <= cores / 2) {
             row = core % total;
             part = core / total;
             if (!row) b = 0;
@@ -42,7 +41,7 @@ __aicore__ inline void RowPlan(__gm__ uint32_t* words, uint32_t total, uint32_t 
         job[wire::Part] = part;
         job[wire::MergeCount] = merge;
     }
-    words[wire::RowAdvance] = wire::CoreGroups * group;
+    words[wire::RowAdvance] = cores * group;
     words[wire::NeedsMerge] = sync;
 }
 
@@ -57,35 +56,13 @@ extern "C" __global__ __aicore__ void fi_pool_key_indexer_metadata(GM_ADDR sequs
     auto words = reinterpret_cast<__gm__ uint32_t*>(plan);
     auto header = words, batches = words + wire::HeaderWords, offsets = words + wire::PrefixBase,
          tasks = words + wire::TaskBase;
-    constexpr uint32_t maxTasks = wire::MaxTasks, maxMerges = 0, minTiles = UINT32_MAX;
-    uint32_t batchCount = t.batches, cores = t.cores;
+    constexpr uint32_t maxTasks = wire::MaxTasks, maxMerges = 0;
+    const uint32_t batchCount = t.batches, cores = t.cores;
     if (AscendC::GetBlockIdx() != 0) {
         return;
     }
     uint32_t flags = t.mask & wire::FlagMask;
-    const bool prefill = batchCount == 1 && !(flags & wire::Paged);
-    if (!(flags & wire::General)) {
-        bool fallback = false;
-        if (prefill) {
-            // Only dense prefill uses 16-bit WaveJob offsets.
-            const auto rows = (flags & wire::HasQ) ? ReadLength(sequsedQ, 0, t.wide & 1) : t.rows;
-            const auto pools = (flags & wire::HasK) ? ReadLength(sequsedK, 0, t.wide & 2) : t.capacity;
-            // Equality can start in pool zero. Normalize checks the tail; Vector emits CurrentPrefix.
-            fallback = rows < wire::LaunchRows || rows > t.rows || pools < rows / wire::PoolTokens ||
-                       pools > wire::MaxLongPools;
-        } else if (flags & wire::HasQ) {
-            // Without sequsedQ the host already requires exactly six rows.
-            for (uint32_t i = 0; i < batchCount; ++i) {
-                if (ReadLength(sequsedQ, i, t.wide & 1) != wire::DecodeRows) {
-                    fallback = true;
-                    break;
-                }
-            }
-        }
-        if (fallback)
-            flags |= wire::General | (prefill ? 0 : wire::Paged) | (wire::PoolTokens << wire::PoolShift) |
-                     (wire::Slots << wire::SlotShift);
-    }
+    const bool model = !(flags & wire::General), paged = flags & wire::Paged;
     AscendC::LocalTensor<int32_t> zeros(AscendC::TPosition::VECCALC, 0, wire::PlanWords);
     AscendC::GlobalTensor<int32_t> output;
     output.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(plan));
@@ -95,15 +72,54 @@ extern "C" __global__ __aicore__ void fi_pool_key_indexer_metadata(GM_ADDR sequs
     AscendC::DataCopy(output, zeros, wire::PlanWords);
     AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(0);
     AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(0);
+    if (!cores || cores > wire::MaxCoreGroups) {
+        words[wire::Status] = pki::BadConfig;
+        return;
+    }
     // Zero denotes an unspecified capacity; an explicit zero-pool limit encodes as one.
     const uint32_t encodedLimit = (t.mask & wire::UnknownPools) ? 0 : t.capacity + 1;
+    const uint32_t rowLimit = (t.mask & wire::UnknownRows) ? 0 : t.rows;
+    uint32_t total = 0, longest = 0;
+    if (model) {
+        words[wire::Status] = pki::Building;
+        // PA needs blocks for any non-Q6 request; dense needs one full block in the batch.
+        bool blocks = false;
+        for (uint32_t i = 0; i < batchCount; ++i) {
+            const int64_t rows = (flags & wire::HasQ) ? ReadLength(sequsedQ, i, t.wide & 1) : t.rows;
+            const int64_t pools = (flags & wire::HasK) ? ReadLength(sequsedK, i, t.wide & 2) : t.capacity;
+            const int64_t tail = ReadLength(poolTailK, i, t.wide & 4);
+            if (rows <= 0 || rows > t.rows || pools < 0 || pools > t.capacity || tail < 0 || tail >= wire::PoolTokens ||
+                rows > pools * wire::PoolTokens + tail) {
+                words[wire::Version] = paged ? wire::FastVersion : wire::DenseVersionForCores(cores);
+                words[wire::Status] = pki::BadLength;
+                return;
+            }
+            auto record = batches + i * wire::BatchWords;
+            if (paged) record[wire::QueryLow] = i * wire::DecodeRows;  // v7 overwrites this with QueryBlockEnd.
+            record[wire::FastRows] = rows;
+            record[wire::FastPools] = pools;
+            record[wire::FastStart] = pools * wire::PoolTokens + tail - rows;
+            record[wire::Splits] = 1;
+            if (pools > longest) longest = pools;
+            total += rows;
+            blocks |= paged ? rows != wire::DecodeRows : rows >= wire::LaunchRows;
+        }
+        if (!paged && !blocks) {
+            flags |= wire::ModelGeneralFlags;
+        } else if (paged ? blocks : (batchCount != 1 || longest > wire::MaxLongPools)) {
+            pki::ScheduleBlocks(words, batchCount, total, cores, paged, encodedLimit, rowLimit);
+            return;
+        }
+    }
     if (flags & wire::General) {
-        words[wire::Version] = wire::GeneralVersion;
+        const uint32_t version = wire::GeneralVersionForCores(cores);
+        words[wire::Version] = version;
+        if (version == wire::WideGeneralVersion) words[wire::GeneralCores] = cores;
         words[wire::Status] = pki::BadLength;
         words[wire::Flags] = flags;
         words[wire::Batches] = batchCount;
         words[wire::Heads] = 4U << ((t.mask >> wire::HeadShift) & wire::HeadMask);
-        words[wire::RowLimit] = (t.mask & wire::UnknownRows) ? 0 : t.rows;
+        words[wire::RowLimit] = rowLimit;
         words[wire::PoolLimitPlusOne] = encodedLimit;
         uint32_t poolTokens = (flags >> wire::PoolShift) & wire::PoolMask;
         int64_t qBase = 0, kBase = 0;
@@ -111,21 +127,31 @@ extern "C" __global__ __aicore__ void fi_pool_key_indexer_metadata(GM_ADDR sequs
         bool cuQ = flags & wire::Packed, cuK = cuQ && !(flags & wire::Paged);
         if ((cuQ && ReadLength(sequsedQ, 0, t.wide & 1)) || (cuK && ReadLength(sequsedK, 0, t.wide & 2))) return;
         for (uint32_t i = 0; i < batchCount; ++i) {
-            int64_t rows = (flags & wire::HasQ) ? ReadLength(sequsedQ, i + cuQ, t.wide & 1) : t.rows;
-            int64_t pools = (flags & wire::HasK) ? ReadLength(sequsedK, i + cuK, t.wide & 2) : t.capacity;
-            int64_t tailTokens = ReadLength(poolTailK, i, t.wide & 4);
-            if (rows < 0 || pools < 0 || tailTokens < 0 || tailTokens >= poolTokens) return;
-            if (cuQ) rows -= qBase;
-            if (cuK) pools -= kBase;
-            if (rows < 0 || (!rows && !cuQ) || rows > t.rows || pools < 0 || pools > t.capacity ||
-                rows > pools * poolTokens + tailTokens)
-                return;
             auto dst = batches + wire::BatchWords * i;
+            int64_t rows, pools;
+            uint32_t start;
+            if (model) {
+                // Dense batches with no full query block reuse the validated lengths.
+                rows = dst[wire::FastRows];
+                pools = dst[wire::FastPools];
+                start = dst[wire::FastStart];
+            } else {
+                rows = (flags & wire::HasQ) ? ReadLength(sequsedQ, i + cuQ, t.wide & 1) : t.rows;
+                pools = (flags & wire::HasK) ? ReadLength(sequsedK, i + cuK, t.wide & 2) : t.capacity;
+                int64_t tailTokens = ReadLength(poolTailK, i, t.wide & 4);
+                if (rows < 0 || pools < 0 || tailTokens < 0 || tailTokens >= poolTokens) return;
+                if (cuQ) rows -= qBase;
+                if (cuK) pools -= kBase;
+                if (rows < 0 || (!rows && !cuQ) || rows > t.rows || pools < 0 || pools > t.capacity ||
+                    rows > pools * poolTokens + tailTokens)
+                    return;
+                start = pools * poolTokens + tailTokens - rows;
+            }
             dst[wire::QueryBase] = qBase;
             dst[wire::KeyBase] = kBase;
             dst[wire::Rows] = rows;
             dst[wire::Pools] = pools;
-            dst[wire::StartToken] = pools * poolTokens + tailTokens - rows;
+            dst[wire::StartToken] = start;
             longPlan |= pools > wire::LegacyMaxPools;
             // Require even the shortest active history to fill the last list.
             constexpr uint32_t listAlignment = 32 / sizeof(uint16_t), minSplitPools = 8192, maxParts = 8;
@@ -133,7 +159,7 @@ extern "C" __global__ __aicore__ void fi_pool_key_indexer_metadata(GM_ADDR sequs
             uint32_t stride = (slots - 1 + listAlignment - 1) & ~(listAlignment - 1);
             uint32_t parts = 1;
             while (!longPlan && parts < maxParts && 2 * parts * stride <= slots * poolTokens &&
-                   pools >= parts * minSplitPools && 2 * parts * batchCount * t.rows <= wire::CoreGroups &&
+                   pools >= parts * minSplitPools && 2 * parts * batchCount * t.rows <= cores &&
                    dst[wire::StartToken] / poolTokens >
                        (2 * parts - 1) * (pools / (2 * parts * wire::ShardAlignment)) * wire::ShardAlignment + slots -
                            1)
@@ -158,136 +184,95 @@ extern "C" __global__ __aicore__ void fi_pool_key_indexer_metadata(GM_ADDR sequs
         uint32_t total = cuQ ? qBase : batchCount * t.rows;
         // Unknown BSND stride: issue cyclic physical rows, never split or pair.
         bool pair = !longPlan && words[wire::Heads] <= wire::MaxPairHeads &&
-                    !(flags & (wire::HasQ | wire::Packed | wire::Paged)) && !(t.rows & 1) &&
-                    total >= 2 * wire::CoreGroups;
-        RowPlan(words, total, pair ? 2 : 1);
+                    !(flags & (wire::HasQ | wire::Packed | wire::Paged)) && !(t.rows & 1) && total >= 2 * cores;
+        RowPlan(words, total, pair ? 2 : 1, cores, wire::GeneralJobBase(version));
         words[wire::Status] = pki::Ready;
+        return;
+    }
+    // Only dense B1 waves and all-Q6 PA schedules reach this point.
+    const bool prefill = !paged;
+    const uint32_t groups = total / wire::LaunchRows;
+    const uint32_t spare = groups % cores;
+    const uint32_t start = batches[wire::FastStart];
+    const uint32_t parts = prefill ? wire::UsedWaveParts(groups, cores, spare, start) : 0;
+    const uint32_t launches = groups - (parts ? spare : 0);
+    const uint32_t perTask = prefill ? pki::PrefillPacking(launches, cores) : 0;
+    if (prefill && !perTask) {
+        pki::ScheduleBlocks(words, batchCount, total, cores, false, encodedLimit, rowLimit);
         return;
     }
     auto h = reinterpret_cast<__gm__ pki::Header*>(header);
     auto b = reinterpret_cast<__gm__ pki::Batch*>(batches);
-    h->version = wire::FastVersion;
-    h->status = pki::Building;
+    const uint32_t version = prefill ? wire::DenseVersionForCores(cores) : wire::FastVersion;
+    h->version = version;
     h->cores = cores;
     h->batches = batchCount;
     h->maxTasks = maxTasks;
     h->maxMerges = maxMerges;
-    h->qTile = prefill ? wire::PrefillTile : wire::DecodeTile;
+    h->qTile = prefill ? perTask * wire::LaunchRows : wire::DecodeTile;
     h->kTile = wire::TilePools;
     h->tasks = 0;
     h->merges = 0;
     h->partialBytes = 0;
-    uint64_t total = 0;
-    uint32_t longest = 0;
-    for (uint32_t i = 0; i < batchCount; ++i) {
-        int64_t rows = (t.mask & wire::HasQ) ? ReadLength(sequsedQ, i, t.wide & 1) : t.rows;
-        int64_t pools = (t.mask & wire::HasK) ? ReadLength(sequsedK, i, t.wide & 2) : t.capacity;
-        int64_t tail = ReadLength(poolTailK, i, t.wide & 4);
-        pki::Batch entry;
-        if (rows > t.rows || (!prefill && rows != wire::DecodeRows) || pools > t.capacity ||
-            !pki::Normalize(entry, rows, pools, tail, i * wire::DecodeRows, 0)) {
-            h->status = pki::BadLength;
-            return;
-        }
-        b[i].qOffset = entry.qOffset;
-        b[i].poolOffset = entry.poolOffset;
-        b[i].rows = entry.rows;
-        b[i].pools = entry.pools;
-        b[i].start = entry.start;
-        b[i].splits = entry.splits;
-        if (entry.pools > longest) longest = entry.pools;
-        total += entry.rows;
-    }
     h->totalRows = total;
     if (prefill) {
-        words[wire::PrefillCapacity] = encodedLimit;
-        words[wire::PrefillTag] = wire::DynamicTag;
-        words[wire::PrefillRowLimit] = (t.mask & wire::UnknownRows) ? 0 : t.rows;
+        auto fields = words + wire::DenseBase(version);
+        fields[wire::DenseCapacity] = encodedLimit;
+        fields[wire::DenseTag] = wire::DynamicTag;
+        fields[wire::DenseRowLimit] = rowLimit;
         // Distribute launches before packing them into per-core records.
-        const uint32_t start = b[0].start;
-        const uint32_t groups = total / wire::LaunchRows;
-        const uint32_t spare = groups % wire::CoreGroups;
-        // Split the shortest histories only when every shard can supply a full list.
-        const uint32_t parts = spare ? pki::Min(pki::Min(wire::MaxWaveParts, wire::CoreGroups / spare),
-                                                start / (wire::PoolTokens * wire::WaveMinPools))
-                                     : 1;
-        const bool split = groups >= wire::CoreGroups && parts >= wire::MinWaveParts;
-        const uint32_t launches = groups - (split ? spare : 0);
-        words[wire::WaveParts] = split ? parts : 0;
-        words[wire::WaveRows] = split ? spare * wire::LaunchRows : 0;
-        if (split) {
+        fields[wire::DenseWaveParts] = parts;
+        fields[wire::DenseWaveRows] = parts ? spare * wire::LaunchRows : 0;
+        if (parts) {
             auto wave = reinterpret_cast<__gm__ wire::WaveJob*>(words + wire::WaveBase);
-            pki::ScheduleWave(wave, spare, parts, start);
+            pki::ScheduleWave(wave, spare, parts, start, cores);
         }
-        // Keep the 1/2/4 packing for shorter queries, then double to 8/16 as needed.
-        uint32_t perTask = 1;
-        while (launches > perTask * wire::MaxTasks) perTask *= 2;
-        h->qTile = perTask * wire::LaunchRows;
         // When a core gets one extra launch, give it shorter histories.
         // On a nearly full wave this also reduces long-context tail latency.
-        const uint32_t extra = launches % wire::CoreGroups;
-        const bool skew = extra && (extra >= wire::CoreGroups / 2 ||
-                                    uint64_t(b[0].pools) * wire::PoolTokens < wire::SkewContextRatio * total);
-        uint32_t issued = 0;
-        for (uint32_t core = 0; core < wire::CoreGroups; ++core) {
-            offsets[core] = issued;
-            const uint32_t launchesOnCore = launches / wire::CoreGroups + (core < extra);
-            const uint32_t width = !skew ? wire::CoreGroups : (core < extra ? extra : wire::CoreGroups - extra);
-            const uint32_t shift = skew && core >= extra ? extra * (launches / wire::CoreGroups) : 0;
-            for (uint32_t j = 0; j < launchesOnCore; j += perTask) {
-                auto dst = tasks + issued++ * wire::TaskWords;
-                const uint32_t count = pki::Min(launchesOnCore - j, perTask);
-                const uint32_t first = (split ? spare : 0) + core + shift + j * width;
-                uint32_t policy = 0, end = 0;
-                for (uint32_t l = 0; l < count; ++l) {
-                    const uint32_t row = (first + l * width) * wire::LaunchRows;
-                    end = pki::History(start + row + wire::LaunchRows - 1);
-                    const uint32_t kind = end <= wire::MaxPrefillPools ? wire::Compact
-                                          : end <= wire::LongWindow    ? wire::Wide
-                                                                       : wire::Streaming;
-                    policy |= kind << (l * wire::StrategyBits);
-                }
-                dst[wire::BeginRow] = first * wire::LaunchRows;
-                dst[wire::BeginPool] = skew ? width * wire::LaunchRows : 0;
-                dst[wire::RowCount] = count * wire::LaunchRows;
-                dst[wire::EndPool] = end;
-                dst[wire::Merge] = UINT32_MAX;
-                dst[wire::Reserved] = policy;
-            }
-        }
-        offsets[wire::CoreGroups] = issued;
-        h->tasks = issued;
+        const uint32_t extra = launches % cores;
+        const bool skew = wire::SkewPrefill(extra, cores, b[0].pools, total);
+        h->tasks = pki::SchedulePrefill(offsets, tasks, cores, launches, parts ? spare : 0, perTask, start, skew);
         h->status = pki::Ready;
         return;
     }
     const bool large = batchCount == wire::LargeBatch;
-    words[wire::DecodeRowLimit] = (t.mask & wire::UnknownRows) ? 0 : t.rows;
+    words[wire::DecodeRowLimit] = rowLimit;
+    if (wire::CanBalanceDecode(batchCount, cores) && (large || batchCount == wire::DecodeBatch) &&
+        longest >= wire::DecodeShardThreshold) {
+        h->qTile = wire::DecodeRows;
+        h->tasks = pki::BalanceDecode(b, batchCount, cores);
+        words[wire::DirectDecode] = wire::BalancedDecode;
+        words[wire::FullCapacity] = encodedLimit;
+        h->status = pki::Ready;
+        return;
+    }
+    const bool fourWay = wire::CanUseFourWay(batchCount, cores);
     const bool legacy = (batchCount == wire::DecodeBatch || large) && longest <= wire::LegacyMaxPools;
-    if (!legacy) {
-        const bool fourWay = batchCount >= wire::MinShardBatch && batchCount <= wire::DecodeBatch;
-        h->cores = wire::CoreGroups;
-        h->tasks = fourWay ? wire::CoreGroups : batchCount;
+    const bool compact = batchCount == wire::DecodeBatch && cores >= wire::DecodeCores;
+    if (!legacy || (cores < wire::LegacyCoreGroups && !compact)) {
+        h->tasks = fourWay ? wire::LegacyCoreGroups : batchCount;
         h->qTile = wire::DecodeRows;
         if (fourWay) {
             words[wire::DecodeCapacity] = encodedLimit;
             pki::ScheduleFourWay(b, tasks, batchCount);
         } else {
-            // Core c owns requests c, c+32, ... . Prefixes and tasks would
-            // overwrite batch records; only the trailing capacity is stored.
+            // Core c owns requests c, c+C, ... . Direct consumers read the
+            // trailing capacity rather than fields that can alias batch records.
             words[wire::DirectDecode] = 1;
             words[wire::FullCapacity] = encodedLimit;
+            if (legacy) words[large ? wire::LargeCapacity : wire::DecodeCapacity] = encodedLimit;  // v6 compatibility
         }
         h->status = pki::Ready;
         return;
     }
     words[large ? wire::LargeCapacity : wire::DecodeCapacity] = encodedLimit;
     if (large) tasks = words + wire::LargeTasks;
-    constexpr uint32_t splitThreshold = 6144, shortPools = 4096, rawFourWayLimit = 8192;
+    constexpr uint32_t shortPools = 4096, rawFourWayLimit = 8192;
+    const bool legacyShards = cores >= wire::LegacyCoreGroups && (large || longest >= wire::DecodeShardThreshold);
     // B16: reserve one core per request, then spend the remaining cores on
     // the longest shards. A four-way list fits exactly in one output row.
-    if (large || longest > wire::RawPoolsPerRow) {
-        h->cores = wire::CoreGroups;
-        h->tasks = wire::CoreGroups;
+    if (legacyShards && (large || longest > wire::RawPoolsPerRow)) {
+        h->tasks = wire::LegacyCoreGroups;
         h->qTile = wire::DecodeRows;
         uint32_t parts[wire::LargeBatch];
         for (uint32_t i = 0; i < batchCount; ++i) parts[i] = 1;
@@ -311,7 +296,7 @@ extern "C" __global__ __aicore__ void fi_pool_key_indexer_metadata(GM_ADDR sequs
                 pending = batchCount;
             }
         }
-        for (uint32_t free = batchCount - paired; free < wire::CoreGroups; ++free) {
+        for (uint32_t free = batchCount - paired; free < wire::LegacyCoreGroups; ++free) {
             uint32_t best = batchCount, cost = 0;
             for (uint32_t i = 0; i < batchCount; ++i) {
                 const uint32_t pools = b[i].pools;
@@ -355,11 +340,10 @@ extern "C" __global__ __aicore__ void fi_pool_key_indexer_metadata(GM_ADDR sequs
         h->status = pki::Ready;
         return;
     }
-    constexpr uint32_t localParts = wire::CoreGroups / wire::DecodeBatch, borrowedParts = 2 * localParts - 1;
-    if (batchCount == wire::DecodeBatch && longest >= splitThreshold) {
+    constexpr uint32_t localParts = wire::LocalShards, borrowedParts = 2 * localParts - 1;
+    if (legacyShards) {
         // Direct core slots. A short mirror lends three slots to a raw-key job.
-        h->cores = wire::CoreGroups;
-        h->tasks = wire::CoreGroups;
+        h->tasks = wire::LegacyCoreGroups;
         h->qTile = wire::DecodeRows;
         for (uint32_t i = 0; i < batchCount; ++i) {
             uint32_t pools = b[i].pools, peer = batchCount - 1 - i;
@@ -388,6 +372,5 @@ extern "C" __global__ __aicore__ void fi_pool_key_indexer_metadata(GM_ADDR sequs
         h->status = pki::Ready;
         return;
     }
-    pki::Schedule(h, b, reinterpret_cast<__gm__ uint32_t*>(offsets), reinterpret_cast<__gm__ pki::Task*>(tasks),
-                  static_cast<__gm__ pki::Merge*>(nullptr), minTiles);
+    pki::ScheduleCompactDecode(h, b, offsets, reinterpret_cast<__gm__ pki::Task*>(tasks));
 }
