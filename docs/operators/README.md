@@ -98,6 +98,7 @@
 | [`mla_epilogue_950`](models/deepseek_v4_1/mla_epilogue_950.md) | A5 | DeepSeek V4.1 分组 attention 输出融合反 RoPE、MXFP8 量化与两级投影（CATLASS DSL） |
 | [`mla_prolog_950`](models/deepseek_v4_1/mla_prolog_950.md) | A5 | DS4.1 定制的 MXFP8 MLA 前处理，单 MIX kernel 完成 QA/KV 投影、RMSNorm、QR 动态量化、QB 投影、尾部 RoPE 与分页 KV cache 写回 |
 | [`compressor`](models/deepseek_v4_1/compressor.md) | A5 | KV 压缩器：逐通道 softmax 池化加整行 RMSNorm，含线性/环回 state cache 原地更新 |
+| [`quant_sparse_lightning_indexer`](models/deepseek_v4_1/quant_sparse_lightning_indexer.md) | A5 | DeepSeek V4.1 MXFP4 稀疏索引器，支持分页 Decode 和候选 KV 快照复用 |
 
 ### GLM
 
