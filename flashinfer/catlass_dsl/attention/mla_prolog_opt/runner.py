@@ -1,21 +1,30 @@
 """Bind dynamic MLA inputs and reuse compiled Ascend950 MIX launches.
 
-The workspace lock covers all mutable bindings, including replay. Device
+The lock serializes host-side binding changes. Queued work owns its storage. Device
 dependencies are local imports so catalog discovery works on CPU hosts.
 """
 
-from functools import wraps
+from dataclasses import dataclass
+from functools import lru_cache, wraps
 from threading import RLock
+from typing import Any
 import weakref
 
 from flashinfer import config
 
 _COMPILED = {}
-_WORK = {}
-_BOUND = {}
 _MODEL_VIEWS = {}
 _RUN_LOCK = RLock()
 _PLAN = None
+
+
+@dataclass
+class _LaunchPlan:
+    signature: tuple
+    launch: Any
+    outputs: tuple
+    layout: tuple
+    stream: Any
 
 
 def _plan_signature(options, buffers):
@@ -47,38 +56,40 @@ def _cube_count(device):
     return max(1, int(torch.npu.get_device_properties(device).cube_core_num))
 
 
-def _serialize_workspace(fn):
+def _serialize_launch(fn):
     @wraps(fn)
-    def call(*args, **kwargs):
-        with _RUN_LOCK:
-            return fn(*args, **kwargs)
+    def call(token_x, *args, **kwargs):
+        import torch
+
+        with _RUN_LOCK, torch.npu.device(token_x.device):
+            return fn(token_x, *args, **kwargs)
 
     return call
 
 
-def _ws(name, shape, dtype, device):
-    """Reuse one buffer per workspace. A shape change drops the previous buffer."""
+@lru_cache(maxsize=128)
+def _eager_params(device, values, tokens, capacity):
+    """Cache immutable parameter words. The initial blocking copy finishes before publication."""
     import torch
 
-    shape = tuple(int(v) for v in shape)
-    buf = _WORK.get(name)
-    if buf is None or tuple(buf.shape) != shape or buf.dtype != dtype or buf.device != device:
-        if buf is not None:
-            ptr = int(buf.data_ptr())
-            for key in [key for key in _BOUND if key[1] == ptr]:
-                del _BOUND[key]
-        buf = torch.empty(shape, dtype=dtype, device=device)
-        _WORK[name] = buf
-    return buf
+    params = torch.tensor((*values, 0, 0), dtype=torch.float32, device="cpu")
+    extents = params.view(torch.int32)
+    extents[6] = tokens
+    extents[7] = capacity
+    return params.to(device)
 
 
-def _cached(buf, kind, builder):
-    key = (kind, int(buf.data_ptr()), tuple(int(v) for v in buf.shape), str(buf.dtype))
-    found = _BOUND.get(key)
-    if found is None:
-        found = builder()
-        _BOUND[key] = found
-    return found
+def _graph_params(device, values, tokens, capacity):
+    """Record device writes to private graph storage, independent of the eager LRU."""
+    import torch
+
+    params = torch.empty(8, dtype=torch.float32, device=device)
+    for i, value in enumerate(values):
+        params[i : i + 1].fill_(value)
+    extents = params.view(torch.int32)
+    extents[6:7].fill_(tokens)
+    extents[7:].fill_(capacity)
+    return params
 
 
 def _static(buf, element_type=None, layout_tag=None, origin_shape=None):
@@ -107,7 +118,7 @@ def _model_view(buf, role, build):
     import torch
     import torch_npu
 
-    if not buf.is_contiguous():
+    if not buf.is_contiguous() or torch.npu.is_current_stream_capturing():
         return build(buf)
     key = (role, id(buf))
     version = None if torch.is_inference(buf) else buf._version
@@ -171,26 +182,27 @@ def _prepare_scale_a(scale):
 def _prepare_scale_b(scale_nk):
     import torch
 
-    bits = scale_nk.detach().view(torch.uint8).transpose(0, 1).contiguous()
-    if bits.shape[0] % 2:
-        bits = torch.nn.functional.pad(bits, (0, 0, 0, 1), value=127)
-    groups, cols = int(bits.shape[0]), int(bits.shape[1])
-    return bits.view(groups // 2, 2, cols).permute(0, 2, 1).contiguous().reshape(groups, cols)
+    # Interleave pairs of MX groups in a single materialization.
+    bits = scale_nk.detach().view(torch.uint8)
+    if bits.shape[1] % 2:
+        bits = torch.nn.functional.pad(bits, (0, 1), value=127)
+    cols, groups = bits.shape
+    return bits.reshape(cols, groups // 2, 2).permute(1, 0, 2).contiguous().reshape(groups, cols)
 
 
 def _scale_binding(buf, kind, prepare):
     """Reuse one interleaved scale for this tensor object.
 
     A later call can reuse the same device address with a new tensor, so the
-    key is the object plus _version, not the address.
+    key includes tensor identity, version and the stream that produced the copy.
     """
     import torch
     from catlass import tla
 
-    if torch.is_inference(buf):
+    if kind == "a" or torch.is_inference(buf) or torch.npu.is_current_stream_capturing():
         bits = prepare(buf)
         return _static(bits, tla.Float8E8M0, origin_shape=tuple(bits.shape))
-    key = (kind, id(buf))
+    key = (kind, id(buf), torch.npu.current_stream(buf.device).npu_stream)
     version = int(buf._version)
     found = _SCALE.get(key)
     if found is not None and found[0]() is buf and found[1] == version:
@@ -242,30 +254,52 @@ def _query_head_major(query, query_rope, query_layout, out=None):
     return out, torch.empty(0, dtype=torch.bfloat16, device=out.device)
 
 
+def _bind_launch(launcher, arguments, owners, *, block_num):
+    """Pack a fixed eager plan once. The queued launcher selects the current stream on each call."""
+    payload = launcher._pack(arguments)
+
+    def launch():
+        launcher._launch(launcher._name, launcher._executor.function_handle, block_num, payload, owners)
+
+    return launch
+
+
 def _launch_bound(plan, device):
     import torch
 
-    plan[1](*plan[2], block_num=plan[3])
-    torch.npu.synchronize(device)
-    outputs = plan[4]
-    kernel_query, kernel_rope, query_layout, query_head_major = plan[5]
+    stream = torch.npu.current_stream(device)
+    if stream != plan.stream:
+        # The admitted plan reuses both scratch space and outputs.
+        stream.wait_stream(plan.stream)
+        if plan.layout[3]:
+            plan.outputs[0].record_stream(stream)
+        plan.stream = stream
+    plan.launch()
+    outputs = plan.outputs
+    kernel_query, kernel_rope, query_layout, query_head_major = plan.layout
     if int(query_head_major) == 1:
         _query_head_major(kernel_query, kernel_rope, query_layout, out=outputs[0])
     return outputs
 
 
-@_serialize_workspace
 def replay_if_bound(buffers, previous_query):
     """Replay only the exact plan admitted by the caller for the same attributes."""
-    plan = _PLAN
-    if plan is None or plan[0] is None or plan[4][0] is not previous_query:
-        return None
-    if _buffers_match(plan[0][1], buffers) and buffers[9].is_contiguous():
-        return _launch_bound(plan, buffers[0].device)
-    return None
+    import torch
+
+    with _RUN_LOCK:
+        plan = _PLAN
+        if plan is None or plan.outputs[0] is not previous_query:
+            return None
+        if not _buffers_match(plan.signature[1], buffers) or not buffers[9].is_contiguous():
+            return None
+        device = buffers[0].device
+        with torch.npu.device(device):
+            if torch.npu.is_current_stream_capturing():
+                return None
+            return _launch_bound(plan, device)
 
 
-@_serialize_workspace
+@_serialize_launch
 def run(
     token_x,
     weight_dq,
@@ -294,7 +328,11 @@ def run(
     compile_only=False,
 ):
     """Compile once per device, model geometry and layout. T and cache capacity are runtime extents."""
+    import torch
+
     global _PLAN
+
+    capturing = torch.npu.is_current_stream_capturing()
     device = token_x.device
     buffers = (
         token_x,
@@ -325,19 +363,19 @@ def run(
     )
     # Only the concrete launch plan depends on the input objects and T.
     # A miss rebuilds the views and reuses the same compiled kernel.
-    plan = _PLAN
+    plan = None if capturing else _PLAN
     if (
         plan is not None
-        and plan[0] is not None
-        and plan[0][0] == options
-        and _buffers_match(plan[0][1], buffers)
+        and plan.signature[0] == options
+        and _buffers_match(plan.signature[1], buffers)
         and kv_cache.is_contiguous()
     ):
         if compile_only:
             return None
         return _launch_bound(plan, device)
 
-    import torch
+    from flashinfer.catlass_dsl._launcher import PreparedLaunch
+
     from .kernels import _CACHE, _D192, _DCP, _GENERIC, _KR, _KV, _LTP, mla_prolog_kernel
 
     tokens = int(token_x.shape[0])
@@ -365,79 +403,10 @@ def run(
         norm_scale = torch.empty(0, low_rank // 32, dtype=torch.float8_e8m0fnu, device=device)
         return query, query_rope, kv_cache, kr_cache, empty, query_norm, norm_scale
 
-    sig = _plan_signature(options, buffers)
-    _PLAN = None
-    _BOUND.clear()
+    sig = None if capturing else _plan_signature(options, buffers)
+    if not capturing:
+        _PLAN = None
     block_num = _cube_count(device)
-    family = _GENERIC
-    if (hidden, low_rank, head_dim, kv_dim) == (7168, 1536, 128, _KV):
-        family = {12: _DCP, 96: _LTP}.get(heads, _GENERIC)
-    elif head_dim == 192 and kv_dim == _KV:
-        family = _D192
-    # Split-K changes the row widths. Pass flat dynamic storage and recover the
-    # logical row views in the matching device branch.
-    split_cq = family in (_DCP, _LTP) and tokens <= 256
-    split_h_cq = family == _D192 and tokens <= 8 and hidden % 1024 == 0 and low_rank % 256 == 0
-    mm1 = _ws("mm1", (tokens * low_rank * (2 if split_cq or split_h_cq else 1),), torch.float32, device)
-    mm2 = _ws("mm2", (tokens * (_KV + _KR) * (2 if split_cq else 1),), torch.float32, device)
-    mm3 = _ws("mm3", (tokens, heads * (head_dim + _KR)), torch.bfloat16, device)
-    query_norm = torch.empty((tokens, low_rank), dtype=torch.float8_e4m3fn, device=device)
-    norm_scale = torch.empty((tokens, low_rank // 32), dtype=torch.float8_e8m0fnu, device=device)
-    # The kernel writes only the indexed slots. Untouched rows stay as the caller left them.
-    updated = kv_cache if kv_cache.is_contiguous() else kv_cache.contiguous()
-    if int(query_layout) == 1:
-        query = torch.empty((tokens, heads, _KV + _KR), dtype=torch.bfloat16, device=device)
-        query_rope = torch.empty(0, dtype=torch.bfloat16, device=device)
-        rope_out = query.view(tokens, heads * query.shape[-1])
-    else:
-        query = torch.empty((tokens, heads, kv_dim), dtype=torch.bfloat16, device=device)
-        query_rope = torch.empty((tokens, heads, _KR), dtype=torch.bfloat16, device=device)
-        rope_out = query_rope.view(tokens, heads * _KR)
-    query_flat = query.view(tokens, heads * query.shape[-1])
-    scalars = _ws("scalars", (8,), torch.float32, device)
-    params = torch.tensor(
-        [float(eps_cq), float(eps_ckv), float(qc_qr_scale), float(kc_scale), 1.0 / low_rank, 1.0 / _KV, 0, 0],
-        dtype=torch.float32,
-        device="cpu",
-    )
-    extents = params.view(torch.int32)
-    extents[6] = tokens
-    extents[7] = updated.numel() // _CACHE
-    scalars.copy_(params)
-    if cache_index.dtype == torch.int32 and cache_index.is_contiguous():
-        index32 = cache_index
-    else:
-        index32 = _ws("index32", tuple(cache_index.shape), torch.int32, device)
-        index32.copy_(cache_index)
-    cache_storage = updated.view(torch.uint8).view(-1, _CACHE)
-    # Bind a single row to give CATLASS a fixed layout and GM base pointer.
-    # Compact any strided input before slicing so all rows share that storage.
-    # Rebuild full views from the two extents in the norm parameter buffer.
-    bound = (
-        _cached(token_x, "fp8", lambda: _static_fp8(token_x.contiguous()[:1])),
-        _weight_binding(weight_dq, hidden, low_rank, weight_layout),
-        _weight_binding(weight_dkv_kr, hidden, _KV + _KR, weight_layout),
-        _weight_binding(weight_uq_qr, low_rank, heads * (head_dim + _KR), weight_layout),
-        _model_view(weight_uk, "uk", lambda t: _static(t.reshape(heads * head_dim, kv_dim))),
-        _scale_binding(scale_x, "a", _prepare_scale_a),
-        _scale_binding(scale_w_dq, "bdq", _prepare_scale_b),
-        _scale_binding(scale_w_dkv_kr, "bdkv", _prepare_scale_b),
-        _scale_binding(scale_w_uq_qr, "buq", _prepare_scale_b),
-        _model_view(gamma_cq, "gamma", _static),
-        _model_view(gamma_ckv, "gamma", _static),
-        _cached(rope_sin, "nd", lambda: _static(rope_sin.contiguous()[:1])),
-        _cached(rope_cos, "nd", lambda: _static(rope_cos.contiguous()[:1])),
-        _cached(index32, "nd", lambda: _static(index32[:1])),
-        _cached(scalars, "nd", lambda: _static(scalars)),
-        _cached(mm1, "nd", lambda: _static(mm1[:1])),
-        _cached(mm2, "nd", lambda: _static(mm2[:1])),
-        _cached(mm3, "nd", lambda: _static(mm3[:1])),
-        _cached(query_flat, "nd", lambda: _static(query_flat[:1])),
-        _cached(rope_out, "nd", lambda: _static(rope_out[:1])),
-        _cached(query_norm, "fp8", lambda: _static_fp8(query_norm[:1])),
-        _cached(norm_scale, "e8", lambda: _bind_scale_inplace(norm_scale[:1])),
-        _cached(cache_storage, "cache", lambda: _static(cache_storage[:1])),
-    )
     launch_key = (
         device,
         block_num,
@@ -455,6 +424,66 @@ def run(
         rope_cos.dtype,
     )
     artifact = _COMPILED.get(launch_key)
+    if capturing and artifact is None:
+        raise RuntimeError("Warm up mla_prolog_opt with these model dimensions and layouts before capture")
+    family = _GENERIC
+    if (hidden, low_rank, head_dim, kv_dim) == (7168, 1536, 128, _KV):
+        family = {12: _DCP, 96: _LTP}.get(heads, _GENERIC)
+    elif head_dim == 192 and kv_dim == _KV:
+        family = _D192
+    # Split-K changes the row widths. Pass flat dynamic storage and recover the
+    # logical row views in the matching device branch.
+    split_cq = family in (_DCP, _LTP) and tokens <= 256
+    split_h_cq = family == _D192 and tokens <= 8 and hidden % 1024 == 0 and low_rank % 256 == 0
+    mm1 = torch.empty((tokens * low_rank * (2 if split_cq or split_h_cq else 1),), dtype=torch.float32, device=device)
+    mm2 = torch.empty((tokens * (_KV + _KR) * (2 if split_cq else 1),), dtype=torch.float32, device=device)
+    mm3 = torch.empty((tokens, heads * (head_dim + _KR)), dtype=torch.bfloat16, device=device)
+    query_norm = torch.empty((tokens, low_rank), dtype=torch.float8_e4m3fn, device=device)
+    norm_scale = torch.empty((tokens, low_rank // 32), dtype=torch.float8_e8m0fnu, device=device)
+    # The kernel writes only the indexed slots. Untouched rows stay as the caller left them.
+    updated = kv_cache if kv_cache.is_contiguous() else kv_cache.contiguous()
+    if int(query_layout) == 1:
+        query = torch.empty((tokens, heads, _KV + _KR), dtype=torch.bfloat16, device=device)
+        query_rope = torch.empty(0, dtype=torch.bfloat16, device=device)
+        rope_out = query.view(tokens, heads * query.shape[-1])
+    else:
+        query = torch.empty((tokens, heads, kv_dim), dtype=torch.bfloat16, device=device)
+        query_rope = torch.empty((tokens, heads, _KR), dtype=torch.bfloat16, device=device)
+        rope_out = query_rope.view(tokens, heads * _KR)
+    query_flat = query.view(tokens, heads * query.shape[-1])
+    values = (*options[3:], 1.0 / low_rank, 1.0 / _KV)
+    params = _graph_params if capturing else _eager_params
+    scalars = params(device, values, tokens, updated.numel() // _CACHE)
+    index32 = cache_index.to(torch.int32).contiguous()
+    cache_storage = updated.view(torch.uint8).view(-1, _CACHE)
+    # Bind a single row to give CATLASS a fixed layout and GM base pointer.
+    # Compact any strided input before slicing so all rows share that storage.
+    # Rebuild full views from the two extents in the norm parameter buffer.
+    bound = (
+        _static_fp8(token_x.contiguous()[:1]),
+        _weight_binding(weight_dq, hidden, low_rank, weight_layout),
+        _weight_binding(weight_dkv_kr, hidden, _KV + _KR, weight_layout),
+        _weight_binding(weight_uq_qr, low_rank, heads * (head_dim + _KR), weight_layout),
+        _model_view(weight_uk, "uk", lambda t: _static(t.reshape(heads * head_dim, kv_dim))),
+        _scale_binding(scale_x, "a", _prepare_scale_a),
+        _scale_binding(scale_w_dq, "bdq", _prepare_scale_b),
+        _scale_binding(scale_w_dkv_kr, "bdkv", _prepare_scale_b),
+        _scale_binding(scale_w_uq_qr, "buq", _prepare_scale_b),
+        _model_view(gamma_cq, "gamma", _static),
+        _model_view(gamma_ckv, "gamma", _static),
+        _static(rope_sin.contiguous()[:1]),
+        _static(rope_cos.contiguous()[:1]),
+        _static(index32[:1]),
+        _static(scalars),
+        _static(mm1[:1]),
+        _static(mm2[:1]),
+        _static(mm3[:1]),
+        _static(query_flat[:1]),
+        _static(rope_out[:1]),
+        _static_fp8(query_norm[:1]),
+        _bind_scale_inplace(norm_scale[:1]),
+        _static(cache_storage[:1]),
+    )
     if artifact is None:
         from catlass import tla
 
@@ -470,19 +499,29 @@ def run(
             bool(weight_layout),
             options="--npu-arch 3510",
         )
-        _COMPILED[launch_key] = artifact
+        artifact = _COMPILED[launch_key] = PreparedLaunch(artifact)
     if compile_only:
         return None
-    artifact(*bound, block_num=block_num)
-    torch.npu.synchronize(device)
+    # Keep the actual materialized tensors alive in the TorchNPU queue. The
+    # zero-copy DLPack alias of a logical NZ matrix has external storage.
+    owners = tuple(arg._dlpack_source for arg in bound)
+    if weight_layout:
+        owners += tuple(w.detach() for w in (weight_dq, weight_dkv_kr, weight_uq_qr) if w.ndim == 2)
+    if sig is not None and updated is kv_cache:
+        replay = _bind_launch(artifact, bound, owners, block_num=block_num)
+        replay()
+    else:
+        replay = None
+        artifact(bound, owners, block_num=block_num)
     if updated is not kv_cache:
         kv_cache.view(torch.uint8).copy_(updated.view(torch.uint8))
-        torch.npu.synchronize(device)
     kernel_query, kernel_rope = query, query_rope
     if int(query_head_major) == 1:
         query, query_rope = _query_head_major(kernel_query, kernel_rope, query_layout)
     outputs = (query, query_rope, kv_cache, kr_cache, empty, query_norm, norm_scale)
-    _PLAN = (sig, artifact, bound, block_num, outputs, (kernel_query, kernel_rope, query_layout, query_head_major))
+    if replay is not None:
+        layout = (kernel_query, kernel_rope, query_layout, query_head_major)
+        _PLAN = _LaunchPlan(sig, replay, outputs, layout, torch.npu.current_stream(device))
     return outputs
 
 

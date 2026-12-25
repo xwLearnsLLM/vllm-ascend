@@ -95,6 +95,28 @@ assert kv is args["kv_cache"]
 
 `compile_only=True` 要求 `T>0`，返回 `None`，不启动 MLA 内核，不更新缓存。固定设备、核数、模型维度、数据类型及两种布局后，同一进程内切换 token 数或缓存页数可[复用编译产物](../../../flashinfer/catlass_dsl/attention/mla_prolog_opt/README.md#动态-token-数)。
 
+## 异步执行与 NPUGraph
+
+算子在调用方的当前 NPU 流上提交内核、非连续 KV 的写回和可选的头优先变换。同一流可直接消费返回的 Query 和 KV。调用方跨流生产输入或消费输出时，请用事件或 `wait_stream` 建立依赖，读取 Host 结果或计时时再等待完成。连续调用可能复用同一输出，需要保留时请在下次调用前复制。
+
+Eager 按设备、归一化参数、T 和缓存容量复用只读参数。新规格首次准备时有一次 Host 到设备的拷贝。权重 Scale 的重排结果可按张量对象、版本和流复用。推理张量没有版本计数，仍会读取本次值。建议传入连续的 INT32 槽号，减少 INT64 转换。
+
+使用 `torch.npu.NPUGraph` 前，在同一设备上预热相同模型规格及布局，确保完成 JIT 和启动器加载。捕获期间使用图内临时空间并记录设备参数的初始化，绕开 Eager 的启动计划。回放时保留外部张量及其存储，固定地址、形状、步长、类型和标量参数，通过原地写入更新输入内容和槽号。更换 T、缓存容量或地址后需要重新捕获。以下示例沿用上文的 `args`，预热会写入 KV 缓存。
+
+```python
+mla_prolog_opt(**args, backend="catlass_dsl")
+torch.npu.synchronize()
+graph = torch.npu.NPUGraph()
+with torch.npu.graph(graph):
+    captured = mla_prolog_opt(**args, backend="catlass_dsl")
+
+# 下次调用前将新数据原地写入 args 中的张量。
+graph.replay()
+query = captured[0]
+```
+
+[图回放测试](../../../tests/operators/test_mla_prolog_opt_graph.py)在 Ascend 950 上使用 TorchNPU NPUGraph 和 `TASK_QUEUE_ENABLE=1`，覆盖 H6144、NZ 权重、T 为 4、8、16 的分离和合并输出。测试还检查多图交错回放、动态输入、跨流重绑和非连续 KV 写回。图中其他算子、集合通信及模型调度由接入方另行验证。
+
 ## 实现
 
 | kernel ID | 后端 | 编译方式 |
