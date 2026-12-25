@@ -24,8 +24,7 @@ on a separate stream for the next decode step. Both devices use the Core-owned
 as arguments: the hot budget is the number of leading non-null
 ``hot_block_table`` entries times ``kv_block_size``, an offloaded block is a null
 ``resident_block_table`` entry, and both tables share Core's null marker. The
-plan shows LIM at most 255 hot columns per request, the
-budget range the kernel takes (see plan_for_batch). PrepareSlots inverts
+default plan supports 32768 hot slots per request. PreparePlan inverts
 Core's physical host tags into temporary int16 slots and lists empty slots
 for LIH. FE commits only the tags. Both INT8 and FP8 demand paths pass a
 zero first-fill flag to the shared Copy-SFA interface. The valid row count bounds

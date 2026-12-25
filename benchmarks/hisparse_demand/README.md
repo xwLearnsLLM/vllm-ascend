@@ -1,13 +1,13 @@
 # A3 and A5 HiSparse demand-fill experiment
 
-Use this branch on Ascend 910C with INT8 or Ascend 950 with FP8, 128-token pages, TopK 2048 and one to four query rows per request.
+Use this branch on Ascend 910C with INT8 or Ascend 950 with FP8, 128-token pages, TopK 2048 and one to fourteen query rows per request.
 The existing fused switch selects the three demand operators on either device. The unfused route keeps its original operators.
 
 ```bash
 --additional-config '{"enable_hisparse_fused": true, "hisparse_empty_slots": 1536}'
 ```
 
-The target is per request and index group. It defaults to 1536 and accepts integers from 0 through 32640.
+The target is per request and index group. It defaults to 1536 and accepts integers from 0 through 32768.
 The effective target is capped at the active hot capacity. A target of zero disables proactive eviction.
 A higher target leaves less space for cached hits.
 
@@ -23,7 +23,7 @@ A higher target leaves less space for cached hits.
   Preparation enumerates free IDs each time. No free list or per-token inverse survives a step.
 - The temporary int16 map uses `-2` for a Miss, `-1` for resident and nonnegative values for hot slots.
   One six-column int32 row stores the state row, hot capacity, empty count, query count, sequence length and offloaded token count.
-- LIH looks up the final 2048 IDs per query, keeps hits in their original order, sorts the Miss prefix by token ID and merges it across queries.
+- LIH looks up the final 2048 IDs per query, sorts the Miss prefix by token ID and merges it across queries.
   The union consumes the empty IDs in order. Only overflow builds a temporary bitmap to exclude all current hits and already assigned slots.
   Remaining slots are chosen in slot order without scoring. Cold starts use the same path with all slots empty.
 - FE commits copied tags, then invalidates enough low-scoring tags to restore the target.
@@ -33,15 +33,15 @@ A higher target leaves less space for cached hits.
   When the entire offloaded region fits, FE keeps every valid tag.
   FE never writes KV data or the active Copy-SFA plan.
 - A3 runs the INT8 indexer with FP16 scales, keeping full token IDs. Each AIV gathers the selected slots from 64K-token tiles.
-  It compacts hit and Miss rows with vector masks and sorts only the Miss prefix. Each request merges up to four sorted prefixes.
+  It compacts hit and Miss rows with vector masks and sorts only the Miss prefix. Each request merges up to fourteen Miss prefixes.
 - The main stream runs LIH and Copy-SFA. FE starts after LIH. The next group's preparation can reuse the token-to-slot scratch after the previous selector has consumed it.
   The next LIH must wait for both its plan and the previous FE before reusing the shared score buffer.
-  FE reuses its own group's empty ID buffer as scratch.
+  FE reuses the empty ID buffer when its pitch matches the tag pitch. Otherwise it uses separate scratch.
 
 ## Check both devices
 
 The public operators, tensor shapes, eviction policy and tests are identical on both devices.
-The indexer accepts **1 to 64 local query heads** per TP rank, head dimension 128 and one to four queries per request (MTP0–3, including mixed batches).
+The indexer accepts **1 to 64 local query heads** per TP rank, head dimension 128 and one to fourteen queries per request (MTP0–13, including mixed batches).
 These are indexer heads. Copy-SFA has its own attention head constraints.
 A3 takes INT8 queries and keys with FP16 scales. A5 takes FP8 E4M3FN with FP32 scales.
 Both use BF16 weights. H32 and H64 read inputs directly. For other widths the operator packs each query, weight and scale row to H32 or H64 with zero suffixes before scoring.

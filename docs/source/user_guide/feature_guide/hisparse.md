@@ -120,14 +120,27 @@ configuration. On Ascend 950, use FP8 for both caches.
 --additional-config '{"enable_hisparse_fused":true}'
 ```
 
-- A3 and Ascend 950 prepare block tables and fill flags for the next index
-  group on AICPU during pure decode. Mixed batches, piecewise graphs and
-  microbatches use the Torch planner. All layers in the group share one
-  selection and refill plan. Unsupported fused decode layouts raise an error.
-- QLIH selects TopK tokens and identifies misses on AI Core. FE updates
-  slot mappings and selects eviction candidates on AICPU while Copy-SFA
-  refills the cache and computes attention. Use zero to three speculative
-  tokens and a multiple of 32 hot slots per request.
+Choose a path in `--additional-config` before initializing the worker.
+
+| Path | Configuration | Operators |
+| --- | --- | --- |
+| Native (default) | `{"enable_hisparse_fused":false}` | Existing resolver |
+| Demand fill (default when fused) | `{"enable_hisparse_fused":true}` | `hisparse_prepare_plan`, `hisparse_fused_quant_lightning_indexer_hit`, `hisparse_find_evict` |
+| V1 comparison | `{"enable_hisparse_fused":true,"hisparse_fused_version":"v1"}` | The three operator names above with the `_v1` suffix |
+
+- Demand fill accepts 1–64 local indexer heads and 1–14 query rows per
+  request (MTP0–13). It supports up to 32768 hot slots. V1 retains MTP0–3,
+  32 or 64 heads and up to 32640 hot slots in multiples of 32.
+- PreparePlan reads the physical Host tags and enumerates empty slots.
+  LIH generates a shared copy plan. FindEvict runs on a separate stream,
+  commits updated tags and frees slots for the next step. Set
+  `hisparse_empty_slots` to 0–32768 (default 1536). Zero disables proactive
+  eviction while keeping demand fill enabled.
+- The main KV block size comes from the bound cache. PreparePlan and
+  FindEvict accept powers of two from 1 to 4096. The indexer page size
+  remains 128. Use 128 for the standard Core layout described above.
+  `hisparse_resident_hot_block_null_value` defaults to 0 and must match
+  the resident and hot tables supplied by Core. Host page 0 stays reserved.
 - Both caches must use INT8 on A3 or FP8 on Ascend 950. Unsupported devices,
   incompatible cache dtypes and missing native operators fail at startup.
   Fused decode never falls back to HisparseResolveResidency.
@@ -156,8 +169,8 @@ attention. When at least eight cores are free and the batch needs at most
 1,024 steady rows in total, idle vector lanes handle the transfers.
 
 Check a complete pure decode step on GLM-5.2 with MTP3. With fused decode
-and the AICPU planner active, expect 22 calls each to `HisparsePreparePlanV1`,
-`HisparseFusedQuantLightningIndexerHitV1` and `HisparseFindEvictV1`, plus
+and the AICPU planner active, expect 22 calls each to `HisparsePreparePlan`,
+`HisparseFusedQuantLightningIndexerHit` and `HisparseFindEvict`, plus
 81 calls to `HisparseFusedScatterCopyQuantSparseFlashAttention`. A fused step should have no `HisparseResolveResidency`
 calls. Check for positive refill counts to confirm that Host offload
 occurred. Resident-only requests can use the same operators.
