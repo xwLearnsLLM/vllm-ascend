@@ -1,6 +1,6 @@
 """Fused four-way residual mix, mix-coefficient update and RMSNorm projection.
 
-The computation is the mHC layer of DeepSeek-V4, with nine inputs and seven outputs:
+The computation is the mHC layer of DeepSeek-V4, with nine inputs and seven default outputs:
 
   new_residual[t,i,d] = BF16(post_mix[t,i] * x[t,d] + sum_j comb_res_mix[t,j,i] * residual[t,j,d])
   logits = RMSNorm(new_residual[t,:].flatten()) @ fn.T * mix_scales + mix_bases
@@ -25,12 +25,15 @@ The constants of the layer are attributes. ``rmsnorm_scale`` defaults to 1, the 
 called with before the attribute existed; the other defaults are the values of the test of DeepGEMM-Ascend
 for this kernel. The callers pass the values of the model.
 
-The operator package stores the scale factors row-major only, because a second layout would double the
+The seven-output operator package stores the scale factors row-major only, because a second layout would double the
 kernels it has to compile within the time limit of its build. It also always stores ``y`` as BF16 and as
 FP8. The column-major layout, skipping the final store of ``y`` (``y_bf16=False``, for the callers that use
 the FP8 output only) and skipping the FP8 output with its scale factors (``y_fp8=False``, for the callers
 that use ``y`` only) are compiled for the shape at run time; asking for any of them together with the
 package raises a ``ValueError``. With ``y_fp8=False`` the returned ``y_fp8`` and ``y_sf`` are not written.
+
+MXFP4 uses shape JIT or the separate FP4 images in the AOT package. Set ``y_fp4=True`` to append the E2M1 bytes and independent scales to the seven
+outputs. The BF16 and FP8 stores can both be disabled in this mode.
 
 The kernel is compiled at run time for the shape of a call by default. The operator package,
 compiled ahead of time for a fixed set of hidden sizes, is used when FLASHINFER_NPU_JIT_DISABLE=1
@@ -172,8 +175,8 @@ def infer(arguments, layouts):
         raise ValueError("y_bf16 must be True or False")
     if arguments["y_fp8"] is not True and arguments["y_fp8"] is not False:
         raise ValueError("y_fp8 must be True or False")
-    if arguments["y_bf16"] is False and arguments["y_fp8"] is False:
-        raise ValueError("y_bf16 and y_fp8 cannot both be False: the kernel has to store y in one of the two")
+    if not arguments.get("y_fp4", False) and arguments["y_bf16"] is False and arguments["y_fp8"] is False:
+        raise ValueError("y_bf16 and y_fp8 cannot both be False when y_fp4 is disabled")
     outputs = (
         OutputSpec((t, STREAMS, h), "bfloat16", x.device),
         OutputSpec((t, STREAMS, 1), "float32", x.device),
@@ -262,7 +265,11 @@ TORCH_SCHEMA = "(%s, %s, *, str? backend=None, str? kernel_id=None) -> (%s)" % (
     ", ".join(_TORCH_ATTRIBUTES),
     ", ".join(["Tensor"] * len(_TORCH_OUTPUTS)),
 )
-TORCH_SCHEMA_OUT = "(%s, %s, %s, *, str? backend=None, str? kernel_id=None) -> ()" % (
+_FP4_OUT_NAMES = ("y_fp4_out", "y_fp4_sf")
+TORCH_SCHEMA_OUT = (
+    "(%s, %s, %s, Tensor(h!)? y_fp4_out=None, Tensor(i!)? y_fp4_sf=None, "
+    '*, str y_fp4_sf_layout="row", str? backend=None, str? kernel_id=None) -> ()'
+) % (
     ", ".join(_TORCH_INPUTS),
     ", ".join(_TORCH_OUTPUTS),
     ", ".join(_TORCH_ATTRIBUTES),
@@ -295,11 +302,107 @@ def _shape_jit(inputs, attributes, outputs):
         return None
 
 
+def _fp4_storage(x, layout):
+    tokens, hidden = x.shape
+    return (tokens, hidden // 2), sf_storage_shape(tokens, hidden, layout)
+
+
+def _check_fp4_overlap(inputs, outputs):
+    """All tensors are contiguous on one device. Only input/input aliasing is legal."""
+    spans = []
+    for i, tensor in enumerate(inputs + outputs):
+        start = tensor.data_ptr()
+        spans.append((start, start + tensor.nbytes, i >= len(inputs)))
+    # A long input can contain other inputs. Track the furthest end, not just
+    # the previous interval. Check fresh addresses on every call, including cache hits.
+    end = output_end = 0
+    for start, stop, is_output in sorted(spans):
+        if start < output_end or (is_output and start < end):
+            raise ValueError("output tensors must not overlap other arguments")
+        end = max(end, stop)
+        if is_output:
+            output_end = stop
+
+
+def _fp4_metadata(arguments):
+    """Validate nine outputs together. The JIT and package runners check physical ND at launch."""
+    import torch
+
+    invocation = infer(arguments, None)
+    device = arguments["x"].device
+    if any(t.device != device or not t.is_contiguous() for t in invocation.inputs):
+        raise ValueError("mega_mhc requires contiguous ND tensors on the same device")
+    out = arguments["out"]
+    if out is None:
+        return invocation, None
+    if not isinstance(out, (tuple, list)) or len(out) != 9:
+        raise ValueError("out must supply nine tensors when y_fp4=True")
+    outputs = tuple(out)
+    for value, spec in zip(outputs, _fp4_specs(arguments, invocation)):
+        if (
+            not isinstance(value, torch.Tensor)
+            or value.shape != spec.shape
+            or value.dtype != getattr(torch, spec.dtype)
+            or value.device != device
+            or not value.is_contiguous()
+        ):
+            raise ValueError("invalid MegaMHC FP4 output or scale storage")
+    _check_fp4_overlap(invocation.inputs, outputs)
+    return invocation, outputs
+
+
+def _fp4_specs(arguments, invocation):
+    x = arguments["x"]
+    packed, scales = _fp4_storage(x, arguments["y_fp4_sf_layout"])
+    return invocation.outputs + (OutputSpec(packed, "int8", x.device), OutputSpec(scales, "int16", x.device))
+
+
+def _fp4_package(runtime, arguments, invocation, outputs):
+    """Resolve the existing package via its seven-output signature, then use its direct entry."""
+    import torch
+
+    from flashinfer.runtime import current_hardware
+    from flashinfer.runtime.runner import resolve_operator_runner, selection_options
+
+    x = arguments["x"]
+    if x.device.type != torch._C._get_privateuse1_backend_name():
+        raise ValueError("the FP4 package requires NPU tensors")
+    if arguments["sinkhorn_iters"] > 0xFFFFFFFF:
+        raise ValueError("sinkhorn_iters exceeds uint32")
+
+    # The native image always produces row-major FP8 scales. Padded columns
+    # are materialized by the runner after launch. Dispatch on its true ABI.
+    def request():
+        return runtime.signature(OP, dict(arguments, out=None, y_sf_layout="row"))[0]
+
+    # Resolve lazily through the framework. Its cache tracks input metadata,
+    # hardware and registry policy. Output buffers and launch pointers stay local.
+    options = selection_options(invocation.attributes.items())
+    _, runner = resolve_operator_runner(
+        OP,
+        invocation.inputs,
+        {},
+        request,
+        hardware=current_hardware(),
+        facts=("fp4", options) if options is not None else None,
+        backend=arguments["backend"],
+        kernel_id=arguments["kernel_id"],
+    )
+    if outputs is None:
+        # All nine buffers have rank two or three. The runner verifies ND before launch.
+        outputs = tuple(
+            torch.empty(spec.shape, device=x.device, dtype=getattr(torch, spec.dtype))
+            for spec in _fp4_specs(arguments, invocation)
+        )
+    runner(*invocation.inputs, *outputs, fp4_layout=arguments["y_fp4_sf_layout"], **invocation.attributes)
+    return outputs
+
+
 def _execute(arguments):
     """Run the kernel compiled at run time; use the operator package through the framework otherwise.
 
     The package is used when FLASHINFER_NPU_JIT_DISABLE=1 is set, when a backend or a kernel is asked
-    for, or when the tool chain of the run-time compiler is missing. The package has the row-major
+    for, or when the tool chain of the run-time compiler is missing. The seven-output entry has the row-major
     scale factors only and always stores ``y`` as BF16 and as FP8; the column-major layout, ``y_bf16=False``
     and ``y_fp8=False`` are refused when the package is asked for explicitly.
     """
@@ -307,8 +410,14 @@ def _execute(arguments):
     from flashinfer.operators import runtime
 
     package_forced = arguments["backend"] is not None or arguments["kernel_id"] is not None or config.jit_disabled()
-    if package_forced and (
-        arguments["y_sf_layout"] == "col" or arguments["y_bf16"] is False or arguments["y_fp8"] is False
+    fp4 = arguments.get("y_fp4", False)
+    fp4_layout = arguments.get("y_fp4_sf_layout", "row")
+    if fp4_layout not in SF_LAYOUTS:
+        raise ValueError("y_fp4_sf_layout must be 'row' or 'col'")
+    if (
+        not fp4
+        and package_forced
+        and (arguments["y_sf_layout"] == "col" or arguments["y_bf16"] is False or arguments["y_fp8"] is False)
     ):
         raise ValueError(
             "the operator package stores the scale factors row-major only and always stores y as BF16 "
@@ -316,15 +425,18 @@ def _execute(arguments):
             "run time, which is off "
             "(FLASHINFER_NPU_JIT_DISABLE, backend or kernel_id)"
         )
-    if not package_forced:
+    if fp4 or not package_forced:
         OPERATOR.validate_values(arguments)
-        tensors, invocation = runtime.metadata(OP, arguments, check_layouts=True)
-        outputs = tuple(tensors[len(invocation.inputs) :]) if arguments["out"] is not None else None
-        result = _shape_jit(
-            invocation.inputs,
-            {name: arguments[name] for name in PUBLIC_ATTRIBUTE_NAMES},
-            outputs,
-        )
+        if fp4:
+            invocation, outputs = _fp4_metadata(arguments)
+        else:
+            tensors, invocation = runtime.metadata(OP, arguments, check_layouts=True)
+            outputs = tensors[len(invocation.inputs) :] if arguments["out"] is not None else None
+        attributes = {name: arguments[name] for name in PUBLIC_ATTRIBUTE_NAMES}
+        attributes.update(y_fp4=fp4, y_fp4_sf_layout=fp4_layout)
+        result = None if package_forced else _shape_jit(invocation.inputs, attributes, outputs)
+        if result is None and fp4:
+            result = _fp4_package(runtime, arguments, invocation, outputs)
         if result is not None:
             return _sf_view_of(tuple(result), arguments)
     return runtime.execute(OP, arguments)
@@ -332,10 +444,13 @@ def _execute(arguments):
 
 def _sf_view_of(outputs, arguments):
     """The column-major scale factors are returned as the strided view of their storage."""
-    if arguments["y_sf_layout"] != "col":
-        return outputs
     tokens, hidden = arguments["x"].shape
-    return tuple(outputs[:-1]) + (sf_view(tokens, hidden, outputs[-1]),)
+    result = list(outputs)
+    if arguments["y_sf_layout"] == "col":
+        result[6] = sf_view(tokens, hidden, result[6])
+    if arguments.get("y_fp4") and arguments["y_fp4_sf_layout"] == "col":
+        result[8] = sf_view(tokens, hidden, result[8])
+    return tuple(result)
 
 
 def _register_torch_entries():
@@ -372,6 +487,8 @@ def mega_mhc(
     y_sf_layout="row",
     y_bf16=True,
     y_fp8=True,
+    y_fp4=False,
+    y_fp4_sf_layout="row",
     out=None,
     backend=None,
     kernel_id=None,
@@ -383,8 +500,10 @@ def mega_mhc(
     With ``y_bf16=False`` the kernel skips its final store of ``y``; the other six outputs are the same.
     ``y`` is still the buffer in which the main loop passes the mixed new residual to the final
     normalization, so it does not hold the output afterwards. With ``y_fp8=False`` the kernel skips the
-    quantization: the first five outputs are the same, and the returned ``y_fp8`` and ``y_sf`` are not
-    written. The two cannot both be ``False``. ``out`` may give the seven output tensors to
+    FP8 quantization: the first five outputs are the same, and the returned ``y_fp8`` and ``y_sf`` are not
+    written. With ``y_fp4=True`` the JIT appends packed E2M1 bytes [T, H/2] and independent
+    int16 scales [T, H/64] in ``y_fp4_sf_layout``. At least one format must be enabled.
+    ``out`` may give the seven or nine contiguous storage tensors to
     write instead; ``backend`` and ``kernel_id`` select an implementation of the operator package and
     bypass the kernel compiled at run time.
     """
@@ -415,6 +534,10 @@ def mega_mhc(
         )
     )
     arguments.update(out=out, backend=backend, kernel_id=kernel_id)
+    if type(y_fp4) is not bool or y_fp4_sf_layout not in SF_LAYOUTS:
+        raise ValueError("y_fp4 must be bool and y_fp4_sf_layout must be 'row' or 'col'")
+    if y_fp4:
+        arguments.update(y_fp4=True, y_fp4_sf_layout=y_fp4_sf_layout)
     import torch
 
     if torch.compiler.is_compiling():
@@ -423,6 +546,35 @@ def mega_mhc(
         # fake tensors of a compiled graph; when the graph runs, it takes the same path as this function.
         _register_torch_entries()
         values = [arguments[name] for name in PUBLIC_INPUT_NAMES + PUBLIC_ATTRIBUTE_NAMES]
+        if y_fp4:
+            # A fixed-arity Torch out schema keeps the original functional entry intact.
+            if out is None:
+                t, h = x.shape
+                packed, scales = _fp4_storage(x, y_fp4_sf_layout)
+                out = (
+                    torch.empty_like(residual),
+                    torch.empty_like(post_mix),
+                    torch.empty_like(comb_res_mix),
+                    torch.empty_like(x),
+                    torch.empty_like(previous_mix),
+                    torch.empty_like(x, dtype=torch.float8_e4m3fn),
+                    torch.empty(sf_storage_shape(t, h, y_sf_layout), device=x.device, dtype=torch.int16),
+                    torch.empty(packed, device=x.device, dtype=torch.int8),
+                    torch.empty(scales, device=x.device, dtype=torch.int16),
+                )
+            if len(out) != 9:
+                raise ValueError("out must supply nine tensors when y_fp4=True")
+            torch.ops.flashinfer.mega_mhc_out(
+                *values[: len(PUBLIC_INPUT_NAMES)],
+                *out[:7],
+                *values[len(PUBLIC_INPUT_NAMES) :],
+                y_fp4_out=out[7],
+                y_fp4_sf=out[8],
+                y_fp4_sf_layout=y_fp4_sf_layout,
+                backend=backend,
+                kernel_id=kernel_id,
+            )
+            return _sf_view_of(out, arguments)
         if out is None:
             return torch.ops.flashinfer.mega_mhc(*values, backend=backend, kernel_id=kernel_id)
         torch.ops.flashinfer.mega_mhc_out(
@@ -457,8 +609,16 @@ def torch_declarations():
         return _execute(arguments_of(False, *args, **kwargs))
 
     def device_out(*args, **kwargs):
+        # Torch custom_op requires tensor arguments before the keyword-only separator.
+        # The dispatcher normalizes non-default tensor arguments to positional values.
+        start = len(PUBLIC_INPUT_NAMES) + len(_TORCH_OUT_NAMES) + len(PUBLIC_ATTRIBUTE_NAMES)
+        fp4 = tuple(args[start:]) + tuple(kwargs.pop(name, None) for name in _FP4_OUT_NAMES[len(args[start:]) :])
+        args = args[:start]
+        layout = kwargs.pop("y_fp4_sf_layout", "row")
         arguments = arguments_of(True, *args, **kwargs)
         arguments["out"] = tuple(arguments.pop(name) for name in _TORCH_OUT_NAMES)
+        if any(value is not None for value in fp4):
+            arguments.update(y_fp4=True, y_fp4_sf_layout=layout, out=arguments["out"] + fp4)
         _execute(arguments)
 
     def meta(*args, **kwargs):
@@ -473,7 +633,7 @@ def torch_declarations():
             TORCH_SCHEMA_OUT,
             device_out,
             lambda *a, **k: None,
-            _TORCH_OUT_NAMES,
+            _TORCH_OUT_NAMES + _FP4_OUT_NAMES,
         ),
     )
 
@@ -509,7 +669,7 @@ OPERATOR = OperatorDefinition(
     description=(
         "Mix four residual streams, update the pre/post/combination mix "
         "coefficients (sigmoid + 4x4 Sinkhorn) and normalize the result with a "
-        "24x4H FP32 projection; y is also quantized to FP8 with UE8M0 scale factors. "
+        "24x4H FP32 projection. JIT supports simultaneous MXFP8 and MXFP4 outputs. "
         "The hidden size is a multiple of 512 from 2048 to 7168."
     ),
 )

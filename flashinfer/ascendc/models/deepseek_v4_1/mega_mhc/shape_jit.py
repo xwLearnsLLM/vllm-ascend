@@ -214,13 +214,15 @@ ATTRIBUTES = (
     "y_sf_layout",
     "y_bf16",
     "y_fp8",
+    "y_fp4",
+    "y_fp4_sf_layout",
 )
 
 
 def launch(inputs, attributes, outputs=None):
     """Launch the kernel of this shape on the current stream; the outputs are allocated unless given.
 
-    ``inputs`` are the nine input tensors of the operator and ``attributes`` its ten attributes by the
+    ``inputs`` are the nine input tensors of the operator and ``attributes`` its attributes by the
     names of the public interface. ``ShapeJitUnavailable`` is raised when the tool chain is missing.
     """
     import torch

@@ -15,6 +15,11 @@ Only the headers that the mHC kernel includes are kept:
 | `mega_mhc_plan.hpp` | the host plan: core geometry and block sizes for a token count; `tools/gen_mega_mhc_deep_gemm_variants.cpp` reads it to generate the variant table of the operator |
 | `ascend.hpp`, `ascend/*.hpp`, `common.hpp` | device primitives and shared definitions |
 
+The optional JIT MXFP4 E2M1 quantization and packing follow
+[DeepGEMM-Ascend PR #56 at d1ad82c](https://github.com/deepseek-ai/DeepGEMM-Ascend/commit/d1ad82ca23d65d186fa86329306b9a1b4672f474).
+The local block and row paths both quantize normalized BF16 rows in UB. FP4 uses one block
+slot and shares the existing Y and scale synchronization IDs with FP8.
+
 Local changes to the upstream headers:
 
 - The core count is a template argument of the kernel. A small structure derives the number of

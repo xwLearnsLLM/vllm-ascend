@@ -97,7 +97,12 @@ inline constexpr uint64_t L2CacheSizeBytes = 128ull * 1024 * 1024;  // L2 cache
 inline constexpr uint32_t kDataBlockBytes = 32;
 inline constexpr uint32_t kDCacheLineBytes = 64;
 inline constexpr uint32_t kL2SectorBytes = 128;
+#if defined(DG_MHC_DIRECT) && !defined(DG_MHC_GRAPH_ARGS)
+// Eager launches stay within 1 KiB. Capture pays the larger host copy only once.
+inline constexpr uint32_t kNumArgCopies = 2;
+#else
 inline constexpr uint32_t kNumArgCopies = 8;
+#endif
 inline constexpr uint32_t kArgCopyStrideBytes = 512;
 inline constexpr uint32_t kNumPipeEvents = 8;
 inline constexpr uint32_t kNumBufMutexes = 32;

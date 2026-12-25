@@ -58,6 +58,44 @@ def quantize_fp8(torch, y, layout="row"):
     return y_fp8, packed
 
 
+def quantize_fp4(torch, y, layout="row", dst_type_max=7.25):
+    """aclnnDynamicMxQuantV3 scaleAlg=2 with a custom dstTypeMax: S = amax / dstTypeMax."""
+    num_tokens, hidden = y.shape
+    assert hidden % 128 == 0
+    groups = y.float().reshape(num_tokens, hidden // 32, 32)
+    amax = groups.abs().amax(-1)
+
+    # S = amax * (1 / dstTypeMax), then RINT the scale exponent up when the mantissa is nonzero
+    s = amax * (1.0 / dst_type_max)
+    bits = s.contiguous().view(torch.int32)
+    exponent = (bits // 2**23) % 256
+    mantissa = bits % 2**23
+    scale_byte = exponent + (mantissa != 0).int()
+    scale_byte = torch.where(exponent == 0, torch.zeros_like(scale_byte), scale_byte)
+    scale_byte = torch.where(exponent == 255, torch.full_like(scale_byte, 255), scale_byte)
+
+    # inverse = 2^(127 - scale exponent); zero blocks use 0 and non-finite blocks keep NaN
+    inverse_bits = (254 - scale_byte).clamp_min(0) * 2**23
+    inverse = torch.where(amax == 0, torch.zeros_like(inverse_bits), inverse_bits).view(torch.float)
+    inverse = torch.where(exponent == 255, torch.full_like(inverse, float('nan')), inverse)
+
+    # BF16 multiply matches the kernel; ties round to even on the E2M1 grid
+    scaled = y.reshape(num_tokens, hidden // 32, 32) * inverse.to(torch.bfloat16).unsqueeze(-1)
+    ax = scaled.abs()
+    code = torch.zeros_like(ax, dtype=torch.uint8)
+    for boundary in (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0):
+        code += (ax > boundary).to(torch.uint8)
+    code += ((ax == 0.75) | (ax == 1.75) | (ax == 3.5)).to(torch.uint8)
+    code = code | (torch.signbit(scaled).to(torch.uint8) * 8)
+    code = code.reshape(num_tokens, hidden // 2, 2)
+    y_fp4 = (code[..., 0] | (code[..., 1] * 16)).view(torch.int8)
+    # Two adjacent H32 exponent bytes form one H64 int16 scale word.
+    packed_sf = scale_byte.to(torch.uint8).view(torch.int16)
+    if layout == "col":
+        packed_sf = column_major_storage(torch, packed_sf)
+    return y_fp4, packed_sf
+
+
 def column_major_storage(torch, words):
     """The column-major storage of ``y_gemm_sf`` in DeepGEMM-Ascend, as the view the operator returns:
     word ``[t, c]`` lies at offset ``t + c * 4 * ceil(T / 4)``; the other offsets are padding.

@@ -109,6 +109,14 @@ struct NormArgs {
     // SF packs two UE8M0 scales per uint16_t; stride is the non-contiguous dimension's stride in elements
     gm_ptr<uint16_t> y_sf;
     uint32_t y_sf_stride;
+#ifndef DG_AOT_KERNEL
+    gm_ptr<uint8_t> y_fp4;  // Two adjacent E2M1 values per byte.
+    gm_ptr<uint16_t> y_fp4_sf;
+    uint32_t y_fp4_sf_stride;
+#ifdef DG_MHC_DIRECT
+    uint32_t store_bf16;
+#endif
+#endif
 };
 
 struct KernelArgs {

@@ -14,10 +14,14 @@ using namespace layout::mega_mhc;
 // Built inside a CANN operator package (DG_AOT_KERNEL), the kernel is called from the operator's entry
 // function, which hands it the arguments. The JIT launcher of DeepGEMM replicates the arguments in
 // global memory instead, and the kernel reads the copy of its own core.
-#ifdef DG_AOT_KERNEL
+#if defined(DG_AOT_KERNEL) || defined(DG_MHC_DIRECT)
 #define DG_MEGA_MHC_KERNEL_ATTR __aicore__ inline
 #define DG_MEGA_MHC_KERNEL_PARAMS KernelArgs kernel_args
+#ifdef DG_MHC_REPLICATED_ARGS
+#define DG_MEGA_MHC_KERNEL_ARGS get_replicated_args<KernelArgs>()
+#else
 #define DG_MEGA_MHC_KERNEL_ARGS kernel_args
+#endif
 #else
 #define DG_MEGA_MHC_KERNEL_ATTR __global__ __mix__(1, 2)
 #define DG_MEGA_MHC_KERNEL_PARAMS KernelArgs
@@ -28,7 +32,7 @@ template <uint32_t kCores, uint32_t kCoresPerSplit, uint32_t SHAPE_K, uint32_t N
           bool kIsSFRowMajor = false, bool kStoreBF16 = true, bool kStoreFP8 = true, uint32_t kEpilogueBlockM = 16,
           bool kMixOnTailAIVs = false, uint32_t BLOCK_M = layout::mega_mhc::BLOCK_M, bool kSplitNormQuant = false,
           bool kFullMBlocks = false, uint32_t kKeepLastChunks = 0, uint32_t kResidualL2Mode = 4, uint32_t kXL2Mode = 4,
-          bool kWindowFN36 = false, bool kDynamicM = false>
+          bool kWindowFN36 = false, bool kDynamicM = false, bool kStoreFP4 = false, bool kFP4SFRowMajor = true>
 DG_MEGA_MHC_KERNEL_ATTR void mega_mhc_kernel(DG_MEGA_MHC_KERNEL_PARAMS)
 {
     static_assert(BLOCK_M == 16 or BLOCK_M == 32);
@@ -41,7 +45,7 @@ DG_MEGA_MHC_KERNEL_ATTR void mega_mhc_kernel(DG_MEGA_MHC_KERNEL_PARAMS)
     constexpr uint32_t kNumAIVCores = geometry.num_aivs();
     constexpr uint32_t kNumTokensPerChunk = geometry.tokens_per_chunk();
     constexpr uint32_t SUB_BLOCK_M = BLOCK_M / kNumSubAIVs;
-    static_assert(kStoreBF16 or kStoreFP8);
+    static_assert(kStoreBF16 or kStoreFP8 or kStoreFP4);
     asc_init();
     const auto& args = DG_MEGA_MHC_KERNEL_ARGS;
     const auto &gm_residual = args.gm_residual, &gm_layer_input = args.gm_layer_input;
@@ -50,7 +54,11 @@ DG_MEGA_MHC_KERNEL_ATTR void mega_mhc_kernel(DG_MEGA_MHC_KERNEL_PARAMS)
     const auto& workspace = args.workspace;
     const auto& norm_args = args.norm_args;
     const auto& mix_args = args.mix_args;
+#ifdef DG_MHC_FIXED_TOKENS
+    constexpr uint32_t shape_m = DG_MHC_FIXED_TOKENS;
+#else
     const uint32_t shape_m = norm_args.shape_m;
+#endif
 
     constexpr uint32_t SHAPE_H = SHAPE_K / kNumRoutes;
     static_assert(NORM_BLOCK_H > 0 and SHAPE_H % NORM_BLOCK_H == 0 and NORM_BLOCK_H % BLOCK_H == 0);
@@ -104,7 +112,13 @@ DG_MEGA_MHC_KERNEL_ATTR void mega_mhc_kernel(DG_MEGA_MHC_KERNEL_PARAMS)
     // slots leave space for a second FP32 NewResidual handoff in L1.
     constexpr bool kLargeChunk = kCores == 32 and kCoresPerSplit == 4 and SHAPE_H == 5120 and BLOCK_M == 32 and
                                  kNumL1CoeffStages == 8 and kResidualL2Mode == 4;
+#ifdef DG_MHC_FP4_STREAM
+    // Long single-chunk FP4 plans trade two load slots for a second L1 handoff.
+    static_assert(kCores == 32 and kStoreFP4 and not kDynamicM and kFullMBlocks);
+    constexpr bool kStreamOutputs = true;
+#else
     constexpr bool kStreamOutputs = kLargeChunk and kKeepLastChunks == 1;
+#endif
     constexpr bool kStreamedChunk = kStreamOutputs or (kLargeChunk and kKeepLastChunks == 2);
     // For streamed H5120, graph replay benefits from two FP32 handoff slots.
     // The streamed AOT path uses four residual slots and a single FP32 handoff.
@@ -163,8 +177,14 @@ DG_MEGA_MHC_KERNEL_ATTR void mega_mhc_kernel(DG_MEGA_MHC_KERNEL_PARAMS)
     constexpr bool kDoubleFN36 =
         kTarget36 and not kMixOnTailAIVs and (kNumL1CoeffStages == 2 or (kNumL1CoeffStages == 3 and kWindowFN36));
     static_assert(not kWindowFN36 or (kDoubleFN36 and kNumL1CoeffStages == 3));
+    // For the full seven-lane FP4 wave, overlap the next projection tiles with Post.
+#ifdef DG_MHC_FP4_BLOCK
+    constexpr bool kPrefetchFP4FN = kCoresPerSplit == 7;
+#else
+    constexpr bool kPrefetchFP4FN = false;
+#endif
     constexpr uint32_t kNumMaxL1FNStages =
-        kSingleBlockPerLane or kFullDecode or (BLOCK_M == 32 and (kMixOnTailAIVs or kPrefetchFN))
+        kSingleBlockPerLane or kFullDecode or kPrefetchFP4FN or (BLOCK_M == 32 and (kMixOnTailAIVs or kPrefetchFN))
             ? 3
             : ((BLOCK_M == 16 or kDoubleFN36) ? 2 : 1);
     // Separate Post reads and NewResidual writes across L1 banks when Post fits in the first bank
@@ -682,7 +702,23 @@ DG_MEGA_MHC_KERNEL_ATTR void mega_mhc_kernel(DG_MEGA_MHC_KERNEL_PARAMS)
         // M16 task can use the same drain as a full task if its row count is clipped.
         constexpr bool kSingleChunk36 =
             kTarget36 and kEpilogueBlockM == 16 and kNumL1CoeffStages <= 4 and kNumL1CoeffStages < kNumPrenormL0CStages;
-        constexpr bool kSingleChunk = kFullSingleChunk or kShortTail or kSingleChunk36;
+#ifdef DG_MHC_FP4_BLOCK
+        static_assert(kCores == 28 and SHAPE_H == 5120 and kStoreFP4 and kStoreFP8 and kFullMBlocks and
+                      not kDynamicM and kNumL1CoeffStages < kNumPrenormL0CStages);
+        constexpr bool kFullFP4Chunk = true;
+#elif defined(DG_MHC_FP4_FULL_WAVE)
+        static_assert(kCores == 32 and kStoreFP4 and kStoreFP8 and kFullMBlocks and not kDynamicM and
+                      kNumL1CoeffStages < kNumPrenormL0CStages);
+        constexpr bool kFullFP4Chunk = true;
+#elif defined(DG_MHC_DIRECT)
+        // Static FP8-free H5120 images can drain full blocks without a preceding
+        // chunk. Keep partial rows and all dynamic lengths on the general path.
+        constexpr bool kFullFP4Chunk = kCores == 28 and SHAPE_H == 5120 and kStoreFP4 and not kStoreFP8 and
+                                       kFullMBlocks and kNumL1CoeffStages < kNumPrenormL0CStages;
+#else
+        constexpr bool kFullFP4Chunk = false;
+#endif
+        constexpr bool kSingleChunk = kFullSingleChunk or kShortTail or kSingleChunk36 or kFullFP4Chunk;
         // H5120 fits in a single chunk below eight coefficient stages. Keep the general
         // main loop, then drain each Norm/Quant task as a block, including its partial last row group.
         // With an odd number of M32 blocks per lane, only half of the AIVs need the last
@@ -738,8 +774,9 @@ DG_MEGA_MHC_KERNEL_ATTR void mega_mhc_kernel(DG_MEGA_MHC_KERNEL_PARAMS)
             kPrefetchFP8Block36 or (kCores == 32 and BLOCK_M == 32 and kNumL1CoeffStages >= 3 and not kMixOnTailAIVs);
         using NormQuant = NormQuantEpilogue<SHAPE_H, kEpilogueBlockM, NORM_BLOCK_H, BLOCK_H, kNumKSplits, kUBEndOffset,
                                             kNumAIVCores, kBufEndOffset, kIsSFRowMajor, kStoreBF16, kStoreFP8,
-                                            kRMSSqrSumBlockM, kSplitNormQuant or kEarlyBF16Store, kPrefetchFP8Block,
-                                            kStreamOutputs, kStreamAfter, kSingleChunk36>;
+                                            kRMSSqrSumBlockM, kSplitNormQuant or (kEarlyBF16Store and not kStoreFP4),
+                                            kPrefetchFP8Block and not kStoreFP4, kStreamOutputs, kStreamAfter,
+                                            kSingleChunk36, kStoreFP4, kFP4SFRowMajor>;
         using Mix = MixEpilogue<SHAPE_H, kNumHCOutputs, kEpilogueBlockM, kNumRoutes, kNumKSplits, kNumAIVCores,
                                 aligned(NormQuant::get_ub_end_offset(), sizeof(vector_float)), kSingleBlockPerLane>;
         static_assert(kNumMBlocksPerChunk * BLOCK_M % (kNumAIVCores * kEpilogueBlockM) == 0);

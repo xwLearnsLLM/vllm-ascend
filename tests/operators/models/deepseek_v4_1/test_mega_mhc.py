@@ -931,3 +931,343 @@ def test_turning_off_the_fp8_output_needs_the_kernel_compiled_at_run_time(npu_ru
     # The fixture has switched the run-time compiler off: only the package would remain
     with pytest.raises(ValueError, match="always stores y as BF16 and as FP8"):
         deepseek_v4_1.mega_mhc(*args, **dict(options, y_fp8=False))
+
+
+def test_fp4_host_rounding_and_packing():
+    import torch
+
+    y = torch.zeros((1, 128), dtype=torch.bfloat16)
+    y[0, :10] = torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5, -6, 7.25, -0.5])
+    y[0, 32] = 7.28125
+    packed, scales = cases.quantize_fp4(torch, y)
+    assert packed.dtype == torch.int8
+    assert packed.view(torch.uint8)[0, :5].tolist() == [0x20, 0x42, 0x64, 0xF6, 0x97]
+    assert scales.view(torch.uint8).tolist() == [[127, 128, 0, 0]]
+
+
+@pytest.mark.parametrize("fp8_layout,fp4_layout", [("row", "col"), ("col", "row"), ("col", "col")])
+def test_fp4_host_out(monkeypatch, fp8_layout, fp4_layout):
+    import torch
+    from flashinfer.operators.models.deepseek_v4_1.mega_mhc import operator as op
+
+    monkeypatch.delenv("FLASHINFER_NPU_JIT_DISABLE", raising=False)
+    args = _inputs(torch, 5, 2048)
+    x, residual, prev, post, comb = args[:5]
+    out = [torch.empty_like(v) for v in (residual, post, comb, x, prev)]
+    out += [
+        torch.empty_like(x, dtype=torch.float8_e4m3fn),
+        torch.empty(op.sf_storage_shape(5, 2048, fp8_layout), dtype=torch.int16),
+        torch.empty((5, 1024), dtype=torch.int8),
+        torch.empty(op.sf_storage_shape(5, 2048, fp4_layout), dtype=torch.int16),
+    ]
+
+    def launch(inputs, attributes, outputs):
+        assert attributes["y_fp4"] and attributes["y_fp4_sf_layout"] == fp4_layout
+        return outputs
+
+    monkeypatch.setattr(op, "_shape_jit", launch)
+    options = dict(y_fp4=True, y_sf_layout=fp8_layout, y_fp4_sf_layout=fp4_layout)
+    result = op.mega_mhc(*args, out=out, **options)
+    assert len(result) == 9
+    for index, layout in ((6, fp8_layout), (8, fp4_layout)):
+        assert result[index].shape == (5, 32)
+        assert result[index].stride() == ((1, 8) if layout == "col" else (32, 1))
+    op.mega_mhc(*args, out=out, y_bf16=False, y_fp8=False, **options)
+    if fp8_layout == fp4_layout:
+        with pytest.raises(ValueError, match="overlap|alias"):
+            op.mega_mhc(*args, out=out[:8] + [out[6]], **options)
+    with pytest.raises(ValueError, match="nine"):
+        op.mega_mhc(*args, out=out[:7], **options)
+    with pytest.raises(ValueError, match="FP4"):
+        op.mega_mhc(*args, out=out[:7] + [out[7].float(), out[8]], **options)
+    with pytest.raises(ValueError, match="NPU tensors"):
+        op.mega_mhc(*args, backend="ascendc", **options)
+
+
+@pytest.mark.parametrize(
+    "tokens,hidden,bf16,fp8,layout8,layout4",
+    [
+        (5, 2048, False, False, "row", "col"),
+        (193, 5120, True, True, "col", "row"),
+        (1025, 7168, False, True, "row", "col"),
+        (96, 5120, True, False, "row", "row"),
+    ],
+)
+def test_fp4_device(npu_runtime, monkeypatch, tokens, hidden, bf16, fp8, layout8, layout4):
+    from flashinfer.deepseek_v4_1 import mega_mhc
+
+    torch, _ = npu_runtime
+    monkeypatch.delenv("FLASHINFER_NPU_JIT_DISABLE", raising=False)
+    _require_shape_jit()
+    args = tuple(v.npu() for v in _inputs(torch, tokens, hidden))
+    result = mega_mhc(*args, y_bf16=bf16, y_fp8=fp8, y_fp4=True, y_sf_layout=layout8, y_fp4_sf_layout=layout4)
+    y = (result[3] if bf16 else mega_mhc(*args, y_fp8=False)[3]).cpu()
+    expected, scales = cases.quantize_fp4(torch, y, layout4)
+    assert same_bytes(result[7].cpu(), expected)
+    assert same_bytes(result[8].cpu(), scales)
+    if fp8:
+        expected, scales = cases.quantize_fp8(torch, y, layout8)
+        assert same_bytes(result[5].view(torch.uint8).cpu(), expected.view(torch.uint8))
+        assert same_bytes(result[6].cpu(), scales)
+
+
+def test_fp4_host_scale_exponents():
+    """Compare the SIMD exponent shortcut with FP32 division for every finite BF16 magnitude."""
+    import torch
+
+    bits = torch.arange(0x7F80, dtype=torch.int32)
+    amax = bits.to(torch.int16).view(torch.bfloat16)
+    rows = amax[:, None].expand(-1, 32).reshape(-1, 128)
+    _, scales = cases.quantize_fp4(torch, rows)
+    threshold = torch.tensor(7.25 * 2**-126, dtype=torch.bfloat16).view(torch.int16)
+    expected = torch.where(bits < threshold, 0, (bits - 233) >> 7)
+    assert torch.equal(scales.view(torch.uint8).flatten().int(), expected)
+
+
+def test_fp4_signed_zero():
+    import torch
+
+    y = torch.zeros((1, 128), dtype=torch.bfloat16)
+    y[0, :4] = torch.tensor([-0.0, 0.0, 0.0, -0.0])
+    y[0, 4] = 7.25
+    packed, _ = cases.quantize_fp4(torch, y)
+    assert packed.view(torch.uint8)[0, :2].tolist() == [0x08, 0x80]
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+@pytest.mark.parametrize("with_out", [False, True])
+def test_fp4_compile(npu_runtime, monkeypatch, dynamic, with_out):
+    from flashinfer.deepseek_v4_1 import mega_mhc
+    from flashinfer.operators.models.deepseek_v4_1.mega_mhc.operator import sf_storage_shape
+
+    torch, _ = npu_runtime
+    monkeypatch.delenv("FLASHINFER_NPU_JIT_DISABLE", raising=False)
+    args = tuple(v.npu() for v in _inputs(torch, 193, 5120))
+    options = dict(y_fp4=True, y_sf_layout="row", y_fp4_sf_layout="col")
+    initial = mega_mhc(*args, **options)
+    buffers = None
+    if with_out:
+        buffers = [torch.empty_like(v) for v in initial]
+        buffers[8] = torch.empty(sf_storage_shape(193, 5120, "col"), device=args[0].device, dtype=torch.int16)
+
+    def forward(*inputs):
+        return mega_mhc(*inputs, **options, out=buffers)
+
+    compiled = torch.compile(forward, backend="eager", fullgraph=True, dynamic=dynamic)
+    for _ in range(2):
+        args[0].add_(0.125)
+        eager = mega_mhc(*args, **options)
+        actual = compiled(*args)
+        assert len(actual) == 9
+        assert actual[8].stride() == (1, 196)
+        for one, other in zip(actual, eager, strict=True):
+            assert same_bytes(one, other)
+
+
+@pytest.mark.requires_soc("Ascend950")
+@pytest.mark.parametrize(
+    "tokens,hidden,bf16,fp8,layout8,layout4",
+    [
+        (1, 5120, False, False, "row", "row"),
+        (97, 5120, True, False, "row", "col"),
+        (128, 5120, True, False, "row", "row"),
+        (192, 5120, False, False, "col", "col"),
+        (193, 5120, False, False, "row", "row"),
+        (512, 5120, True, False, "row", "col"),
+        (513, 5120, False, False, "row", "col"),
+        (1025, 5120, True, False, "row", "row"),
+        (1, 5120, True, True, "row", "col"),
+        (16, 5120, False, False, "row", "row"),
+        (32, 5120, False, True, "col", "col"),
+        (64, 5120, True, True, "row", "row"),
+        (64, 5120, False, True, "col", "col"),
+        (223, 5120, True, True, "row", "row"),
+        (224, 5120, True, True, "row", "row"),
+        (224, 5120, True, True, "col", "col"),
+        (224, 5120, False, False, "row", "col"),
+        (225, 5120, True, True, "row", "col"),
+        (512, 5120, True, True, "row", "row"),
+        (512, 5120, False, True, "col", "col"),
+        (64, 5120, True, False, "row", "row"),
+        (128, 5120, True, True, "row", "row"),
+        (192, 5120, True, True, "col", "col"),
+        (256, 5120, False, False, "row", "col"),
+        (384, 5120, True, True, "row", "row"),
+        (512, 5120, True, True, "row", "col"),
+        (5, 2048, False, False, "row", "col"),
+        (96, 5120, True, False, "row", "row"),
+        (129, 3072, False, True, "col", "row"),
+        (193, 5120, True, True, "row", "col"),
+        (257, 2560, True, True, "col", "col"),
+        (1025, 7168, True, True, "row", "row"),
+    ],
+)
+def test_fp4_package(npu_runtime, aot_runtime, monkeypatch, tokens, hidden, bf16, fp8, layout8, layout4):
+    """The FP4 entry works without shape JIT and keeps the legacy seven outputs intact."""
+    from flashinfer.deepseek_v4_1 import mega_mhc
+    from flashinfer.operators.models.deepseek_v4_1.mega_mhc import operator as op
+
+    torch, _ = npu_runtime
+    monkeypatch.setattr(op, "_shape_jit", lambda *a, **kw: pytest.fail("unexpected JIT invocation"))
+    args = tuple(v.npu() for v in _inputs(torch, tokens, hidden))
+    baseline = mega_mhc(*args)
+    options = dict(y_bf16=bf16, y_fp8=fp8, y_fp4=True, y_sf_layout=layout8, y_fp4_sf_layout=layout4)
+    actual = mega_mhc(*args, **options)
+    expected, scales = cases.quantize_fp4(torch, baseline[3].cpu(), layout4)
+    assert len(actual) == 9
+    assert same_bytes(actual[7].cpu(), expected)
+    assert same_bytes(actual[8].cpu(), scales)
+    assert actual[8].stride() == scales.stride()
+    active = [0, 1, 2, 4] + ([3] if bf16 else []) + ([5, 6] if fp8 else [])
+    for index in active:
+        assert same_bytes(actual[index], baseline[index])
+
+    out = [torch.empty_like(value) for value in actual]
+    for index, layout in ((6, layout8), (8, layout4)):
+        shape = op.sf_storage_shape(tokens, hidden, layout)
+        out[index] = torch.empty(shape, dtype=torch.int16, device=args[0].device)
+    if not fp8:
+        out[5].view(torch.uint8).fill_(255)
+        out[6].fill_(-12345)
+    result = mega_mhc(*args, **options, out=out, backend="ascendc")
+    for index in active + [7, 8]:
+        assert result[index].data_ptr() == out[index].data_ptr()
+        assert same_bytes(result[index], actual[index])
+    if not fp8:
+        assert bool((out[5].view(torch.uint8) == 255).all()) and bool((out[6] == -12345).all())
+
+
+def test_fp4_contiguous_aliases():
+    import torch
+    from flashinfer.operators.models.deepseek_v4_1.mega_mhc.operator import _check_fp4_overlap
+
+    data = torch.empty(64, dtype=torch.int16)
+    # Nested inputs are allowed. Adjacent output spans are disjoint.
+    inputs = (data[:32], data[1:4])
+    _check_fp4_overlap(inputs, (data[32:48], data[48:]))
+    with pytest.raises(ValueError, match="overlap"):
+        _check_fp4_overlap(inputs, (data[31:].view(torch.int8),))
+    with pytest.raises(ValueError, match="overlap"):
+        _check_fp4_overlap(inputs, (data[32:49], data[48:]))
+    with pytest.raises(ValueError, match="overlap"):
+        _check_fp4_overlap((data[16:],), (data[:17],))
+
+
+@pytest.mark.requires_soc("Ascend950")
+def test_fp4_cached_dispatch(npu_runtime, aot_runtime, monkeypatch):
+    """A warm selection must still validate current addresses, attributes and dispatch policy."""
+    from flashinfer.deepseek_v4_1 import mega_mhc
+    from flashinfer.operators import runtime
+    from flashinfer.runtime import clear_dispatch_cache
+
+    torch, _ = npu_runtime
+    args = tuple(v.npu() for v in _inputs(torch, 128, 5120))
+    monkeypatch.delenv("FLASHINFER_NPU_DISABLE_DISPATCH_CACHE", raising=False)
+    signature = runtime.signature
+    requests = []
+
+    def counted(name, arguments):
+        requests.append(name)
+        return signature(name, arguments)
+
+    clear_dispatch_cache()
+    monkeypatch.setattr(runtime, "signature", counted)
+    options = dict(y_fp4=True, backend="ascendc")
+    first = mega_mhc(*args, **options)
+    out = [torch.empty_like(t) for t in first]
+    second = mega_mhc(*args, out=out, **options)
+    assert requests == [OP]
+    assert all(same_bytes(x, y) for x, y in zip(first, second, strict=True))
+    with pytest.raises(ValueError, match="overlap"):
+        mega_mhc(*args, out=out[:3] + [args[0]] + out[4:], **options)
+    with pytest.raises(ValueError, match="overlap"):
+        mega_mhc(*args, out=out[:8] + [out[6]], **options)
+    with pytest.raises(ValueError, match="FP4"):
+        mega_mhc(*args, out=out[:7] + [out[7].float(), out[8]], **options)
+    with pytest.raises(ValueError, match="rmsnorm_eps"):
+        mega_mhc(*args, rmsnorm_eps=0.0, **options)
+    with pytest.raises(DispatchError):
+        mega_mhc(*args, kernel_id="unknown", **options)
+    changed = mega_mhc(*args, rmsnorm_scale=0.5, **options)
+    assert not same_bytes(first[3], changed[3])
+    requests.clear()
+    monkeypatch.setenv("FLASHINFER_NPU_DISABLE_DISPATCH_CACHE", "1")
+    mega_mhc(*args, **options)
+    mega_mhc(*args, **options)
+    assert requests == [OP, OP]
+
+
+@pytest.mark.requires_soc("Ascend950")
+@pytest.mark.parametrize(
+    "tokens, hidden, fp8, layout, with_out",
+    [
+        (1, 5120, True, "row", False),
+        (16, 5120, False, "col", True),
+        (32, 5120, True, "col", False),
+        (64, 5120, True, "row", False),
+        (193, 5120, True, "col", True),
+        (224, 5120, False, "col", True),
+        (1024, 4608, True, "row", False),
+        (2048, 5120, True, "col", False),
+    ],
+)
+def test_fp4_aot_graph(npu_runtime, aot_runtime, monkeypatch, tokens, hidden, fp8, layout, with_out):
+    """A captured direct launch reads updated inputs without consulting the JIT compiler."""
+    from flashinfer.deepseek_v4_1 import mega_mhc
+    from flashinfer.operators.models.deepseek_v4_1.mega_mhc import operator as op
+
+    torch, _ = npu_runtime
+    monkeypatch.setattr(op, "_shape_jit", lambda *a, **kw: pytest.fail("unexpected JIT invocation"))
+    args = tuple(v.npu() for v in _inputs(torch, tokens, hidden))
+    options = dict(backend="ascendc", y_fp4=True, y_fp8=fp8, y_bf16=fp8, y_sf_layout=layout, y_fp4_sf_layout=layout)
+    original = mega_mhc(*args, **options)
+    out = None
+    if with_out:
+        out = [torch.empty_like(y) for y in original]
+        for i in (6, 8):
+            out[i] = torch.empty(op.sf_storage_shape(tokens, hidden, layout), device=args[0].device, dtype=torch.int16)
+        mega_mhc(*args, out=out, **options)
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph, stream=torch.npu.Stream(), auto_dispatch_capture=False):
+        captured = mega_mhc(*args, out=out, **options)
+    active = range(9) if fp8 else (0, 1, 2, 4, 7, 8)
+    for scale in (-0.875, 0.625):
+        args[0].mul_(scale).add_(0.25)
+        expected = mega_mhc(*args, **options)
+        assert not same_bytes(original[7], expected[7])
+        for i in active:
+            (captured[i].view(torch.uint8) if i == 5 else captured[i]).zero_()
+        torch.npu.synchronize()
+        graph.replay()
+        torch.npu.synchronize()
+        for i in active:
+            if out is not None:
+                assert captured[i].data_ptr() == out[i].data_ptr()
+            assert same_bytes(captured[i], expected[i]), (tokens, hidden, i)
+
+
+@pytest.mark.parametrize("enabled", (False, True))
+def test_fp4_36_plan(monkeypatch, enabled):
+    """The opt-in changes only H4608 and H5120 on the physical nine-lane target."""
+    from flashinfer.ascendc.models.deepseek_v4_1.mega_mhc import runner
+
+    monkeypatch.setattr(runner, "_OPT36", enabled)
+    monkeypatch.setattr(runner, "_plan", lambda api, device, t, h: (36, 9, 4096))
+    monkeypatch.setattr(runner, "_require_eager_load", lambda: None)
+    monkeypatch.setattr(runner, "_load", lambda directory, api, device, name: (None, name))
+    static = {1, 16, 32, 64, 96, 128, 192, 224, 256, 288, 384, 512, 576, 768, 864, 1024, 1152}
+    for hidden in (2048, 4608, 5120, 7168):
+        for tokens in static | {2, 17, 97, 193, 289, 1153, 1420, 2303, 2304, 2305, 8192}:
+            for row in (False, True):
+                expected = f"mhc_fp4_36_9_{hidden}_{int(row)}"
+                graph = None
+                if enabled and hidden in (4608, 5120):
+                    expected += "_opt36"
+                    if tokens in (static if hidden == 5120 else {1024}):
+                        expected += f"_t{tokens}"
+                    if hidden == 5120 and tokens in (1, 16, 32, 64):
+                        graph = expected + "_graph"
+                for fp8 in (False, True):
+                    plan = runner._launch_plan.__wrapped__(None, None, 0, tokens, hidden, row, fp8)
+                    assert plan == (36, 4096, expected, expected, graph)
