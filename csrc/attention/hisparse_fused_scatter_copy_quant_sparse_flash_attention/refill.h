@@ -7,7 +7,9 @@ namespace copy_sfa_hisparse {
 // A query may wait for many misses even when its own swap chunk is empty.
 class Refill {
     const Arguments& a;
-    int chunk = 0, column, pending = 0;
+    int chunk = -1, column, pending = 0, chunkRows = 0;
+    static constexpr int Group = 4;
+    int lane = 0;
     int stride = copy_sfa_pipeline::Cores * 2;
     int64_t destinations[16];
     bool published = false, visible = false;
@@ -15,9 +17,12 @@ class Refill {
         return Min(copy_sfa_pipeline::TopK, Max(0, a.copyCounts[row]));
     }
     __aicore__ inline void Normalize() {
-        while (chunk < a.queries && column >= Count(chunk)) {
-            column -= Count(chunk);
-            ++chunk;
+        // Cache each chunk length across submissions. Empty MTP chunks
+        // consume no lanes, even if a group spans two requests.
+        while (column >= chunkRows) {
+            column -= chunkRows;
+            if (++chunk >= a.queries) break;
+            chunkRows = Count(chunk);
         }
     }
     __aicore__ inline void PublishIfDone() {
@@ -42,31 +47,37 @@ public:
         }
         if (!total) { visible = true; return; }
         enabled = !large;
-        // With at least eight spare cores, 16 idle AIVs can drain a small
-        // batch while the others compute. This limit counts aggregate
-        // steady rows, independently of the per-request pre-copy gate.
+        // Budget up to four 16-row bursts per idle AIV. This limit applies
+        // to the whole batch, independently of the per-request 1024 gate.
         constexpr int MinIdleCores = 8;
-        constexpr int IdleRows = 1024;
-        const bool spare = a.queries <= copy_sfa_pipeline::Cores - MinIdleCores;
-        budget = total > (spare ? IdleRows : 2048) ? 2 : 1;
-        if (enabled && spare && total <= IdleRows) {
-            // Partition assigns one query per core in this range. Keep
-            // every AIV in the publication barrier, even with no rows.
-            const int active = int(a.queries) * 2;
+        constexpr int RowsPerWorker = 64;
+        const int idle = copy_sfa_pipeline::Cores - a.queries;
+        const bool spare = idle >= MinIdleCores;
+        const int64_t idleRows = int64_t(idle) * 2 * RowsPerWorker;
+        budget = total > (spare ? idleRows : 2048) ? 2 : 1;
+        if (enabled && spare && total <= idleRows) {
+            const int active = a.queries * 2;
             if (worker < active) {
                 chunk = a.queries;
-            } else {
-                column -= active;
-                stride -= active;
+                return;
             }
+            column -= active;
+            stride -= active;
         }
+        // Four contiguous rows per worker, striped over the flattened union.
+        column *= Group;
+        stride = (stride - 1) * Group + 1;
         Normalize();
     }
     __aicore__ inline void Prepare() {
         // Even AIVs without assigned rows must publish once and join the
         // visibility barrier in Finish() before consuming refilled rows.
         if (enabled) PublishIfDone();
-        else Finish();
+        else if (!visible) {
+            Finish();
+            asc_sync_data_barrier(mem_dsb_t::DSB_ALL);
+            asc_dci();
+        }
     }
     __aicore__ inline int QueryMisses(int query) const {
         return enabled ? a.queryPlan[2 * query] : 0;
@@ -88,12 +99,16 @@ public:
                 cannbotdsl_92::cannbotdsl_copy_gm2ub_align(RefillBuffer() + loaded * RawPitch,
                     a.dram + from, 1, RowBytes, 0, 0, false, uint8_t(0), uint64_t(0), 0);
             ++loaded;
-            column += stride;
+            if (++lane == Group) {
+                column += stride;
+                lane = 0;
+            } else {
+                ++column;
+            }
             Normalize();
         }
         asc_unlock(PIPE_MTE2, RefillLock);
         pending = loaded;
-        PublishIfDone();
     }
     __aicore__ inline void Complete() {
         using namespace copy_sfa_pipeline;
@@ -112,9 +127,9 @@ public:
         if (visible) return;
         Complete();
         while (chunk < a.queries) { Submit(16); Complete(); }
-        PublishIfDone();
         asc_sync_block_wait(PIPE_S, 15);
         visible = true;
+        enabled = false;
     }
 };
 

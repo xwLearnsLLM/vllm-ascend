@@ -5,7 +5,7 @@
 namespace copy_sfa_pipeline {
 constexpr int Cores = 32, Heads = 64, Dim = 576, ValueDim = 512;
 constexpr int TopK = 2048, TileRows = 128, RowBytes = 656;
-constexpr int RawPitch = 672, KvDepth = 3, L0Depth = 4, DelayDepth = 8;
+constexpr int RawPitch = 672, KvDepth = 3, L0Depth = 4, DelayDepth = 4;
 
 __aicore__ inline int Min(int a, int b) { return a < b ? a : b; }
 __aicore__ inline int Max(int a, int b) { return a > b ? a : b; }

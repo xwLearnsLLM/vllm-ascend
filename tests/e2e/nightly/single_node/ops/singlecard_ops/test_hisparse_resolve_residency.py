@@ -1961,3 +1961,56 @@ def test_resolve_plan_copy_sfa_shared_mtp_misses(heads, union, team):
     finally:
         torch.npu.synchronize()
         registration.close()
+
+
+@_a5_only
+@pytest.mark.e2e_coverage(
+    arch="", feature="", parallel="", deploy="", hardware="A5", quantization="", graph_mode="eager"
+)
+@pytest.mark.parametrize("rows,active,extra", [(16, 16, 1), (33, 33, 0), (64, 60, 0)])
+def test_copy_sfa_striped_refills(rows, active, extra):
+    """Exercise both idle-only and full AIV striping, including groups crossing empty chunks."""
+    ns = torch.ops._C_ascend
+    heads, topk, pitch = 32, 2048, 256
+    # 301 distinct misses per request, shared by up to four queries. The
+    # 16-row case exceeds 1024 total but fits the 16 idle cores' budget.
+    requests = (active + 3) // 4
+    n = 301
+    total = requests * n
+    pages = (total + 127) // 128
+    counts = torch.zeros(rows, dtype=torch.int32)
+    plan = torch.zeros((rows, 2), dtype=torch.int32)
+    swaps = torch.full((rows, topk), -1, dtype=torch.int32)
+    indices = torch.full((rows, topk + extra), -1, dtype=torch.int32)
+    ids = torch.arange(total, dtype=torch.int32).view(requests, n)
+    counts[:active:4] = n
+    swaps[:active:4, :n] = ids
+    plan[:active] = n
+    physical = ids // 128 * pitch + ids % 128
+    indices[:active, :n] = physical.flip(1).repeat_interleave(4, dim=0)[:active]
+    # Zero Q gives a uniform probability over the odd-length valid prefix.
+    q = torch.zeros((rows, heads, 576), dtype=torch.bfloat16, device="npu")
+    nope, rope = q.split([512, 64], dim=-1)
+    f8 = torch.float8_e4m3fn
+    host = allocate_mapped_host((total, 1, C8_ROW_BYTES), torch.int8)
+    registration = host._hisparse_registration
+    try:
+        values = (ids.flatten() % 15 - 7).float()
+        host.zero_()
+        host[:, 0, :512] = values.to(f8).view(torch.int8)[:, None]
+        host[:, 0, 640:] = torch.ones(4).view(torch.int8)
+        mapped = ns.hisparse_mapped_host_view(host.view(f8), registration.address_of(host))
+        expected = torch.full((pages, pitch, C8_ROW_BYTES), -91, dtype=torch.int8)
+        kv = expected.npu()
+        expected.view(-1, C8_ROW_BYTES)[physical.flatten().long()] = host[:, 0]
+        swap = swaps.npu()
+        out = ns.hisparse_fused_scatter_copy_quant_sparse_flash_attention(
+            nope, rope, kv[:, :128].view(f8), mapped, indices.npu()[:, :topk], plan.npu(), swap, swap, counts.npu(), 1.0
+        )
+        assert torch.equal(kv.cpu(), expected)
+        ref = torch.zeros(rows)
+        ref[:active] = values.view(requests, n).mean(1).repeat_interleave(4)[:active]
+        torch.testing.assert_close(out.cpu().float(), ref[:, None, None].expand_as(out), atol=0.002, rtol=0.02)
+    finally:
+        torch.npu.synchronize()
+        registration.close()

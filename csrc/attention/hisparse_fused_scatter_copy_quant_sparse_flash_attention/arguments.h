@@ -19,9 +19,11 @@ struct Arguments {
 };
 
 __aicore__ inline QueryRange Partition(const Arguments& a, int core) {
-    int perCore = (a.queries + 31) / 32;
-    int begin = Min(core * perCore, a.queries);
-    return QueryRange(begin, Min(begin + perCore, a.queries));
+    // Preserve a contiguous suffix of idle cores for small-batch refills.
+    constexpr int cores = copy_sfa_pipeline::Cores;
+    const int base = a.queries / cores, extra = a.queries % cores;
+    const int begin = core * base + Min(core, extra);
+    return QueryRange(begin, begin + base + (core < extra));
 }
 __aicore__ inline int ValidCount(const Arguments& a, int query) {
     return Min(copy_sfa_pipeline::TopK, Max(0, a.queryPlan[2 * query + 1]));
@@ -30,9 +32,9 @@ __aicore__ inline int NextQuery(const Arguments& a, int begin, int end) {
     while (begin < end && !ValidCount(a, begin)) ++begin;
     return begin;
 }
-__aicore__ inline int64_t PhysicalRowOffset(const Arguments& a, int row, int fallback) {
-    // Resolve has already included the HMA page stride in attention indices.
+__aicore__ inline int PhysicalRow(const Arguments& a, int row, int fallback) {
+    // Resolve already includes the HMA pitch in the physical attention indices.
     if (row < 0) row = fallback;
-    return unsigned(row) < a.span ? int64_t(row) * copy_sfa_pipeline::RowBytes : 0;
+    return unsigned(row) < a.span ? row : 0;
 }
 }  // namespace copy_sfa_hisparse
