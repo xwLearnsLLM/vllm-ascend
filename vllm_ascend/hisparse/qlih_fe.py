@@ -237,7 +237,7 @@ def bind_qlih_fe(layers: dict[str, Any], reserve: int | None = None) -> Eviction
         native = ops._load_native()
         demand = reserve is not None
         required = (
-            ("hisparse_prepare_slots", "hisparse_fused_quant_lightning_indexer_hit", "hisparse_find_evict")
+            ("hisparse_prepare_plan", "hisparse_fused_quant_lightning_indexer_hit", "hisparse_find_evict")
             if demand
             else ("hisparse_fused_quant_lightning_indexer_hit_v1", "hisparse_find_evict_v1")
         )

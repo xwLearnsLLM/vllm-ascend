@@ -15,7 +15,7 @@ A higher target leaves less space for cached hits.
 
 | Operator | Reads | Produces |
 | --- | --- | --- |
-| `HisparsePrepareSlots` on AICPU | Core block tables, state rows, physical host tags and page history | Copy-SFA tables, active query ends, a temporary token-to-slot map, empty slot IDs and row metadata |
+| `HisparsePreparePlan` on AICPU | Core block tables, state rows, physical host tags and page history | Copy-SFA tables, active query ends, a temporary token-to-slot map, empty slot IDs and row metadata |
 | `HisparseFusedQuantLightningIndexerHit` on AI Core | INT8 or FP8 indexer inputs, active rows, temporary map, empty IDs and row metadata | Per-route TopK IDs, destination slots and Miss counts, a per-request unique copy plan and score keys |
 | `HisparseFindEvict` on AICPU | Copy plan, scores, page translation and current physical tags | Updated physical tags for the next visit to this group |
 

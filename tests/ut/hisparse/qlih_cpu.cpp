@@ -4,7 +4,7 @@
 #include <cassert>
 #include <vector>
 
-#include "hisparse_prepare_slots/op_kernel_aicpu/hisparse_prepare_slots.h"
+#include "hisparse_prepare_plan/op_kernel_aicpu/hisparse_prepare_plan.h"
 #include "hisparse_find_evict/op_kernel_aicpu/hisparse_find_evict.h"
 #include "hisparse_find_evict_v1/op_kernel_aicpu/hisparse_find_evict_v1.h"
 

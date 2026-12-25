@@ -12,9 +12,9 @@
 using namespace op;
 
 namespace l0op {
-OP_TYPE_REGISTER(HisparsePrepareSlots);
+OP_TYPE_REGISTER(HisparsePreparePlan);
 
-static aclnnStatus HisparsePrepareSlots(
+static aclnnStatus HisparsePreparePlan(
         const aclTensor *starts, const aclTensor *requests, const aclTensor *lengths,
         const aclTensor *states, const aclTensor *source, const aclTensor *resident, const aclTensor *hot,
         const aclTensor *lastHot, const aclTensor *lastPages, const aclTensor *lastSeq,
@@ -22,21 +22,21 @@ static aclnnStatus HisparsePrepareSlots(
         const aclTensor *tags,
         const aclTensor *inverse, const aclTensor *slots, const aclTensor *empty, const aclTensor *meta,
         int64_t pageStride, int64_t sourceWidth, int64_t sourceStride, int64_t residentWidth,
-        int64_t residentStride, int64_t hotWidth, int64_t hotStride,
+        int64_t residentStride, int64_t hotWidth, int64_t hotStride, int64_t block, int64_t nullPage,
         aclOpExecutor *executor)
 {
-    static internal::AicpuTaskSpace space("HisparsePrepareSlots");
+    static internal::AicpuTaskSpace space("HisparsePreparePlan");
     return ADD_TO_LAUNCHER_LIST_AICPU(
-        HisparsePrepareSlots, OP_ATTR_NAMES({"page_stride", "source_width", "source_stride", "resident_width", "resident_stride",
-                                     "hot_width", "hot_stride"}),
+        HisparsePreparePlan, OP_ATTR_NAMES({"page_stride", "source_width", "source_stride", "resident_width", "resident_stride",
+                                     "hot_width", "hot_stride", "kv_block_size", "resident_hot_block_null_value"}),
         OP_INPUT(starts, requests, lengths, states, source, resident, hot, lastHot, lastPages, lastSeq, tags),
         OP_OUTPUT(lastHot, lastPages, lastSeq, tables, valid, ends, tags, inverse, slots,
         empty, meta),
-        OP_ATTR(pageStride, sourceWidth, sourceStride, residentWidth, residentStride, hotWidth, hotStride));
+        OP_ATTR(pageStride, sourceWidth, sourceStride, residentWidth, residentStride, hotWidth, hotStride, block, nullPage));
 }
 }  // namespace l0op
 
-extern "C" __attribute__((visibility("default"))) aclnnStatus aclnnHisparsePrepareSlotsGetWorkspaceSize(
+extern "C" __attribute__((visibility("default"))) aclnnStatus aclnnHisparsePreparePlanGetWorkspaceSize(
         const aclTensor *starts, const aclTensor *requests, const aclTensor *lengths,
         const aclTensor *states, const aclTensor *source, const aclTensor *resident, const aclTensor *hot,
         const aclTensor *lastHot, const aclTensor *lastPages, const aclTensor *lastSeq,
@@ -44,7 +44,7 @@ extern "C" __attribute__((visibility("default"))) aclnnStatus aclnnHisparsePrepa
         const aclTensor *tags,
         const aclTensor *inverse, const aclTensor *slots, const aclTensor *empty, const aclTensor *meta,
         int64_t pageStride, int64_t sourceWidth, int64_t sourceStride, int64_t residentWidth,
-        int64_t residentStride, int64_t hotWidth, int64_t hotStride,
+        int64_t residentStride, int64_t hotWidth, int64_t hotStride, int64_t block, int64_t nullPage,
         uint64_t *workspaceSize, aclOpExecutor **executor)
 {
     if (!workspaceSize || !executor) return ACLNN_ERR_INNER_NULLPTR;
@@ -55,17 +55,17 @@ extern "C" __attribute__((visibility("default"))) aclnnStatus aclnnHisparsePrepa
     }
     auto exec = CREATE_EXECUTOR();
     if (!exec.get()) return ACLNN_ERR_INNER_CREATE_EXECUTOR;
-    auto rc = l0op::HisparsePrepareSlots(
+    auto rc = l0op::HisparsePreparePlan(
         starts, requests, lengths, states, source, resident, hot, lastHot, lastPages, lastSeq, tables, valid,
         ends, tags, inverse, slots, empty, meta, pageStride, sourceWidth,
-        sourceStride, residentWidth, residentStride, hotWidth, hotStride, exec.get());
+        sourceStride, residentWidth, residentStride, hotWidth, hotStride, block, nullPage, exec.get());
     if (rc != ACLNN_SUCCESS) return rc;
     *workspaceSize = exec->GetWorkspaceSize();
     exec.ReleaseTo(executor);
     return ACLNN_SUCCESS;
 }
 
-extern "C" __attribute__((visibility("default"))) aclnnStatus aclnnHisparsePrepareSlots(
+extern "C" __attribute__((visibility("default"))) aclnnStatus aclnnHisparsePreparePlan(
     void *workspace, uint64_t workspaceSize, aclOpExecutor *executor, aclrtStream stream)
 {
     return CommonOpExecutorRun(workspace, workspaceSize, executor, stream);

@@ -6,9 +6,8 @@
 #include <cstdint>
 
 namespace hisparse_slots {
-constexpr int32_t kBlockSize = 128;
-constexpr int32_t kNullBlock = 0;
-constexpr int64_t kMaxHotPages = 32640 / kBlockSize;
+constexpr int32_t kMaxSlots = 32768;
+constexpr int32_t kMaxRoutes = 14;
 
 struct Table {
     const int32_t *data;
@@ -35,21 +34,26 @@ struct Batch {
     int32_t *tables;
     int32_t *valid;
     int32_t *ends;
+    int32_t block = 128;
+    int32_t nullPage = 0;
 };
 
 // AICPU writes directly into the persistent group buffers. All indices are
 // in blocks. A strided C8 view already accounts for its physical page pitch.
-inline void CopyRow(int32_t *dst, int64_t width, const Table &input, int64_t row, int32_t scale)
+inline bool CopyRow(int32_t *dst, int64_t width, const Table &input, int64_t row, int32_t scale, int32_t nullPage)
 {
     const auto *src = input.data + row * input.stride;
     if (scale == 1) {
         std::copy_n(src, input.width, dst);
     } else {
         for (int64_t i = 0; i < input.width; ++i) {
-            dst[i] = static_cast<int32_t>(static_cast<uint32_t>(src[i]) * static_cast<uint32_t>(scale));
+            const int64_t page = int64_t(src[i]) * scale;
+            if (src[i] != nullPage && (page < 0 || page > INT32_MAX || page == nullPage)) return false;
+            dst[i] = src[i] == nullPage ? nullPage : static_cast<int32_t>(page);
         }
     }
-    std::fill(dst + input.width, dst + width, kNullBlock);
+    std::fill(dst + input.width, dst + width, nullPage);
+    return true;
 }
 
 // The native tags are Host physical rows, never logical token IDs.
@@ -84,30 +88,30 @@ inline bool PrepareRow(const Batch &b, const Demand &d, int64_t i)
     const auto *source = b.tables + i * b.width;
     const auto *resident = source + plane;
     const auto *hot = resident + plane;
-    const int pages = (length - 1) / kBlockSize + 1;
+    const int pages = (length - 1) / b.block + 1;
     if (pages > b.width) return false;
     auto *tags = d.tags + int64_t(row) * d.depth;
     auto *slot = d.slots + i * d.pitch;
-    auto *empty = d.empty + i * d.depth;
+    auto *empty = d.empty + i * ((d.depth + 127) / 128 * 128);
     auto *inverse = d.inverse + i * d.hostPages;
 
     int blocks = 0;
-    while (blocks < b.hot.width && hot[blocks] > 0) ++blocks;
-    const int capacity = blocks * kBlockSize;
-    if (capacity > d.depth || blocks > kMaxHotPages) return false;
+    while (blocks < b.hot.width && hot[blocks] != b.nullPage) ++blocks;
+    const int capacity = blocks * b.block;
+    if (capacity > d.depth || blocks > int64_t(kMaxSlots / b.block)) return false;
     if (meta[1]) std::fill_n(tags, d.depth, -1);
     int offloaded = 0;
     if (capacity) {
         std::fill_n(inverse, d.hostPages, -1);
         for (int page = 0; page < pages; ++page) {
-            const bool off = resident[page] == kNullBlock;
-            std::fill_n(slot + page * kBlockSize, kBlockSize, off ? kMiss : kResident);
+            const bool off = resident[page] == b.nullPage;
+            std::fill_n(slot + page * b.block, std::min(b.block, length - page * b.block), off ? kMiss : kResident);
             if (!off) continue;
             const int id = source[page];
             if (id <= 0 || id >= d.hostPages || inverse[id] >= 0 ||
-                (page + 1) * kBlockSize > length) return false;
-            inverse[id] = page * kBlockSize;
-            offloaded += kBlockSize;
+                (page + 1) * b.block > length) return false;
+            inverse[id] = page * b.block;
+            offloaded += b.block;
         }
     } else {
         if (b.lastPages[row] > 0) return false;
@@ -117,12 +121,12 @@ inline bool PrepareRow(const Batch &b, const Demand &d, int64_t i)
     int n = 0;
     for (int s = 0; s < capacity; ++s) {
         const int tag = tags[s];
-        const int base = tag >= 0 && tag / kBlockSize < d.hostPages ? inverse[tag / kBlockSize] : -1;
+        const int base = tag >= 0 && tag / b.block < d.hostPages ? inverse[tag / b.block] : -1;
         if (base < 0) {
             tags[s] = -1;
             empty[n++] = s;
         } else {
-            auto &entry = slot[base + tag % kBlockSize];
+            auto &entry = slot[base + tag % b.block];
             if (entry != kMiss) return false;
             entry = static_cast<int16_t>(s);
         }
@@ -135,10 +139,11 @@ inline bool PrepareRow(const Batch &b, const Demand &d, int64_t i)
 
 inline bool Prepare(const Batch &b, const Demand &d)
 {
+    if (b.block < 1 || b.block > 4096 || (b.block & (b.block - 1))) return false;
     const int64_t plane = b.capacity * b.width;
     const int32_t tokens = b.starts[b.rows];
     if (b.starts[0] != 0 || tokens < 0 || tokens > b.tokenRows) return false;
-    const int64_t budget = std::min(b.hot.width, kMaxHotPages);
+    const int64_t budget = std::min(b.hot.width, int64_t(kMaxSlots / b.block));
     int32_t valid = 0;
     for (int64_t i = 0; i < b.rows; ++i) {
         const int32_t begin = b.starts[i];
@@ -155,25 +160,25 @@ inline bool Prepare(const Batch &b, const Demand &d)
         auto *source = b.tables + i * b.width;
         auto *resident = source + plane;
         auto *hot = resident + plane;
-        const int64_t pages = (static_cast<int64_t>(b.lengths[i]) + kBlockSize - 1) / kBlockSize;
+        const int64_t pages = (static_cast<int64_t>(b.lengths[i]) + b.block - 1) / b.block;
         const int64_t limit = bound ? std::min(pages, b.resident.width) : 0;
         const auto *src = b.resident.data + row * b.resident.stride;
         int32_t misses = 0;
         for (int64_t j = 0; j < limit; ++j) {
-            misses += src[j] == kNullBlock;
+            misses += src[j] == b.nullPage;
         }
         if (bound) {
-            CopyRow(source, b.width, b.source, i, 1);
-            CopyRow(resident, b.width, b.resident, row, b.pageStride);
+            if (!CopyRow(source, b.width, b.source, i, 1, 0)) return false;
+            if (!CopyRow(resident, b.width, b.resident, row, b.pageStride, b.nullPage)) return false;
         } else {
-            std::fill_n(source, b.width, kNullBlock);
-            std::fill_n(resident, b.width, kNullBlock);
+            std::fill_n(source, b.width, 0);
+            std::fill_n(resident, b.width, b.nullPage);
         }
         if (bound && misses > 0) {
-            CopyRow(hot, b.width, b.hot, i, b.pageStride);
-            std::fill(hot + budget, hot + b.hot.width, kNullBlock);
+            if (!CopyRow(hot, b.width, b.hot, i, b.pageStride, b.nullPage)) return false;
+            std::fill(hot + budget, hot + b.hot.width, b.nullPage);
         } else {
-            std::fill_n(hot, b.width, kNullBlock);
+            std::fill_n(hot, b.width, b.nullPage);
         }
 
         const bool reset = bound && (b.lastPages[row] < 0 ||
@@ -185,7 +190,7 @@ inline bool Prepare(const Batch &b, const Demand &d)
         meta[3] = bound ? b.starts[i + 1] - begin : 0;
         meta[4] = bound ? b.lengths[i] : 0;
         if (!bound) meta[2] = meta[5] = 0;
-        if (bound && (meta[3] < 1 || meta[3] > 4 || meta[3] > meta[4] || valid != i + 1)) return false;
+        if (bound && (meta[3] < 1 || meta[3] > kMaxRoutes || meta[3] > meta[4] || valid != i + 1)) return false;
         // Use the unpublished output for scratch so this task needs no heap.
         b.ends[i] = misses;
     }

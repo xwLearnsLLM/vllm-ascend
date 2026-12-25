@@ -699,7 +699,7 @@ class AscendHiSparseFusedOps:
             )
             stride = self._page_stride(cache, layer_name)
             if demand:
-                self._load_native().hisparse_prepare_slots(*common, self.query_ends[:num_decodes], *extra, stride)
+                self._load_native().hisparse_prepare_plan(*common, self.query_ends[:num_decodes], *extra, stride)
             else:
                 self._load_native().hisparse_prepare_plan_v1(
                     *common,

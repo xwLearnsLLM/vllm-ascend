@@ -118,7 +118,7 @@ class Case:
         self.history = buf(b + 1).fill_(-1)
         ns = torch.ops._C_ascend
         self.prepare = partial(
-            ns.hisparse_prepare_slots,
+            ns.hisparse_prepare_plan,
             x.starts,
             device(np.arange(b).repeat(q)),
             x.seq,

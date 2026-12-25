@@ -1096,7 +1096,7 @@ def test_demand_query_rows(npu, heads, routes, length, reserve, group_size):
     ops = torch.ops._C_ascend
 
     def step():
-        ops.hisparse_prepare_slots(
+        ops.hisparse_prepare_plan(
             starts,
             requests,
             lengths,

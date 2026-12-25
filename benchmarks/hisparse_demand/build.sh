@@ -20,7 +20,7 @@ fi
 if [[ ${1:-} != host ]]; then
     (
         cd csrc
-        ops="hisparse_prepare_slots;hisparse_find_evict"
+        ops="hisparse_prepare_plan;hisparse_find_evict"
         ops+=";hisparse_fused_quant_lightning_indexer_hit"
         bash build.sh --pkg --ops="$ops" --soc="$soc" -j12
         shopt -s nullglob
