@@ -4,6 +4,9 @@
 
 #include <algorithm>
 #include <cstdint>
+#if defined(VLLM_HISPARSE_PREPARE_A3) && defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 namespace hisparse_slots {
 constexpr int32_t kMaxSlots = 32768;
@@ -72,6 +75,23 @@ struct Demand {
 constexpr int16_t kResident = -1;
 constexpr int16_t kMiss = -2;
 
+inline int32_t MissingPages(const int32_t *pages, int64_t count, int32_t nullPage)
+{
+    int64_t i = 0;
+    int32_t misses = 0;
+#if defined(VLLM_HISPARSE_PREPARE_A3) && defined(__aarch64__) && defined(__ARM_NEON)
+    const auto empty = vdupq_n_s32(nullPage);
+    auto sums = vdupq_n_u32(0);
+    for (; i + 4 <= count; i += 4) {
+        // Each matching lane is all ones. Subtracting the mask counts it once.
+        sums = vsubq_u32(sums, vceqq_s32(vld1q_s32(pages + i), empty));
+    }
+    misses = static_cast<int32_t>(vaddvq_u32(sums));
+#endif
+    for (; i < count; ++i) misses += pages[i] == nullPage;
+    return misses;
+}
+
 // Each active state row has exactly one writer. Skip padded rows even when
 // their state happens to refer to a live request.
 inline bool PrepareRow(const Batch &b, const Demand &d, int64_t i)
@@ -123,14 +143,25 @@ inline bool PrepareRow(const Batch &b, const Demand &d, int64_t i)
     }
 
     int n = 0;
+#ifdef VLLM_HISPARSE_PREPARE_A3
+    // Prepare validates power-of-two block sizes before entering the row workers.
+    const int shift = __builtin_ctz(static_cast<unsigned>(b.block));
+#endif
     for (int s = 0; s < capacity; ++s) {
         const int tag = tags[s];
+#ifdef VLLM_HISPARSE_PREPARE_A3
+        const int page = tag >> shift;
+        const int base = tag >= 0 && page < d.hostPages ? inverse[page] : -1;
+        const int offset = tag & (b.block - 1);
+#else
         const int base = tag >= 0 && tag / b.block < d.hostPages ? inverse[tag / b.block] : -1;
+        const int offset = tag % b.block;
+#endif
         if (base < 0) {
             tags[s] = -1;
             empty[n++] = s;
         } else {
-            auto &entry = slot[base + tag % b.block];
+            auto &entry = slot[base + offset];
             if (entry != kMiss) return false;
             entry = static_cast<int16_t>(s);
         }
@@ -168,10 +199,7 @@ inline bool Prepare(const Batch &b, const Demand &d, Schedule schedule)
         const int64_t pages = (static_cast<int64_t>(b.lengths[i]) + b.block - 1) / b.block;
         const int64_t limit = bound ? std::min(pages, b.resident.width) : 0;
         const auto *src = b.resident.data + row * b.resident.stride;
-        int32_t misses = 0;
-        for (int64_t j = 0; j < limit; ++j) {
-            misses += src[j] == b.nullPage;
-        }
+        const int32_t misses = MissingPages(src, limit, b.nullPage);
         if (bound) {
             if (!CopyRow(source, b.width, b.source, i, 1, 0)) return false;
             if (!CopyRow(resident, b.width, b.resident, row, b.pageStride, b.nullPage)) return false;
