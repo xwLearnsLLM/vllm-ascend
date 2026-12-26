@@ -209,6 +209,56 @@ static void TestSampledEviction() {
   }
 }
 
+static void TestSplitEviction() {
+  using namespace hisparse::demand;
+  constexpr int cap = 10240, length = 2 * cap, pages = length / 128 + 1;
+  int meta[] = {0, cap, 0, 4, length, length}, count = 0, source = 1;
+  std::vector<int> tags(cap), inverse(pages), plan(32768);
+  std::vector<uint16_t> scores(4 * length, 0);
+  std::vector<uint32_t> scratch(cap);
+  for (int i = 0; i < cap; ++i) {
+    tags[i] = i % 9 ? 128 + i : -1;
+    inverse[i / 128 + 1] = i / 128 * 128;
+    scores[i] = (i * 7) % 31;
+  }
+  Batch b{1,
+          1,
+          length,
+          4,
+          cap,
+          pages,
+          1,
+          425,
+          meta,
+          scores.data(),
+          plan.data(),
+          plan.data(),
+          &count,
+          &source,
+          inverse.data(),
+          tags.data(),
+          scratch.data(),
+          4};
+  auto initial = tags;
+  assert(Commit(b, 0));
+  auto expected = tags;
+  for (int workers : {1, 8}) {
+    std::copy(initial.begin(), initial.end(), tags.begin());
+    int largest = 0;
+    assert(Run(
+        b,
+        [&](int jobs, auto fn) {
+          largest = std::max(largest, jobs);
+          for (int i = jobs - 1; i >= 0; --i)
+            if (!fn(i)) return false;
+          return true;
+        },
+        workers));
+    assert(tags == expected);
+    assert(largest == (qlih::demand::POOL_SCORES && workers > 1 ? 2 : 1));
+  }
+}
+
 static void TestMixedEviction() {
   // The same scores are reused for each group. A stale high score in an
   // unused route or past a causal boundary must never protect a victim.
@@ -300,6 +350,7 @@ static void TestDemandGeometry() {
 }
 
 int main() {
+  TestSplitEviction();
   TestDemandGeometry();
   TestDemandSlots();
   TestMixedEviction();
