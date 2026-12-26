@@ -3,10 +3,14 @@
 #include "simd_primitives.h"
 
 namespace copy_sfa_pipeline {
-struct TileTask {
-    int query = 0, tile = -1, tick = 0, state = 0, valid = 0;
+// The scalar pipeline copies whole delay entries, including drain bubbles.
+// Keep the sentinel first and both 64-bit words naturally aligned.
+struct alignas(8) TileTask {
+    int tile = -1, query = 0, valid = 0;
+    uint8_t state = 0, parity = 0;
     bool first = false, last = false;
 };
+static_assert(sizeof(TileTask) == 16);
 
 template<class Context, class Refiller, int QueryHeads = Heads>
 class VectorPipeline {
@@ -14,36 +18,40 @@ class VectorPipeline {
     // dimension of the dual-destination QK/PV and softmax changes.
     static constexpr int Rows = QueryHeads / 2;
     const Context& a;
-    int core, sub, kvCursor = 0, probabilityCursor = 0, tick = 0, cacheHint = 0;
+    int core, sub, kvCursor = 0, probabilityCursor = 0, tick = 0;
     TileTask delay[DelayDepth];
     Refiller refill;
 
+    __aicore__ inline int OutputWidth() const {
+        return QueryHeads == 32 ? a.heads : QueryHeads;
+    }
+    __aicore__ inline int OutputRows() const {
+        return Max(0, Min(Rows, OutputWidth() - sub * Rows));
+    }
+
     __aicore__ inline void Gather16(__ubuf__ uint8_t* raw, int lock,
                                   __gm__ int32_t* physical) {
-        int64_t first[8], second[8], low[8], distance[8];
-        bool pairs = true;
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            first[i] = PhysicalRowOffset(a, physical[i * 2]);
-            second[i] = PhysicalRowOffset(a, physical[i * 2 + 1]);
-            low[i] = first[i] < second[i] ? first[i] : second[i];
-            distance[i] = first[i] < second[i] ? second[i] - first[i] : first[i] - second[i];
-            pairs = pairs && distance[i] >= RowBytes && distance[i] - RowBytes <= 549755813887LL;
-        }
-        // Sorting inside each pair is safe: QK, softmax and PV see the SAME order.
-        // A repeated last valid row (partial tile) disables pairing for this group.
-        // All 16 rows share a raw buffer. Release it only after the last DMA.
+        // Each aligned map stripe contains (low row, row gap) pairs.
+        auto pairs = reinterpret_cast<__gm__ const uint64_t*>(physical);
         asc_lock(PIPE_MTE2, lock);
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            if (pairs) {
-                cannbotdsl_92::cannbotdsl_copy_gm2ub_align(raw + i * 2 * RawPitch,
-                    a.hbm + low[i], 2, RowBytes, 0, 0, false, uint8_t(cacheHint), uint64_t(distance[i]), RawPitch);
+            auto dst = raw + i * 2 * RawPitch;
+            const uint64_t pair = pairs[i];
+            auto src = a.hbm + int64_t(uint32_t(pair)) * RowBytes;
+            // The 39-bit DMA field excludes the first row. Check in row
+            // units, independent of address arithmetic; zero wraps out.
+            constexpr uint64_t MaxGapRows = 1 + ((1ULL << 39) - 1) / RowBytes;
+            const uint64_t gapRows = pair >> 32;
+            const uint64_t gap = gapRows * RowBytes;
+            if (gapRows - 1 < MaxGapRows) {
+                cannbotdsl_92::cannbotdsl_copy_gm2ub_align(dst, src,
+                    2, RowBytes, 0, 0, false, uint8_t(0), gap, RawPitch);
             } else {
-                cannbotdsl_92::cannbotdsl_copy_gm2ub_align(raw + i * 2 * RawPitch,
-                    a.hbm + first[i], 1, RowBytes, 0, 0, false, uint8_t(cacheHint), uint64_t(0), 0);
-                cannbotdsl_92::cannbotdsl_copy_gm2ub_align(raw + (i * 2 + 1) * RawPitch,
-                    a.hbm + second[i], 1, RowBytes, 0, 0, false, uint8_t(cacheHint), uint64_t(0), 0);
+                cannbotdsl_92::cannbotdsl_copy_gm2ub_align(dst, src,
+                    1, RowBytes, 0, 0, false, uint8_t(0), uint64_t(0), 0);
+                cannbotdsl_92::cannbotdsl_copy_gm2ub_align(dst + RawPitch, src + gap,
+                    1, RowBytes, 0, 0, false, uint8_t(0), uint64_t(0), 0);
             }
         }
         asc_unlock(PIPE_MTE2, lock);
@@ -52,11 +60,12 @@ class VectorPipeline {
     __aicore__ inline void PrepareKvHalf(const TileTask& task, int half) {
         const int rawLock = 3 + half;
         auto raw = Raw(half);
-        auto rows = a.physicalRows + int64_t(core + task.query) * TopK + task.tile * TileRows + half * 64 + sub * 32;
+        auto rows = a.physicalRows + int64_t(core + PlanRow(a, task.query)) * TopK +
+                    task.tile * TileRows + half * 64 + sub * 32;
         Gather16(raw, rawLock, rows);
         Gather16(raw + 16 * RawPitch, rawLock, rows + 16);
         asc_lock(PIPE_V, rawLock); asc_lock(PIPE_V, 5);
-        simd::DequantFirst16((__ubuf__ float*)raw, raw, Dequant(0), (__ubuf__ bfloat16_t*)raw);
+        simd::Dequant16(raw, Dequant(0));
         asc_unlock(PIPE_V, 5); asc_unlock(PIPE_V, rawLock);
         const int ready = half * KvDepth + kvCursor;
         asc_sync_intra_wait(PIPE_MTE3, ready);
@@ -64,7 +73,7 @@ class VectorPipeline {
         asc_copy_ub2l1(Kv(half, kvCursor) + sub * 512, Dequant(0), 36, 16, 1, 48);
         asc_unlock(PIPE_MTE3, 5);
         asc_lock(PIPE_V, rawLock); asc_lock(PIPE_V, 6);
-        simd::DequantSecond16((__ubuf__ float*)raw, raw, Dequant(1), (__ubuf__ bfloat16_t*)raw);
+        simd::Dequant16(raw + 16 * RawPitch, Dequant(1));
         asc_unlock(PIPE_V, 6); asc_unlock(PIPE_V, rawLock);
         asc_lock(PIPE_MTE3, 6);
         asc_copy_ub2l1(Kv(half, kvCursor) + (sub * 2 + 1) * 256, Dequant(1), 36, 16, 1, 48);
@@ -75,15 +84,19 @@ class VectorPipeline {
     __aicore__ inline void Softmax(const TileTask& task) {
         auto maximum = MaxState(task.state);
         auto sum = SumState(task.state);
-        auto correction = Correction(task.tick % 2);
+        auto correction = Correction(task.parity);
         asc_sync_intra_wait(PIPE_V, 14);
         asc_lock(PIPE_V, 2);
         if (task.valid == TileRows) {
-            if (task.first) simd::SoftmaxFirst<Rows>(maximum, Scores(), sum, a.scale, Probability());
-            else simd::SoftmaxNext<Rows>(maximum, sum, a.scale, Scores(), correction, Probability());
+            if (task.first) simd::OnlineSoftmax<Rows, true, false>(
+                Scores(), maximum, sum, correction, Probability(), a.scale, task.valid);
+            else simd::OnlineSoftmax<Rows, false, false>(
+                Scores(), maximum, sum, correction, Probability(), a.scale, task.valid);
         } else {
-            if (task.first) simd::SoftmaxFirstMasked<Rows>(task.valid, maximum, Scores(), sum, a.scale, Probability());
-            else simd::SoftmaxNextMasked<Rows>(maximum, sum, a.scale, task.valid, Scores(), correction, Probability());
+            if (task.first) simd::OnlineSoftmax<Rows, true, true>(
+                Scores(), maximum, sum, correction, Probability(), a.scale, task.valid);
+            else simd::OnlineSoftmax<Rows, false, true>(
+                Scores(), maximum, sum, correction, Probability(), a.scale, task.valid);
         }
         asc_unlock(PIPE_V, 2);
         asc_sync_intra_arrive(PIPE_V, 14);
@@ -99,61 +112,72 @@ class VectorPipeline {
             asc_unlock(PIPE_MTE3, 2);
             asc_sync_intra_arrive(PIPE_MTE3, event);
         }
-        if (task.last) simd::FinalizeStatistics<Rows>(maximum, sum, a.scale);
         probabilityCursor = (probabilityCursor + 1) % KvDepth;
     }
 
     __aicore__ inline void Update(const TileTask& task) {
-        // First PV goes straight to accumulator; following PV goes to +8192 floats.
-        if (task.first) {
-            #pragma unroll
-            for (int half = 0; half < 2; ++half) {
-                asc_sync_intra_wait(PIPE_V, 12 + half);
-                asc_lock(PIPE_V, half);
-                simd::TouchAccumulator(Pv(half));
-                asc_unlock(PIPE_V, half);
-                if (!task.last) asc_sync_intra_arrive(PIPE_V, 12 + half);
-            }
-        }
         #pragma unroll
         for (int half = 0; half < 2; ++half) {
+            // The first PV already occupies the accumulator. Its consumer
+            // only needs to release the event for the next (+8192) PV.
+            asc_sync_intra_wait(PIPE_V, 12 + half);
             if (task.last) {
-                if (!task.first) asc_sync_intra_wait(PIPE_V, 12 + half);
                 asc_lock(PIPE_V, half);
-                if (task.first) simd::NormalizeOutput<Rows>(SumState(task.state), Pv(half), (__ubuf__ bfloat16_t*)Pv(half));
-                else simd::UpdateFinalOutput<Rows>(Correction(task.tick % 2), SumState(task.state),
-                    Pv(half), Pv(half), (__ubuf__ bfloat16_t*)Pv(half));
+                auto sum = SumState(task.state);
+                if (task.first) simd::Accumulate<Rows, true, true>(Pv(half), Correction(task.parity), sum);
+                else simd::Accumulate<Rows, false, true>(Pv(half), Correction(task.parity), sum);
                 asc_unlock(PIPE_V, half);
                 asc_lock(PIPE_MTE3, half);
-                cannbotdsl_92::cannbotdsl_copy_ub2gm_align(
-                    a.output + (int64_t(task.query) * QueryHeads + sub * Rows) * ValueDim + half * 256,
-                    (__ubuf__ bfloat16_t*)Pv(half) + 16384, Rows, 512, uint8_t(4), uint64_t(1024), 1024);
+                // Even a subcore with no output heads gathers KV and must
+                // release the PV event. Only suppress its GM store.
+                if (OutputRows())
+                    cannbotdsl_92::cannbotdsl_copy_ub2gm_align(
+                        a.output + (int64_t(task.query) * OutputWidth() + sub * Rows) * ValueDim + half * 256,
+                        (__ubuf__ bfloat16_t*)Pv(half) + 16384, OutputRows(), 512, uint8_t(4), uint64_t(1024), 1024);
                 asc_unlock(PIPE_MTE3, half);
                 asc_sync_intra_arrive(PIPE_MTE3, 12 + half);
-            } else if (!task.first) {
-                asc_sync_intra_wait(PIPE_V, 12 + half);
-                asc_lock(PIPE_V, half);
-                simd::UpdateOutput<Rows>(Correction(task.tick % 2), Pv(half), Pv(half));
-                asc_unlock(PIPE_V, half);
+            } else {
+                if (!task.first) {
+                    asc_lock(PIPE_V, half);
+                    simd::Accumulate<Rows, false, false>(Pv(half), Correction(task.parity), SumState(task.state));
+                    asc_unlock(PIPE_V, half);
+                }
                 asc_sync_intra_arrive(PIPE_V, 12 + half);
             }
         }
     }
 
+    __aicore__ inline void ZeroQuery(int query) {
+        // Dedicated scratch above the refill buffer; no tile state or
+        // cube events belong to an empty query.
+        auto row = Ub<bfloat16_t>(250624);
+        asc_lock(PIPE_V, 8);
+        simd::ZeroOutputRow(row);
+        asc_unlock(PIPE_V, 8);
+        asc_lock(PIPE_MTE3, 8);
+        for (int head = 0; head < OutputRows(); ++head)
+            cannbotdsl_92::cannbotdsl_copy_ub2gm_align(
+                a.output + (int64_t(query) * OutputWidth() + sub * Rows + head) * ValueDim,
+                row, 1, 1024, uint8_t(0), uint64_t(0), 0);
+        asc_unlock(PIPE_MTE3, 8);
+    }
+
     __aicore__ inline void Step(TileTask task) {
+        // Read the retiring tile before recycling its slot. Default tasks
+        // are bubbles, so startup and drain follow the same schedule.
+        const auto output = delay[tick % DelayDepth];
         delay[tick % DelayDepth] = task;
         const auto dequant = delay[(tick + DelayDepth - 1) % DelayDepth];
         const auto softmax = delay[(tick + DelayDepth - 3) % DelayDepth];
-        const auto output = delay[(tick + DelayDepth - 4) % DelayDepth];
-        const bool hasKv = tick >= 1 && dequant.tile >= 0;
+        const bool hasKv = dequant.tile >= 0;
         if (hasKv) PrepareKvHalf(dequant, 0);
-        if (tick >= 3 && softmax.tile >= 0) Softmax(softmax);
+        if (softmax.tile >= 0) Softmax(softmax);
         if (hasKv) {
             PrepareKvHalf(dequant, 1);
             kvCursor = (kvCursor + 1) % KvDepth;
             if (refill.enabled) refill.Submit(refill.budget);
         }
-        if (tick >= 4 && output.tile >= 0) Update(output);
+        if (output.tile >= 0) Update(output);
         if (hasKv && refill.enabled) refill.Complete();
         ++tick;
     }
@@ -165,49 +189,34 @@ public:
         asc_sync_intra_arrive(PIPE_V, 14);
         asc_sync_intra_arrive(PIPE_V, 13);
         asc_sync_intra_arrive(PIPE_V, 12);
-        // First-fill/large union stays a single kernel, copying before attention.
-        refill.Prepare();
         MapQueries(a, range, core, sub);
-        // Preserve the reference's large unique working-set cache hint.
-        if (int64_t(Min(a.queries * TopK, PhysicalCacheRows(a))) * RowBytes >= 268435456LL && a.queries <= a.batch) {
-            int previous = 0, largest = 0;
-            for (int b = 0; b < a.batch; ++b) { largest = Max(largest, a.queryEnds[b] - previous); previous = a.queryEnds[b]; }
-            if (largest <= 1) cacheHint = 4;
-        }
         int state = 0;
         for (int query = range.begin; query < range.end; ++query) {
-            int valid = ValidCount(a, query, RequestOf(a, query));
+            int valid = ValidCount(a, query);
+            if (!valid) {
+                ZeroQuery(query);
+                continue;
+            }
             int tiles = (valid + TileRows - 1) / TileRows;
             int misses = refill.QueryMisses(query);
             int tile = Min(tiles, (misses + TileRows - 1) / TileRows);
             if (tile == tiles) tile = 0;
             for (int index = 0; index < tiles; ++index) {
-                if (refill.enabled && tile * TileRows < misses) refill.Finish();
                 TileTask task;
-                task.query = query; task.tile = tile; task.tick = tick; task.state = state % 2;
+                task.query = query; task.tile = tile; task.parity = tick % 2; task.state = state % 2;
                 task.valid = Min(TileRows, valid - tile * TileRows);
                 task.first = index == 0; task.last = index == tiles - 1;
                 Step(task);
+                // Step only gathers the preceding tile. Drain after its
+                // independent work, before the next tick consumes this tile.
+                if (refill.enabled && tile * TileRows < misses) refill.Finish();
                 if (++tile == tiles) tile = 0;
             }
-            if (tiles) ++state;
+            ++state;
         }
-        for (int i = 0; i < 4; ++i) Step(TileTask{});
+        for (int i = 0; i < DelayDepth; ++i) Step(TileTask{});
         // Idle AIVs must also publish/drain union copies and join the barrier.
         if (refill.enabled) refill.Finish();
-        for (int query = range.begin; query < range.end; ++query) {
-            if (ValidCount(a, query, RequestOf(a, query))) continue;
-            asc_lock(PIPE_V, 8);
-            simd::ZeroOutputRow(Ub<bfloat16_t>(250624));
-            asc_unlock(PIPE_V, 8);
-            for (int head = 0; head < Rows; ++head) {
-                asc_lock(PIPE_MTE3, 8);
-                cannbotdsl_92::cannbotdsl_copy_ub2gm_align(
-                    a.output + (int64_t(query) * QueryHeads + sub * Rows + head) * ValueDim,
-                    Ub<bfloat16_t>(250624), 1, 1024, uint8_t(0), uint64_t(0), 0);
-                asc_unlock(PIPE_MTE3, 8);
-            }
-        }
         #pragma unroll
         for (int id = 0; id < 12; ++id) asc_sync_intra_wait(PIPE_MTE3, id);
     }

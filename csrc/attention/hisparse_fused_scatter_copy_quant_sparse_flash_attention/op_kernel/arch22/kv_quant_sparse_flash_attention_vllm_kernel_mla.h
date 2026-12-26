@@ -76,7 +76,7 @@ public:
 				                __gm__ uint8_t *gmTiling, TPipe *tPipe);
 
     __aicore__ inline typename QSFAT::GatherPolicy &Gather() { return vectorService.gather; }
-    __aicore__ inline void Process();
+    __aicore__ inline void Process(bool shareOwners = false);
 
 private:
     static constexpr bool PAGE_ATTENTION = QSFAT::pageAttention;
@@ -128,7 +128,6 @@ private:
     uint32_t aiCoreIdx = 0U;
     uint32_t usedCoreNum = 0U;
     uint64_t stripedTaskCount_ = 0;
-    uint32_t preparedKvPages_ = 0;
 
     __gm__ uint8_t *keyPtr = nullptr;
     __gm__ uint8_t *valuePtr = nullptr;
@@ -170,14 +169,11 @@ private:
 
     // ================================Init functions==================================
     __aicore__ inline void InitTilingData();
-    __aicore__ inline void InitCalcParamsEach();
-    __aicore__ inline uint32_t SelectPreparedKvPages(uint32_t queryCount);
     __aicore__ inline void InitBuffers();
     __aicore__ inline void InitActualSeqLen(__gm__ uint8_t *actualSeqLengthsQ, __gm__ uint8_t *actualSeqLengths);
     __aicore__ inline void InitOutputSingleCore();
     // ================================Process functions================================
-    __aicore__ inline void ProcessBalance();
-    __aicore__ inline void ProcessStripedQueries();
+    __aicore__ inline void ProcessStripedQueries(bool shareOwners);
     __aicore__ inline void ProcessQuery(uint32_t query, bool last, bool &first, uint32_t &loop,
                                         RunInfo extraInfo[QSFA_PRELOAD_TASK_CACHE_SIZE]);
     __aicore__ inline void PreloadPipeline(uint32_t loop, uint64_t s2Start, uint64_t s2LoopIdx,
@@ -191,10 +187,8 @@ private:
     __aicore__ inline void CalcMSizeInfo(RunInfo &info);
     __aicore__ inline void CalcFirstTensorOffsets(RunInfo &info, uint64_t qsfaActualSeqQPrefixSum,
                                                   uint64_t actualSeqKVPrefixSum);
-    __aicore__ inline void GetAxisStartIdx(uint32_t bN2EndPrev, uint32_t gS1EndPrev, uint32_t s2EndPrev);
     __aicore__ inline uint64_t GetBalanceActualSeqLengths(GlobalTensor<int32_t> &actualSeqLengths, uint32_t bIdx);
     __aicore__ inline uint32_t GetActualSeqLenKV(uint32_t bIdx);
-    __aicore__ inline void GetBN2Idx(uint32_t bN2Idx, uint32_t &bIdx, uint32_t &n2Idx);
     __aicore__ inline void GetPreNextTokensLeftUp();
     __aicore__ inline void UpdateInner(uint32_t &s2End, uint32_t &curS2End, uint32_t s1Idx, bool isEnd);
     // ================================Mm1==============================================
@@ -597,11 +591,11 @@ __aicore__ inline void KvQuantSparseFlashAttentionVllmMla<QSFAT>::Init(__gm__ ui
     InitActualSeqLen(actualSeqLengthsQ, actualSeqLengths);
     topKGm.SetGlobalBuffer((__gm__ int32_t *)sparseIndices);
 
-    // 初始化计算参数
-    InitCalcParamsEach();
-    if constexpr (QSFAT::customGather) {
-        if (aiCoreIdx >= usedCoreNum) return;
-    }
+    static_assert(QSFAT::customGather, "CopySFA requires the HiSparse gather policy");
+    // Active TND rows are whole queries, including graph replay with padding.
+    stripedTaskCount_ = constInfo.qSeqSize;
+    usedCoreNum = Min(usedCoreNum, constInfo.qSeqSize);
+    if (aiCoreIdx >= usedCoreNum) return;
     keyPtr = key;
     valuePtr = value;
     pipe = tPipe;
@@ -624,19 +618,6 @@ __aicore__ inline void KvQuantSparseFlashAttentionVllmMla<QSFAT>::Init(__gm__ ui
     if constexpr (PAGE_ATTENTION) {
         blockTableGm.SetGlobalBuffer((__gm__ int32_t *)blockTable);
     }
-    if constexpr (TEMPLATE_MODE == V_TEMPLATE && LAYOUT_T == QSFA_LAYOUT::TND && PAGE_ATTENTION &&
-                  IsSameType<K_ROPE_T, bfloat16_t>::value) {
-        const uint32_t pages = tilingData->baseParams.kvWorkspacePages;
-        if ASCEND_IS_AIV {
-            if (preparedKvPages_ != 0) {
-                vectorService.InitWorkspaceKv(workspace, preparedKvPages_);
-            }
-        }
-        // Keep the host-planned offsets when padded query capacity overestimates reuse.
-        workspace += static_cast<uint64_t>(pages) * constInfo.kvCacheBlockSize * (headDim + headDimRope) *
-                     sizeof(K_ROPE_T);
-    }
-
     // workspace 内存排布
     // |Q--|mm1ResGm(存S)|vec1ResGm(存A1,A2)|mm2ResGm(存O)|vec2ResGm
     // |Core0_Q1-Core0_Q2-Core1_Q1-Core1_Q2....Core32_Q1-Core32_Q2|Core0_mmRes
@@ -684,7 +665,7 @@ __aicore__ inline void KvQuantSparseFlashAttentionVllmMla<QSFAT>::Init(__gm__ ui
         vectorService.InitParams(constInfo, tilingData);
         vectorService.InitMm2ResInt32GmGlobalTensor(mm2ResInt32Gm);
         if constexpr (TEMPLATE_MODE == V_TEMPLATE) {
-            vectorService.InitVec0GlobalTensor(kvValidSizeGm_, kvMergeGm_, kRopeGm, keyGm, blockTableGm);
+            vectorService.InitVec0GlobalTensor(kvValidSizeGm_, kvMergeGm_);
         }
         vectorService.InitVec1GlobalTensor(mm1ResGm, vec1ResGm, actualSeqLengthsQGm,
                                            actualSeqLengthsKVGm, lseMaxFdGm, lseSumFdGm, topKGm,
@@ -702,127 +683,6 @@ __aicore__ inline void KvQuantSparseFlashAttentionVllmMla<QSFAT>::Init(__gm__ ui
     // 要在InitParams之后执行
     if (pipe != nullptr) {
         InitBuffers();
-    }
-}
-
-template <typename QSFAT>
-__aicore__ inline uint32_t KvQuantSparseFlashAttentionVllmMla<QSFAT>::SelectPreparedKvPages(uint32_t queryCount)
-{
-    const uint32_t pages = tilingData->baseParams.kvWorkspacePages;
-    const uint32_t minReads = tilingData->baseParams.kvWorkspaceMinReads;
-    const uint64_t rowStride = constInfo.sparseBlockCount;
-    if (pages == 0 || minReads == 0 || queryCount == 0 || queryCount > constInfo.qSeqSize ||
-        queryCount * rowStride < minReads) {
-        return 0;
-    }
-
-    // The sparse index contract uses a valid prefix followed by sentinel values.
-    // Sample three rows to avoid preparing all pages for short prefixes.
-    const uint32_t slot = (minReads - 1) / queryCount;
-    if (topKGm.GetValue((queryCount - 1) * rowStride + slot) >= 0 ||
-        topKGm.GetValue((queryCount / 2) * rowStride + slot) >= 0 || topKGm.GetValue(slot) >= 0) {
-        return pages;
-    }
-    return 0;
-}
-
-template <typename QSFAT> __aicore__ inline void KvQuantSparseFlashAttentionVllmMla<QSFAT>::InitCalcParamsEach()
-{
-    if constexpr (QSFAT::customGather) {
-        // CopySFA provides a dense active TND prefix, with one whole query per task.
-        stripedTaskCount_ = constInfo.qSeqSize;
-        usedCoreNum = Min(usedCoreNum, constInfo.qSeqSize);
-        return;
-    }
-    // 计算总的基本块
-    uint32_t totalBaseNum = 0;
-    uint32_t s1GBaseSize = constInfo.gSize;
-    uint32_t actBatchS2 = 1;
-    uint32_t coreNum = GetBlockNum();
-    uint32_t actBatchS1 = 1;
-    uint32_t currCoreIdx = aiCoreIdx;
-    for (uint32_t bIdx = 0; bIdx < constInfo.batchSize; bIdx++) {
-        uint32_t actBatchS1 = GetBalanceActualSeqLengths(actualSeqLengthsQGm, bIdx);
-        if (actBatchS1 < constInfo.qSeqSize) {
-            constInfo.needInit = true;
-        }
-        totalBaseNum += actBatchS1 * actBatchS2 ;
-    }
-    if constexpr (TEMPLATE_MODE == V_TEMPLATE && LAYOUT_T == QSFA_LAYOUT::TND && PAGE_ATTENTION &&
-                  IsSameType<K_ROPE_T, bfloat16_t>::value) {
-        preparedKvPages_ = SelectPreparedKvPages(totalBaseNum);
-    }
-    uint32_t avgBaseNum = 1;
-    if (totalBaseNum > coreNum) {
-        avgBaseNum = (totalBaseNum + coreNum - 1) / coreNum;
-    } else {
-        usedCoreNum = totalBaseNum;
-    }
-    if (aiCoreIdx >= usedCoreNum) {
-        return;
-    }
-    if constexpr (LAYOUT_T == QSFA_LAYOUT::TND && PAGE_ATTENTION && TEMPLATE_MODE == V_TEMPLATE && !QSFAT::noRope) {
-        // Stripe longer workloads across cores to balance the final wave.
-        if (constInfo.gSize == 64 && constInfo.kvHeadNum == 1 && constInfo.sparseBlockSize == 1 &&
-            constInfo.sparseBlockCount <= 2560 && constInfo.batchSize > 1 &&
-            constInfo.actualLenDimsQ >= constInfo.batchSize && s1GBaseSize == constInfo.mBaseSize &&
-            totalBaseNum > 2ULL * usedCoreNum) {
-            stripedTaskCount_ = totalBaseNum;
-            constInfo.s2Start = 0;
-            constInfo.s2End = 0;
-            constInfo.coreStartKVSplitPos = 0;
-            return;
-        }
-    }
-    // 计算当前核的基本块
-    uint32_t accumBaseNum = 0; // 当前累积的基本块数
-    uint32_t targetBaseNum = 0;
-    uint32_t lastValidBIdx = 0;
-    uint32_t lastValidactBatchS1 = 0;
-    bool setStart = false;
-    targetBaseNum = (currCoreIdx + 1) * avgBaseNum; // 计算当前的目标权重
-    uint32_t targetStartBaseNum = targetBaseNum-avgBaseNum;
-    for (uint32_t bN2Idx = 0; bN2Idx < constInfo.batchSize * constInfo.kvHeadNum; bN2Idx++) {
-        uint32_t bIdx = bN2Idx / constInfo.kvHeadNum;
-        actBatchS1 = GetBalanceActualSeqLengths(actualSeqLengthsQGm, bIdx);
-        for (uint32_t s1GIdx = 0; s1GIdx < actBatchS1; s1GIdx++) {
-            accumBaseNum += 1;
-            if (!setStart && accumBaseNum >= targetStartBaseNum) {
-                constInfo.bN2Start = bN2Idx;
-                constInfo.gS1Start = s1GIdx;
-                setStart = true;
-            }
-            if (accumBaseNum >= targetBaseNum) {
-                // 更新当前核的End分核信息
-                constInfo.bN2End = bN2Idx;
-                constInfo.gS1End = s1GIdx;
-                constInfo.coreStartKVSplitPos = 0;
-                constInfo.s2End = 0;
-                if (aiCoreIdx != 0) {
-                    GetAxisStartIdx(constInfo.bN2Start, constInfo.gS1Start, 0);
-                }
-                return;
-            }
-        }
-	    if ((actBatchS1 > 0) && (actBatchS2 > 0)) {
-            lastValidactBatchS1 = actBatchS1;
-            lastValidBIdx = bIdx;
-        }
-    }
-    if (!setStart) {
-        constInfo.bN2Start = lastValidBIdx;
-        constInfo.gS1Start = lastValidactBatchS1 - 1;
-    }
-    if (accumBaseNum < targetBaseNum) {
-		// 更新最后一个核的End分核信息
-        constInfo.bN2End = lastValidBIdx;
-        constInfo.gS1End = lastValidactBatchS1-1;
-        constInfo.s2End = 0;
-        constInfo.coreStartKVSplitPos = 0;
-        if (aiCoreIdx != 0) {
-            GetAxisStartIdx(constInfo.bN2Start, constInfo.gS1Start, 0);
-        }
-        return;
     }
 }
 
@@ -999,19 +859,8 @@ __aicore__ inline void KvQuantSparseFlashAttentionVllmMla<QSFAT>::ComputeMm2(con
     }
 }
 
-template <typename QSFAT> __aicore__ inline void KvQuantSparseFlashAttentionVllmMla<QSFAT>::Process()
+template <typename QSFAT> __aicore__ inline void KvQuantSparseFlashAttentionVllmMla<QSFAT>::Process(bool shareOwners)
 {
-    if constexpr (TEMPLATE_MODE == V_TEMPLATE && LAYOUT_T == QSFA_LAYOUT::TND && PAGE_ATTENTION &&
-                  IsSameType<K_ROPE_T, bfloat16_t>::value) {
-        if (preparedKvPages_ != 0) {
-            if ASCEND_IS_AIV {
-                if (aiCoreIdx < usedCoreNum) {
-                    vectorService.PrepareWorkspaceKv(preparedKvPages_, GetBlockIdx(), usedCoreNum * 2);
-                }
-            }
-            AscendC::SyncAll<false>();
-        }
-    }
     if (aiCoreIdx < usedCoreNum) {
         if ASCEND_IS_AIC {
             matmulService.AllocEventID();
@@ -1019,11 +868,7 @@ template <typename QSFAT> __aicore__ inline void KvQuantSparseFlashAttentionVllm
             vectorService.AllocEventID();
             vectorService.InitSoftmaxDefaultBuffer();
         }
-        if (stripedTaskCount_ != 0) {
-            ProcessStripedQueries();
-        } else {
-            ProcessBalance();
-        }
+        ProcessStripedQueries(shareOwners);
 
         if ASCEND_IS_AIC {
             matmulService.FreeEventID();
@@ -1034,55 +879,7 @@ template <typename QSFAT> __aicore__ inline void KvQuantSparseFlashAttentionVllm
 }
 
 template <typename QSFAT>
-__aicore__ inline void KvQuantSparseFlashAttentionVllmMla<QSFAT>::GetBN2Idx(uint32_t bN2Idx, uint32_t &bIdx,
-                                                                          uint32_t &n2Idx)
-{
-    bIdx = bN2Idx / kvHeadNum;
-    n2Idx = bN2Idx % kvHeadNum;
-}
-
-template <typename QSFAT> __aicore__ inline void KvQuantSparseFlashAttentionVllmMla<QSFAT>::ProcessBalance()
-{
-    RunInfo extraInfo[QSFA_PRELOAD_TASK_CACHE_SIZE];
-    uint32_t gloop = 0;
-    int gS1LoopEnd;
-    bool globalLoopStart = true;
-    if ASCEND_IS_AIC {
-        // CrossCoreSetFlag<ConstInfo::QSFA_SYNC_MODE2, PIPE_FIX>(constInfo.syncC2V1);
-        if constexpr (TEMPLATE_MODE == V_TEMPLATE) {
-            CrossCoreSetFlag<ConstInfo::QSFA_SYNC_MODE2, PIPE_MTE2>(3);
-            CrossCoreSetFlag<ConstInfo::QSFA_SYNC_MODE2, PIPE_MTE2>(3);
-            CrossCoreSetFlag<ConstInfo::QSFA_SYNC_MODE2, PIPE_MTE2>(3);
-            CrossCoreSetFlag<ConstInfo::QSFA_SYNC_MODE2, PIPE_MTE2>(3);
-        }
-    }
-    for (uint32_t qsfaBN2LoopIdx = constInfo.bN2Start; qsfaBN2LoopIdx <= constInfo.bN2End; qsfaBN2LoopIdx++) {
-        GetBN2Idx(qsfaBN2LoopIdx, tempLoopInfo.bIdx, tempLoopInfo.n2Idx);
-        GetActualSeqLen(tempLoopInfo.bIdx); // 获取actualSeqLength及ActualSeqLengthKV
-        GetPreNextTokensLeftUp();
-        if (tempLoopInfo.actS1Size == 0) {
-            continue;
-        }
-        int gS1SplitNum = (tempLoopInfo.actS1Size * constInfo.gSize + constInfo.mBaseSize - 1) / constInfo.mBaseSize;
-        gS1LoopEnd = (qsfaBN2LoopIdx == constInfo.bN2End) ? constInfo.gS1End : gS1SplitNum - 1;
-        for (uint32_t qsfaGS1LoopIdx = constInfo.gS1Start; qsfaGS1LoopIdx <= gS1LoopEnd; qsfaGS1LoopIdx++) {
-            const bool last = qsfaBN2LoopIdx == constInfo.bN2End && qsfaGS1LoopIdx == constInfo.gS1End;
-            ProcessQuery(qsfaGS1LoopIdx, last, globalLoopStart, gloop, extraInfo);
-        }
-        constInfo.gS1Start = 0;
-    }
-    if ASCEND_IS_AIV {
-        if constexpr (TEMPLATE_MODE == V_TEMPLATE) {
-            CrossCoreWaitFlag(3);
-            CrossCoreWaitFlag(3);
-            CrossCoreWaitFlag(3);
-            CrossCoreWaitFlag(3);
-        }
-    }
-}
-
-template <typename QSFAT>
-__aicore__ inline void KvQuantSparseFlashAttentionVllmMla<QSFAT>::ProcessStripedQueries()
+__aicore__ inline void KvQuantSparseFlashAttentionVllmMla<QSFAT>::ProcessStripedQueries(bool shareOwners)
 {
     constexpr uint32_t mergeSlots = 4;
     RunInfo extraInfo[QSFA_PRELOAD_TASK_CACHE_SIZE];
@@ -1094,11 +891,21 @@ __aicore__ inline void KvQuantSparseFlashAttentionVllmMla<QSFAT>::ProcessStriped
         }
     }
 
-    // Round-robin query assignment avoids idle cores in the final wave.
+    // Stripe read-only attention for shared L2 hits. Only in-flight copies
+    // benefit from keeping adjacent routes on one core to reuse owner bits.
+    uint64_t begin = aiCoreIdx, end = stripedTaskCount_;
+    uint32_t stride = usedCoreNum;
+    if (shareOwners) {
+        const uint32_t tasks = static_cast<uint32_t>(stripedTaskCount_); // active TND rows
+        const uint32_t count = tasks / usedCoreNum, extra = tasks % usedCoreNum;
+        begin = aiCoreIdx * count + Min(aiCoreIdx, extra);
+        end = begin + count + (aiCoreIdx < extra);
+        stride = 1;
+    }
     uint32_t batch = 0;
     uint64_t prefix = 0;
     uint64_t next = actualSeqLengthsQGm.GetValue(batch);
-    for (uint64_t task = aiCoreIdx; task < stripedTaskCount_; task += usedCoreNum) {
+    for (uint64_t task = begin; task < end; task += stride) {
         while (task >= next && batch + 1 < constInfo.batchSize) {
             prefix = next;
             next = actualSeqLengthsQGm.GetValue(++batch);
@@ -1109,7 +916,7 @@ __aicore__ inline void KvQuantSparseFlashAttentionVllmMla<QSFAT>::ProcessStriped
             GetActualSeqLen(batch);
             GetPreNextTokensLeftUp();
         }
-        const bool last = task + usedCoreNum >= stripedTaskCount_;
+        const bool last = task + stride >= end;
         ProcessQuery(static_cast<uint32_t>(task - prefix), last, first, loop, extraInfo);
     }
 
@@ -1213,23 +1020,4 @@ KvQuantSparseFlashAttentionVllmMla<QSFAT>::GetBalanceActualSeqLengths(GlobalTens
     }
 }
 
-template <typename QSFAT>
-__aicore__ inline void KvQuantSparseFlashAttentionVllmMla<QSFAT>::GetAxisStartIdx(uint32_t bN2EndPrev,
-    uint32_t s1GEndPrev, uint32_t s2EndPrev)
-{
-    uint32_t qsfaBEndPrev = bN2EndPrev / kvHeadNum;
-    uint32_t qsfaActualSeqQPrev = GetBalanceActualSeqLengths(actualSeqLengthsQGm, qsfaBEndPrev);
-    uint32_t qsfaS1GPrevBaseNum =
-        (qsfaActualSeqQPrev * constInfo.gSize + constInfo.mBaseSize - 1) / constInfo.mBaseSize;
-    constInfo.bN2Start = bN2EndPrev;
-    constInfo.gS1Start = s1GEndPrev;
-
-    constInfo.s2Start = 0;
-    if (s1GEndPrev >= qsfaS1GPrevBaseNum - 1) { // 上个核把S1G处理完了
-        constInfo.gS1Start = 0;
-        constInfo.bN2Start++;
-    } else {
-        constInfo.gS1Start++;
-    }
-}
 #endif // KV_QUANT_SPARSE_FLASH_ATTENTION_VLLM_KERNEL_MLA_H

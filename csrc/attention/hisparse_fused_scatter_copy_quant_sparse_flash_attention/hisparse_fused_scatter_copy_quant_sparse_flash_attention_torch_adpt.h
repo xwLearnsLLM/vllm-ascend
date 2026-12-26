@@ -33,9 +33,9 @@ inline constexpr int kArchitecture = 220;
 inline bool FastLayout(const at::Tensor& q, const at::Tensor& hbm, const at::Tensor& ends,
                 const at::Tensor& resident, const at::Tensor& hot, double scale) {
     return static_cast<float>(scale) > 0 && q.scalar_type() == at::kBFloat16 &&
-        (q.size(1) == 32 || q.size(1) == 64) &&
         ends.numel() <= 128 && q.size(0) <= 2048 && resident.size(1) <= 8192 && hot.size(1) <= 8192 &&
-        hbm.size(0) * hbm.size(1) <= INT32_MAX;
+        // Physical row IDs include gaps between pages in the shared HBM pool.
+        hbm.stride(0) % 656 == 0 && hbm.stride(0) / 656 <= INT32_MAX / hbm.size(0);
 }
 
 inline bool DirectPitch(const at::Tensor& tensor) {
@@ -91,36 +91,35 @@ inline void Check(ARGS, const at::Tensor* rope) {
     }
 }
 
-inline void Reference(ARGS) {
-    int64_t hbmStride = hbm.stride(0), dramStride = dram.stride(0);
-    int64_t sourceStride = source.stride(0), residentStride = resident.stride(0), hotStride = hot.stride(0);
-    EXEC_NPU_CMD(aclnnHisparseFusedScatterCopyQuantSparseFlashAttention,
-        q, hbm, dram, source, resident, hot, ends, lens, fill, src, dst, qm, cs, cd, cc,
-        scale, hbmStride, dramStride, sourceStride, residentStride, hotStride, nullValue, out);
-}
-
-#ifdef VLLM_HISPARSE_COPY_SFA_PIPELINE
-inline at::Tensor AllocatePipelineWorkspace(uint64_t bytes)
-{
-    auto options = at::TensorOptions(torch_npu::utils::get_npu_device_type()).dtype(at::kByte);
-    return at::empty({static_cast<int64_t>(bytes)}, options);
-}
-
-// Use a separate fast-path workspace per device/stream. Capture allocation belongs
-// to the graph pool; eager growth must never invalidate captured addresses.
-inline at::Tensor PipelineWorkspace(uint64_t bytes, aclrtStream stream) {
+// Each backend reuses its own buffer per device and stream. Graphs own
+// their allocations so eager growth cannot invalidate captured addresses.
+enum class Backend { Aclnn, Pipeline };
+template<Backend>
+inline at::Tensor Workspace(uint64_t bytes, aclrtStream stream) {
     if (c10_npu::currentStreamCaptureStatusMayInitCtx() != c10_npu::CaptureStatus::None)
-        return AllocatePipelineWorkspace(bytes);
+        return hisparse::AllocateWorkspace(bytes, stream);
     struct Cache { std::mutex mutex; std::map<std::pair<int, uintptr_t>, at::Tensor> buffers; };
     static auto* cache = new Cache;
     std::lock_guard<std::mutex> lock(cache->mutex);
     auto device = c10_npu::getCurrentNPUStream().device_index();
     auto& buffer = cache->buffers[{device, reinterpret_cast<uintptr_t>(stream)}];
     if (!buffer.defined() || static_cast<uint64_t>(buffer.numel()) < bytes)
-        buffer = AllocatePipelineWorkspace(bytes);
+        buffer = hisparse::AllocateWorkspace(bytes, stream);
     return buffer;
 }
 
+inline void Reference(ARGS) {
+    static const hisparse::OrderedOp launch("aclnnHisparseFusedScatterCopyQuantSparseFlashAttention");
+    std::array<at::Tensor, 16> keepalive{q, hbm, dram, source, resident, hot, ends, lens, fill,
+                                        src, dst, qm, cs, cd, cc, out};
+    int64_t hbmStride = hbm.stride(0), dramStride = dram.stride(0);
+    int64_t sourceStride = source.stride(0), residentStride = resident.stride(0), hotStride = hot.stride(0);
+    launch.RunWithWorkspace(Workspace<Backend::Aclnn>, keepalive,
+        q, hbm, dram, source, resident, hot, ends, lens, fill, src, dst, qm, cs, cd, cc,
+        scale, hbmStride, dramStride, sourceStride, residentStride, hotStride, nullValue, out);
+}
+
+#ifdef VLLM_HISPARSE_COPY_SFA_PIPELINE
 inline CopySfaPipelineTensor Describe(const at::Tensor& tensor) {
     CopySfaPipelineTensor result{};
     result.data = tensor.data_ptr();
@@ -130,7 +129,9 @@ inline CopySfaPipelineTensor Describe(const at::Tensor& tensor) {
 inline void LaunchA5(ARGS, const at::Tensor* rope) {
     auto stream = c10_npu::getCurrentNPUStream().stream(false);
     if (c10_npu::check_enqueue_need_use(stream)) hisparse::UseStreamResource(stream);
-    auto workspace = PipelineWorkspace(CopySfaHisparseWorkspaceBytes(ends.numel(), q.size(0)), stream);
+    // H128 runs two H64 tasks per query with a single request-level copy plan.
+    const auto tasks = q.size(0) * (q.size(1) == 128 ? 2 : 1);
+    auto workspace = Workspace<Backend::Pipeline>(CopySfaHisparseWorkspaceBytes(ends.numel(), tasks), stream);
     std::array<at::Tensor, 18> keepalive{q, hbm, dram, source, resident, hot, ends, lens, fill,
                                       src, dst, qm, cs, cd, cc, out, workspace, rope ? *rope : at::Tensor()};
     std::array<CopySfaPipelineTensor, 17> tensors{};
@@ -139,7 +140,7 @@ inline void LaunchA5(ARGS, const at::Tensor* rope) {
     auto call = [tensors, ropeDesc, keepalive, stream, nullValue, scale]() -> int {
         if (c10_npu::check_dequeue_need_use(stream)) hisparse::UseStreamResource(stream);
         int status;
-        if (tensors[0].shape[1] == 32) {
+        if (tensors[0].shape[1] <= 32) {
             status = HisparseCopySfaH32Launch(stream, tensors.data(), keepalive.back().defined() ? &ropeDesc : nullptr,
                                              int32_t(nullValue), float(scale));
         } else if (keepalive.back().defined()) {

@@ -41,6 +41,7 @@ struct CopyRoute {
     uint32_t activeQueries = 0;
     bool copyAll = false;
     bool hasFirstFill = false;
+    bool hasSteadyCopy = false;
 };
 
 // Read device metadata on each launch so replay can change the copy route.
@@ -66,6 +67,7 @@ __aicore__ inline CopyRoute GetCopyRoute(GM_ADDR copyCounts, GM_ADDR firstFill, 
             keys.GetValue(b) < end - previous) return {};
         route.copyAll |= NeedsUnionCopy(count);
         route.hasFirstFill |= flag == 1 && count != 0;
+        route.hasSteadyCopy |= flag == 0 && count != 0;
         ++route.activeRequests;
         for (int32_t t = previous; t < end; ++t) {
             const int32_t miss = misses.GetValue(t);
@@ -84,7 +86,6 @@ __aicore__ inline void UnionCopy(TPipe &pipe, GM_ADDR hbm, GM_ADDR dram,
 {
     // Keep both event pairs. A3 queues several independent mapped Host reads per event.
 #if defined(VLLM_HISPARSE_COPY_SFA_A3) && defined(__CCE_AICORE__) && __CCE_AICORE__ == 220
-#define HISPARSE_A3_GROUPED_UNION
     constexpr uint32_t ROWS_PER_SLOT = 8;
 #else
     constexpr uint32_t ROWS_PER_SLOT = 1;
@@ -113,15 +114,21 @@ __aicore__ inline void UnionCopy(TPipe &pipe, GM_ADDR hbm, GM_ADDR dram,
             writeDone[slot] = static_cast<event_t>(pipe.AllocEventID<HardEvent::MTE3_MTE2>());
         }
         const uint32_t lanes = td.singleCoreParams.usedCoreNum * 2;
-#ifdef HISPARSE_A3_GROUPED_UNION
         // issued and finished count groups. Carry partial groups across requests.
-        uint32_t lane = GetBlockIdx(), filled = 0;
+        // Each AIV consumes one contiguous plan group at a time, even
+        // when a group crosses a request boundary or skips invalid rows.
+        uint32_t lane = GetBlockIdx() * ROWS_PER_SLOT, inGroup = 0, filled = 0;
         for (uint32_t b = 0; b < td.baseParams.batchSize; ++b) {
             if (!UsesCopyList(copyAll, fill.GetValue(b))) continue;
             const uint32_t n = sizes.GetValue(b);
             uint32_t i = lane;
-            for (; i < n; i += lanes) {
+            while (i < n) {
                 const uint64_t p = static_cast<uint64_t>(b) * COPY_CAPACITY + i;
+                ++i;
+                if (++inGroup == ROWS_PER_SLOT) {
+                    i += (lanes - 1) * ROWS_PER_SLOT;
+                    inGroup = 0;
+                }
                 const auto so = RowOffsetInRequest(source, td.sourceWidth,
                     td.dramPhysicalBlocks, static_cast<uint64_t>(b) * td.sourceTableStride,
                     td.dramPageStride, sources.GetValue(p), td);
@@ -157,9 +164,9 @@ __aicore__ inline void UnionCopy(TPipe &pipe, GM_ADDR hbm, GM_ADDR dram,
                     ++finished;
                 }
             }
-            // The global stream continues at this lane's next row in the next
-            // participating request, even when this request had no work here.
-            lane = i - n;
+            // Grouped copies span requests. A single-row lane restarts
+            // at its own block index for each request.
+            if constexpr (ROWS_PER_SLOT > 1) lane = i - n;
         }
         if (filled != 0) {
             SetFlag<HardEvent::MTE2_MTE3>(readReady[issued % 2]);
@@ -178,53 +185,6 @@ __aicore__ inline void UnionCopy(TPipe &pipe, GM_ADDR hbm, GM_ADDR dram,
             wrote[out] = true;
             ++finished;
         }
-#undef HISPARSE_A3_GROUPED_UNION
-#else
-        for (uint32_t b = 0; b < td.baseParams.batchSize; ++b) {
-            if (!UsesCopyList(copyAll, fill.GetValue(b))) continue;
-            const uint32_t n = sizes.GetValue(b);
-            for (uint32_t i = GetBlockIdx(); i < n; i += lanes) {
-                const uint64_t p = static_cast<uint64_t>(b) * COPY_CAPACITY + i;
-                const auto so = RowOffsetInRequest(source, td.sourceWidth,
-                    td.dramPhysicalBlocks, static_cast<uint64_t>(b) * td.sourceTableStride,
-                    td.dramPageStride, sources.GetValue(p), td);
-                const auto dest = RowOffsetInRequest(hot, td.hotWidth,
-                    td.hbmPhysicalBlocks, static_cast<uint64_t>(b) * td.hotTableStride,
-                    td.hbmPageStride, dests.GetValue(p), td, true);
-                ASSERT(so >= 0 && dest >= 0);
-                if (so < 0 || dest < 0) continue;
-                const uint32_t slot = issued % 2;
-                if (wrote[slot]) {
-                    WaitFlag<HardEvent::MTE3_MTE2>(writeDone[slot]);
-                    wrote[slot] = false;
-                }
-                auto buf = buffers[slot * ALIGNED_KV_ROW_BYTES];
-                DataCopyPad(buf, dg[so], DataCopyExtParams{1, PACKED_KV_ROW_BYTES, 0, 0, 0},
-                    DataCopyPadExtParams<int8_t>{false, 0, 0, 0});
-                pendingDst[slot] = dest;
-                SetFlag<HardEvent::MTE2_MTE3>(readReady[slot]);
-                ++issued;
-                if (issued - finished == 2) {
-                    const uint32_t out = finished % 2;
-                    WaitFlag<HardEvent::MTE2_MTE3>(readReady[out]);
-                    DataCopyPad(hg[pendingDst[out]], buffers[out * ALIGNED_KV_ROW_BYTES],
-                        DataCopyExtParams{1, PACKED_KV_ROW_BYTES, 0, 0, 0});
-                    SetFlag<HardEvent::MTE3_MTE2>(writeDone[out]);
-                    wrote[out] = true;
-                    ++finished;
-                }
-            }
-        }
-        while (finished < issued) {
-            const uint32_t out = finished % 2;
-            WaitFlag<HardEvent::MTE2_MTE3>(readReady[out]);
-            DataCopyPad(hg[pendingDst[out]], buffers[out * ALIGNED_KV_ROW_BYTES],
-                DataCopyExtParams{1, PACKED_KV_ROW_BYTES, 0, 0, 0});
-            SetFlag<HardEvent::MTE3_MTE2>(writeDone[out]);
-            wrote[out] = true;
-            ++finished;
-        }
-#endif
         for (uint32_t slot = 0; slot < 2; ++slot) {
             if (wrote[slot]) WaitFlag<HardEvent::MTE3_MTE2>(writeDone[slot]);
             pipe.ReleaseEventID<HardEvent::MTE2_MTE3>(readReady[slot]);

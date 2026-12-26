@@ -15,6 +15,12 @@ inline void UseStreamResource(aclrtStream stream)
     TORCH_CHECK(use_stream(stream) == ACL_SUCCESS, "aclrtUseStreamResInCurrentThread failed");
 }
 
+inline at::Tensor AllocateWorkspace(uint64_t bytes, aclrtStream)
+{
+    auto options = at::TensorOptions(torch_npu::utils::get_npu_device_type()).dtype(at::kByte);
+    return at::empty({static_cast<int64_t>(bytes)}, options);
+}
+
 // Use the same ordered enqueue path as the Copy-SFA launcher. The workspace
 // and all views backing the ACL descriptors must outlive the queued callback.
 // One immutable instance per ACLNN entry point, resolved on first use.
@@ -39,6 +45,11 @@ public:
 
     template <typename KeepAlive, typename... Args>
     void operator()(const KeepAlive& keepalive, Args&... args) const {
+        RunWithWorkspace(AllocateWorkspace, keepalive, args...);
+    }
+
+    template <typename Allocator, typename KeepAlive, typename... Args>
+    void RunWithWorkspace(Allocator allocate, const KeepAlive& keepalive, Args&... args) const {
         auto stream = c10_npu::getCurrentNPUStream().stream(false);
         if (c10_npu::check_enqueue_need_use(stream)) UseStreamResource(stream);
         uint64_t size = 0;
@@ -55,10 +66,7 @@ public:
             TORCH_CHECK(false, name, "GetWorkspaceSize failed: ", status, " ", aclGetRecentErrMsg());
         }
         at::Tensor buffer;
-        if (size) {
-            auto options = at::TensorOptions(torch_npu::utils::get_npu_device_type()).dtype(at::kByte);
-            buffer = at::empty({static_cast<int64_t>(size)}, options);
-        }
+        if (size) buffer = allocate(size, stream);
         auto run = [this, keepalive, converted, stream, buffer, size, executor]() -> int {
             (void)keepalive;
             if (c10_npu::check_dequeue_need_use(stream)) UseStreamResource(stream);

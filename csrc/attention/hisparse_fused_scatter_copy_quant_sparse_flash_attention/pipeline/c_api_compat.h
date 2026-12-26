@@ -6,29 +6,8 @@
 #include <cstdint>
 #include <cstring>
 
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510) || defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510 || __NPU_ARCH__ == 9201)
 namespace cannbotdsl_92 {
-
-__simd_callee__ inline void cannbotdsl_squeeze_store_init()
-{
-    if ASC_IS_AIV { sprclr(SPR_AR); }
-}
-
-__simd_callee__ inline void cannbotdsl_squeeze_store(
-    __ubuf__ float* dst_addr, vector_float& dst, vector_store_unalign& cursor,
-    vector_float src, vector_bool mask)
-{
-    if ASC_IS_AIV {
-        vsqz(dst, src, mask, MODE_STORED);
-        vstur(cursor, dst, dst_addr, POST_UPDATE);
-    }
-}
-
-__simd_callee__ inline void cannbotdsl_squeeze_store_finalize(
-    __ubuf__ float* dst, vector_store_unalign cursor)
-{
-    if ASC_IS_AIV { vstar(cursor, dst); }
-}
 
 template <typename T>
 __aicore__ inline void cannbotdsl_copy_gm2ub_align(
@@ -45,16 +24,9 @@ __aicore__ inline void cannbotdsl_copy_gm2ub_align(
             enable_constant_pad, static_cast<asc_load_l2_cache_mode>(l2_cache_mode),
             src_stride, dst_stride);
 #else
-        if constexpr (sizeof(T) == 8) {
-            copy_gm_to_ubuf_align_v2(
-                (__ubuf__ uint8_t*)dst, (__gm__ uint8_t*)src, 0, burst_count, burst_len,
-                left_padding_num * 8, right_padding_num * 8,
-                enable_constant_pad, l2_cache_mode, src_stride, dst_stride);
-        } else {
-            copy_gm_to_ubuf_align_v2(
-                dst, src, 0, burst_count, burst_len, left_padding_num, right_padding_num,
-                enable_constant_pad, l2_cache_mode, src_stride, dst_stride);
-        }
+        copy_gm_to_ubuf_align_v2(
+            dst, src, 0, burst_count, burst_len, left_padding_num, right_padding_num,
+            enable_constant_pad, l2_cache_mode, src_stride, dst_stride);
 #endif
     }
 }
@@ -85,32 +57,15 @@ __aicore__ inline void asc_set_l0c_copy_prequant(uint64_t config)
     if ASC_IS_AIC { set_quant_pre(config); }
 }
 
-template <typename DstT, typename SrcT>
-__aicore__ inline void asc_copy_l0c2ub(
-    __ubuf__ DstT* dst, __cc__ SrcT* src, uint16_t n_size, uint16_t m_size, uint32_t dst_stride, uint16_t src_stride,
-    uint8_t dual_dst_ctrl, bool sub_blockid, uint8_t enable_clip_relu_pre, uint8_t unit_flag_mode,
-    uint64_t quant_pre_mode, uint8_t relu_pre_mode, bool enable_channel_split, bool enable_nz2nd, uint64_t quant_post,
-    uint8_t relu_post, bool clip_relu_post, uint8_t eltwise_op, bool eltwise_antq_en, bool c0_pad_en, bool broadcast_en,
-    bool enable_nz2dn)
+// Both QK and PV publish FP32 tiles split between the two vector cores.
+__aicore__ inline void StoreTile(__ubuf__ float* dst, __cc__ float* src,
+    uint16_t columns, uint16_t heads, uint32_t pitch, uint8_t unitFlag)
 {
     if ASC_IS_AIC {
-        if constexpr (__is_same(DstT, int4b_t)) {
-            copy_matrix_cc_to_ub_s4(
-                (__ubuf__ void*)dst, src, 0, n_size, m_size, dst_stride, src_stride, dual_dst_ctrl, sub_blockid,
-                enable_clip_relu_pre,
-                unit_flag_mode, static_cast<QuantMode_t>(quant_pre_mode), relu_pre_mode,
-                enable_channel_split, enable_nz2nd,
-                static_cast<QuantMode_post>(quant_post), relu_post, clip_relu_post, false, eltwise_op, eltwise_antq_en,
-                false, c0_pad_en, false, broadcast_en, enable_nz2dn);
-        } else {
-            copy_matrix_cc_to_ub(
-                dst, src, 0, n_size, m_size, dst_stride, src_stride, dual_dst_ctrl, sub_blockid,
-                enable_clip_relu_pre,
-                unit_flag_mode, static_cast<QuantMode_t>(quant_pre_mode), relu_pre_mode,
-                enable_channel_split, enable_nz2nd,
-                static_cast<QuantMode_post>(quant_post), relu_post, clip_relu_post, false, eltwise_op, eltwise_antq_en,
-                false, c0_pad_en, false, broadcast_en, enable_nz2dn);
-        }
+        asc_set_l0c2gm_nz2nd(1, 0, 0);
+        copy_matrix_cc_to_ub(dst, src, 0, columns, heads, pitch, heads, 1, false, 0,
+            unitFlag, QuantMode_t::NoQuant, 0, false, true, static_cast<QuantMode_post>(0),
+            0, false, false, 0, false, false, false, false, false, false);
     }
 }
 

@@ -132,7 +132,10 @@ def _make_inputs(address: int = 0):
         hot_table=torch.zeros(_NUM_REQUESTS, 4, dtype=int32),
     )
     # Two 128-token pages of packed C8 rows on the device and in the host pool.
-    hot = SimpleNamespace(attention_cache=torch.zeros(2, LIM_CACHE_BLOCK_SIZE, C8_ROW_BYTES, dtype=torch.int8))
+    hot = SimpleNamespace(
+        block_size=LIM_CACHE_BLOCK_SIZE,
+        attention_cache=torch.zeros(2, LIM_CACHE_BLOCK_SIZE, C8_ROW_BYTES, dtype=torch.int8),
+    )
     runtime = SimpleNamespace(
         hot=hot,
         host_cache=torch.zeros(2 * LIM_CACHE_BLOCK_SIZE, C8_ROW_BYTES, dtype=torch.int8),
@@ -143,11 +146,15 @@ def _make_inputs(address: int = 0):
     return plan, cache, torch.zeros(_NUM_TOKENS, 1, 512), torch.zeros(_NUM_TOKENS, 1, 64)
 
 
-def test_copy_sfa_keyword_contract(monkeypatch):
+@pytest.mark.parametrize("copy_fill", [(1, 0), (0, 0)], ids=["v1-incremental-fill", "v2-demand-fill"])
+def test_copy_sfa_keyword_contract(monkeypatch, copy_fill):
     """The compiled operator receives exactly the documented keyword set."""
     monkeypatch.setattr(fused_ops, "_stream_capturing", lambda: False)
     ops, recorder, host_views = _make_ops()
     plan, cache, query, query_rope = _make_inputs()
+    # V1 can append pages to a partly filled cache without resetting indexer state. V2
+    # passes the same operator a steady plan containing only selected misses.
+    plan.copy_is_first_fill = torch.tensor(copy_fill, dtype=torch.int32)
 
     out = ops.copy_sfa(plan, cache, query, query_rope, 0.125)
 
@@ -160,6 +167,8 @@ def test_copy_sfa_keyword_contract(monkeypatch):
     # Values pinned where the glue derives them, not just forwards them.
     assert call["scale_value"] == 0.125
     assert call["resident_block_null_value"] == 0
+    assert call["is_first_fill"].tolist() == list(copy_fill)
+    assert plan.is_first_fill.tolist() == [0, 0]
     assert call["attention_out"] is out
     assert torch.equal(call["source_block_table"], plan.source_table)
     assert torch.equal(call["resident_block_table"], plan.resident_table)

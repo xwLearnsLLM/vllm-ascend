@@ -91,6 +91,6 @@ __global__ __aicore__ void hisparse_fused_scatter_copy_quant_sparse_flash_attent
     op.Init(query, hbmKvBytes, hbmKvBytes, topkSrcIds, nullptr, nullptr, hotBlockTable,
         actualSeqLengthsQuery, actualSeqLengthsKey, attentionOut, nullptr, nullptr, userWorkspace, &params,
         tiling, &pipe);
-    op.Process();
+    op.Process(route.hasSteadyCopy && !route.copyAll);
 #endif
 }

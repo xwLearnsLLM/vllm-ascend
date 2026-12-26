@@ -540,8 +540,11 @@ def test_copy_sfa_miss_boundary(device_encoding, union, per_query):
     check_case(make_case(batch=2, routes=4, union=union, per_query=per_query, kv_encoding=encoding), device)
 
 
-@pytest.mark.parametrize(("heads", "dtype"), [(8, torch.float16), (64, torch.float16), (128, torch.bfloat16)])
-def test_copy_sfa_generic_path(device_encoding, heads, dtype):
+@pytest.mark.parametrize(
+    ("heads", "dtype"),
+    [(8, torch.float16), (64, torch.float16)] + [(h, torch.bfloat16) for h in (1, 2, 4, 8, 16, 128)],
+)
+def test_copy_sfa_head_layout(device_encoding, heads, dtype):
     device, encoding = device_encoding
     case = make_case(
         batch=1,
@@ -556,6 +559,25 @@ def test_copy_sfa_generic_path(device_encoding, heads, dtype):
     check_case(case, device)
 
 
+def test_copy_sfa_byte_pitched_hbm(device_encoding):
+    # A byte gap smaller than one KV row must survive refill. Rounding the
+    # page pitch down to a multiple of 656 would also read the wrong keys.
+    device, encoding = device_encoding
+    case = make_case(batch=2, heads=32, routes=[1, 4], union=[0, 301], kv_encoding=encoding)
+    runner = DeviceCase(case, device)
+    blocks = len(case.initial)
+    width = case.page * ROW
+    expected = torch.full((blocks, width + 32), POISON, dtype=torch.int8)
+    pages = expected[:, :width].view_as(case.initial)
+    pages.copy_(case.initial)
+    backing = expected.to(device)
+    runner.hbm = backing[:, :width].view_as(case.initial)
+    runner.call()
+    pages.copy_(case.expected_cache())
+    assert torch.equal(backing.cpu(), expected)
+    check_attention(runner.output, case.golden())
+
+
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
 @pytest.mark.parametrize("heads", [32, 64])
 def test_copy_sfa_graph_replay(device_encoding, dtype, heads):
@@ -563,14 +585,14 @@ def test_copy_sfa_graph_replay(device_encoding, dtype, heads):
     dynamic_graph(device, seed=7, dtype=dtype, kv_encoding=encoding, heads=heads)
 
 
-@pytest.mark.parametrize("peak", [1024, 1025])
-def test_copy_sfa_h32_split_padded(device_encoding, peak):
+@pytest.mark.parametrize(("heads", "peak"), [(16, 1024), (32, 1024), (32, 1025), (128, 1025)])
+def test_copy_sfa_split_padded(device_encoding, heads, peak):
     device, encoding = device_encoding
     if encoding != "fp8":
-        pytest.skip("A5 H32 pipeline only")
-    # TP2, MTP3: 60 live rows in a graph with capacity for 64. The last
-    # request is stale and must not affect the refill decision or the output.
-    case = make_case(batch=16, heads=32, routes=4, union=[peak] + [301] * 15, kv_encoding=encoding)
+        pytest.skip("A5 split query pipeline only")
+    # 60 live rows at MTP3. H128 splits each row into two H64 tasks, but
+    # both must use the same request plan and ignore the stale final request.
+    case = make_case(batch=16, heads=heads, routes=4, union=[peak] + [301] * 15, kv_encoding=encoding)
     d = DeviceCase(case, device)
     d.meta[3][-1] = 60
     d.meta[11][-1] = COPY + 1

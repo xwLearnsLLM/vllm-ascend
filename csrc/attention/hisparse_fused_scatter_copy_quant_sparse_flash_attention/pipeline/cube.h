@@ -9,6 +9,10 @@ template<class Context, int QueryHeads = Heads> class CubePipeline {
     int aCursor = 0, bCursor = 0, kvCursor = 0;
 
     __aicore__ inline void LoadQuery(int query) {
+        // Keep the NZ pitch and dual-AIV contract fixed. Do not read
+        // nonexistent heads or the following query for a short M tile.
+        const int rows = QueryHeads == 32 ? a.heads : 32;
+        const int width = QueryHeads == 32 ? a.heads : QueryHeads;
         #pragma unroll
         for (int half = 0; half < QueryHeads / 32; ++half) {
             asc_lock(PIPE_MTE2, half);
@@ -16,14 +20,16 @@ template<class Context, int QueryHeads = Heads> class CubePipeline {
             if (a.queryRope != nullptr) {
                 // The same 32 NZ rows as the packed path. A full 512 columns
                 // end on a C0 boundary. MTE1 sees both pieces after unlock.
-                auto nope = a.query + int64_t(query) * a.queryTokenStride + half * 32 * a.queryHeadStride;
-                auto rope = a.queryRope + int64_t(query) * a.ropeTokenStride + half * 32 * a.ropeHeadStride;
-                asc_copy_gm2l1_nd2nz(Q(half), nope, 2 * a.queryHeadStride, 4, 32, ValueDim, 0, false);
+                const int token = PlanRow(a, query);
+                const int64_t head = int64_t(query - (token << a.groupShift)) * QueryHeads + half * 32;
+                auto nope = a.query + int64_t(token) * a.queryTokenStride + head * a.queryHeadStride;
+                auto rope = a.queryRope + int64_t(token) * a.ropeTokenStride + head * a.ropeHeadStride;
+                asc_copy_gm2l1_nd2nz(Q(half), nope, 2 * a.queryHeadStride, 4, rows, ValueDim, 0, false);
                 asc_copy_gm2l1_nd2nz(Q(half) + 32 * ValueDim, rope, 2 * a.ropeHeadStride,
-                    4, 32, Dim - ValueDim, 0, false);
+                    4, rows, Dim - ValueDim, 0, false);
             } else {
-                asc_copy_gm2l1_nd2nz(Q(half), a.query + int64_t(query) * QueryHeads * Dim + half * 32 * Dim,
-                    1152, 4, 32, Dim, 0, false);
+                asc_copy_gm2l1_nd2nz(Q(half), a.query + int64_t(query) * width * Dim + half * 32 * Dim,
+                    1152, 4, rows, Dim, 0, false);
             }
             asc_unlock(PIPE_MTE2, half);
         }
@@ -38,30 +44,29 @@ template<class Context, int QueryHeads = Heads> class CubePipeline {
             const int ai = aCursor, bi = bCursor;
             aCursor = (aCursor + 1) % L0Depth;
             bCursor = (bCursor + 1) % L0Depth;
+            asc_lock(PIPE_MTE1, 2 + ai);
             #pragma unroll
             for (int half = 0; half < QueryHeads / 32; ++half) {
-                asc_lock(PIPE_MTE1, 2 + ai);
                 if (feature == 0 || feature == 8) asc_lock(PIPE_MTE1, half);
                 asc_copy_l12l0a(L0a(ai) + half * 512, Q(half), 0, feature * 4, 2, 4, 2, MBlocks);
                 if (feature == 0 || feature == 8) asc_unlock(PIPE_MTE1, half);
-                asc_unlock(PIPE_MTE1, 2 + ai);
             }
+            asc_unlock(PIPE_MTE1, 2 + ai);
+            // Both halves fill one L0B slot consumed by a single MMAD.
+            asc_lock(PIPE_MTE1, 6 + bi);
             #pragma unroll
             for (int half = 0; half < 2; ++half) {
                 if (feature == 0) CubeWait<PIPE_MTE1>(half * 3 + kv);
-                asc_lock(PIPE_MTE1, 6 + bi);
                 asc_copy_l12l0b(L0b(bi) + half * 1024, Kv(half, kv), 0, feature * 4, 4, 4, 4, 8);
-                asc_unlock(PIPE_MTE1, 6 + bi);
             }
+            asc_unlock(PIPE_MTE1, 6 + bi);
             asc_lock(PIPE_M, 2 + ai); asc_lock(PIPE_M, 6 + bi);
             asc_mmad(L0c(8), L0a(ai), L0b(bi), QueryHeads, 64, TileRows,
                 feature == 8 ? 3 : 2, true, false, feature == 0);
             asc_unlock(PIPE_M, 6 + bi); asc_unlock(PIPE_M, 2 + ai);
         }
         CubeWait<PIPE_FIX>(14);
-        asc_set_l0c2gm_nz2nd(1, 0, 0);
-        cannbotdsl_92::asc_copy_l0c2ub(Scores(), L0c(8), 128, QueryHeads, 128, QueryHeads, 1,
-            false, 0, 3, QuantMode_t::NoQuant, 0, false, true, 0, 0, false, 0, false, false, false, false);
+        cannbotdsl_92::StoreTile(Scores(), L0c(8), 128, QueryHeads, 128, 3);
         CubeSignal<PIPE_FIX>(14);
         return kv;
     }
@@ -74,24 +79,24 @@ template<class Context, int QueryHeads = Heads> class CubePipeline {
         for (int feature = 0; feature < 8; ++feature) {
             const int bi = bCursor;
             bCursor = (bCursor + 1) % L0Depth;
+            asc_lock(PIPE_MTE1, 6 + bi);
             #pragma unroll
             for (int half = 0; half < 2; ++half) {
-                asc_lock(PIPE_MTE1, 6 + bi);
                 asc_copy_l12l0b_transpose(L0b(bi) + half * 4096, Kv(half, kv),
                     0, feature * 4, 4, 4, 4, 4);
-                asc_unlock(PIPE_MTE1, 6 + bi);
                 if (feature == 7) CubeSignal<PIPE_MTE1>(half * 3 + kv);
             }
+            asc_unlock(PIPE_MTE1, 6 + bi);
             if (feature == 0) {
+                asc_lock(PIPE_MTE1, 2 + ai);
                 #pragma unroll
                 for (int half = 0; half < 2; ++half) {
                     CubeWait<PIPE_MTE1>(6 + half * 3 + kv);
-                    asc_lock(PIPE_MTE1, 2 + ai);
                     asc_copy_l12l0a(L0a(ai) + half * QueryHeads * 64, Kv(half, kv) + ProbabilityOffset,
                         0, 0, MBlocks, 4, MBlocks, MBlocks);
-                    asc_unlock(PIPE_MTE1, 2 + ai);
                     CubeSignal<PIPE_MTE1>(6 + half * 3 + kv);
                 }
+                asc_unlock(PIPE_MTE1, 2 + ai);
             }
             asc_lock(PIPE_M, 10 + feature);
             asc_lock(PIPE_M, 2 + ai); asc_lock(PIPE_M, 6 + bi);
@@ -101,10 +106,8 @@ template<class Context, int QueryHeads = Heads> class CubePipeline {
             int half = feature / 4;
             if (feature % 4 == 0) CubeWait<PIPE_FIX>(12 + half);
             asc_lock(PIPE_FIX, 10 + feature);
-            asc_set_l0c2gm_nz2nd(1, 0, 0);
-            cannbotdsl_92::asc_copy_l0c2ub(Pv(half) + (first ? 0 : 8192) + (feature % 4) * 64,
-                L0c(feature), 64, QueryHeads, 256, QueryHeads, 1, false, 0, 0, QuantMode_t::NoQuant,
-                0, false, true, 0, 0, false, 0, false, false, false, false);
+            cannbotdsl_92::StoreTile(Pv(half) + (first ? 0 : 8192) + (feature % 4) * 64,
+                L0c(feature), 64, QueryHeads, 256, 0);
             asc_unlock(PIPE_FIX, 10 + feature);
             if (feature % 4 == 3) CubeSignal<PIPE_FIX>(12 + half);
         }
@@ -119,7 +122,7 @@ public:
             LoadQuery(query);
             int kv = QueryKey();
             while (query < range.end) {
-                const int tiles = (ValidCount(a, query, RequestOf(a, query)) + 127) / 128;
+                const int tiles = (ValidCount(a, query) + 127) / 128;
                 for (int tile = 0; tile + 1 < tiles; ++tile) {
                     int previous = kv;
                     kv = QueryKey();

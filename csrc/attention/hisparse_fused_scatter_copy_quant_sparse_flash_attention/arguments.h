@@ -22,13 +22,15 @@ struct LaunchParameters {
     int64_t capacityBatch, capacityQueries, hbmBlocks, dramBlocks;
     int64_t sourceWidth, residentWidth, hotWidth, sourceStride, residentStride, hotStride;
     int64_t hbmPageStride, dramPageStride;
-    int page, pageShift, residentNull;
+    int page, pageShift, residentNull, rowPitch;
+    int heads, groupShift;
     float scale;
 };
 
 struct Arguments : LaunchParameters {
     int64_t batch, queries;
     bool copyAll;
+    int64_t preRows = 0, steadyRows = 0;
     __aicore__ inline explicit Arguments(const LaunchParameters& input)
         : LaunchParameters(input), batch(input.capacityBatch), queries(input.capacityQueries), copyAll(false) {}
 };
@@ -46,17 +48,32 @@ __aicore__ inline void SelectActivePrefix(Arguments& a) {
             a.kvLengths[active] < end - previous || copies < 0 || copies > CopyCapacity ||
             (fill != 0 && fill != 1)) { a.batch = 0; a.queries = 0; return; }
         a.copyAll = a.copyAll || copies > FusedCapacity;
+        if (fill) a.preRows += copies;
+        else a.steadyRows += copies;
         previous = end;
     }
+    if (a.copyAll) {
+        a.preRows += a.steadyRows;
+        a.steadyRows = 0;
+    }
     a.batch = active;
-    a.queries = previous;
+    // H128 schedules two H64 tasks per real query. Only compute tasks
+    // expand; the request union, query ends and input plans do not.
+    a.queries = previous << a.groupShift;
+}
+__aicore__ inline int PlanRow(const Arguments& a, int task) {
+    return task >> a.groupShift;
 }
 __aicore__ inline QueryRange Partition(const Arguments& a, int core) {
-    int perCore = (a.queries + 31) / 32;
-    int begin = Min(core * perCore, a.queries);
-    return QueryRange(begin, Min(begin + perCore, a.queries));
+    // Adjacent ranges differ by at most one task. Below one full wave
+    // the unused cores still form a suffix for idle-only refill.
+    constexpr int cores = copy_sfa_pipeline::Cores;
+    const int base = a.queries / cores, extra = a.queries % cores;
+    const int begin = core * base + Min(core, extra);
+    return QueryRange(begin, begin + base + (core < extra));
 }
 __aicore__ inline int RequestOf(const Arguments& a, int query) {
+    query = PlanRow(a, query);
     int lo = 0, hi = a.batch;
     while (lo < hi) {
         int mid = (lo + hi) / 2;
@@ -64,9 +81,9 @@ __aicore__ inline int RequestOf(const Arguments& a, int query) {
     }
     return lo;
 }
-__aicore__ inline int ValidCount(const Arguments& a, int query, int) {
+__aicore__ inline int ValidCount(const Arguments& a, int query) {
     // A resident entry may legitimately have dst=-1: only SOURCE defines validity.
-    auto row = a.sources + int64_t(query) * TopKCapacity;
+    auto row = a.sources + int64_t(PlanRow(a, query)) * TopKCapacity;
     if (row[TopKCapacity - 1] >= 0) return TopKCapacity;
     int lo = 0, hi = TopKCapacity;
     while (lo < hi) {
@@ -76,13 +93,9 @@ __aicore__ inline int ValidCount(const Arguments& a, int query, int) {
     return lo;
 }
 __aicore__ inline int NextQuery(const Arguments& a, int begin, int end) {
-    while (begin < end && ValidCount(a, begin, RequestOf(a, begin)) == 0) ++begin;
+    while (begin < end && !ValidCount(a, begin)) ++begin;
     return begin;
 }
-__aicore__ inline int64_t PhysicalRowOffset(const Arguments& a, int32_t row) {
-    return int64_t(row >> a.pageShift) * a.hbmPageStride + int64_t(row & (a.page - 1)) * 656;
-}
-__aicore__ inline int64_t PhysicalCacheRows(const Arguments& a) { return a.hbmBlocks * a.page; }
 __aicore__ inline int64_t CopyOffset(const Arguments& a, bool source, int request, int id) {
     int64_t width = source ? a.sourceWidth : a.hotWidth;
     if (id < 0 || (id >> a.pageShift) >= width) return -1;

@@ -36,24 +36,18 @@ public:
         missCounts_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(misses));
     }
 
-    __aicore__ inline void BeginTile(uint32_t batch, int32_t query, uint32_t route, bool fourFullTiles,
-        uint32_t firstLocalRow, GlobalTensor<int32_t> &sources, LocalTensor<int32_t> scratch)
+    __aicore__ inline void BeginQuery(uint32_t batch, int32_t query, uint32_t route, bool fourFullTiles,
+        uint32_t firstLocalRow, LocalTensor<int32_t> scratch)
     {
-        if (query == query_) return;
         batch_ = batch;
         query_ = query;
         misses_ = UsesCopyList(copyAll_, fill_.GetValue(batch)) ? 0 : missCounts_.GetValue(query);
         firstTile_ = -1;
         if (misses_ == 0) return;
-        // actS2Size can still include rounded padding. The input contract is a
-        // valid prefix followed by -1. Never rotate an empty/partial tile to
-        // the first online-softmax step. Both AIVs consult immutable metadata.
-        if (fourFullTiles && sources.GetValue((int64_t(query) + 1) * TOPK_CAPACITY - 1) >= 0) {
+        if (fourFullTiles) {
             firstTile_ = 3 - (batch + route) % 3;
-            // All four full tiles use the same AIV split. Even after staggering,
-            // this AIV's lowest possible source index is firstLocalRow. Only
-            // the miss prefix needs a writeback owner; hit/Resident reads do not.
-            if (misses_ <= firstLocalRow) {
+            // Only a subcore with misses needs a writeback owner bitmap.
+            if (misses_ <= SourceIndex(firstLocalRow)) {
                 hasEarlier_ = false;
                 return;
             }
@@ -62,16 +56,18 @@ public:
         firstQuery_ = batch == 0 ? 0 : ends_.GetValue(batch - 1);
         hasEarlier_ = query > firstQuery_;
         if (!hasEarlier_) return;
-        // Each AIV can independently determine the first writer from immutable TopK metadata.
-        // The previous query used this same private UB region on the scalar pipe.
-        // Publish the vector clear before starting the scalar read/modify/write loop.
-        constexpr event_t clearEvent = static_cast<event_t>(6);
-        SetFlag<HardEvent::S_V>(clearEvent);
-        WaitFlag<HardEvent::S_V>(clearEvent);
-        Duplicate(scratch, int32_t{0}, OWNER_BITMAP_WORD_COUNT);
-        SetFlag<HardEvent::V_S>(clearEvent);
-        WaitFlag<HardEvent::V_S>(clearEvent);
-        for (int32_t t = firstQuery_; t < query; ++t) {
+        // Private scratch persists across tiles. Extend the covered prefix
+        // [firstQuery_, ownerEnd_) when this AIV handles the next route.
+        if (ownerEnd_ < firstQuery_ || ownerEnd_ > query) {
+            constexpr event_t clearEvent = static_cast<event_t>(6);
+            SetFlag<HardEvent::S_V>(clearEvent);
+            WaitFlag<HardEvent::S_V>(clearEvent);
+            Duplicate(scratch, int32_t{0}, OWNER_BITMAP_WORD_COUNT);
+            SetFlag<HardEvent::V_S>(clearEvent);
+            WaitFlag<HardEvent::V_S>(clearEvent);
+            ownerEnd_ = firstQuery_;
+        }
+        for (int32_t t = ownerEnd_; t < query; ++t) {
             const int32_t count = missCounts_.GetValue(t);
             for (int32_t i = 0; i < count; ++i) {
                 const int32_t slot = slots_.GetValue(static_cast<uint64_t>(t) * TOPK_CAPACITY + i);
@@ -83,6 +79,7 @@ public:
                 owners_.SetValue(word, owners_.GetValue(word) | (1U << (slot % BITMAP_WORD_BITS)));
             }
         }
+        ownerEnd_ = query;
     }
 
     __aicore__ inline int64_t SourceTileStart(uint32_t step, int64_t tileRows) const
@@ -96,7 +93,7 @@ public:
     __aicore__ inline void PrepareRows(bool full, uint32_t first, GlobalTensor<int32_t> &sources,
         LocalTensor<int32_t> work, LocalTensor<int32_t> tables, LocalTensor<int32_t> out)
     {
-        cache_.Prepare(full, *td_, batch_, static_cast<uint64_t>(query_) * TOPK_CAPACITY, first,
+        cache_.Prepare(full, firstTile_ < 0 ? 256U : STRIPE, *td_, batch_, static_cast<uint64_t>(query_) * TOPK_CAPACITY, first,
             sources, slots_, resident_, hot_, work, tables, out);
     }
 #endif
@@ -106,8 +103,9 @@ public:
     {
         ASSERT(rows <= maxRows);
 #if defined(VLLM_HISPARSE_COPY_SFA_A3) && defined(__CCE_AICORE__) && __CCE_AICORE__ == 220
-        if (cache_.Active() && first >= misses_ && rows == 32) {
-            cache_.Load(raw, hbm_, first);
+        // Full half-tiles: 8 x 32 rows, or 10 x 24 + 16 with resident V2.
+        if (cache_.Active() && SourceIndex(first) >= misses_ && rows % 2 == 0) {
+            cache_.Load(raw, hbm_, first, rows);
             return rows;
         }
 #endif
@@ -117,7 +115,7 @@ public:
         uint32_t loaded = 0;
         bool writeback = false;
         for (; loaded < rows; ++loaded) {
-            const uint32_t index = first + loaded;
+            const uint32_t index = SourceIndex(first + loaded);
             const int32_t token = sources.GetValue(rowBase + index);
             if (token < 0) break;
             auto dst = raw[loaded * ALIGNED_KV_ROW_BYTES];
@@ -171,6 +169,16 @@ public:
     }
 
 private:
+    // With a full TopK, distribute the leading DRAM reads over both AIVs.
+    // Within each AIV the source indices stay increasing, even for 24-row loads.
+    static constexpr uint32_t STRIPE = 16;
+    __aicore__ inline uint32_t SourceIndex(uint32_t row) const
+    {
+        if (firstTile_ < 0) return row;
+        const uint32_t local = row % 256;
+        return row / 512 * 512 + (2 * (local / STRIPE) + row / 256 % 2) * STRIPE + local % STRIPE;
+    }
+
     __aicore__ inline bool EarlierQueryOwns(int32_t slot)
     {
         if (!hasEarlier_) return false;
@@ -204,7 +212,7 @@ private:
 #endif
     LocalTensor<uint32_t> owners_;
     uint32_t batch_ = 0, misses_ = 0;
-    int32_t query_ = -1, firstQuery_ = 0;
+    int32_t query_ = -1, firstQuery_ = 0, ownerEnd_ = -1;
     int32_t firstTile_ = -1;
     bool copyAll_ = false, hasEarlier_ = false;
 };
