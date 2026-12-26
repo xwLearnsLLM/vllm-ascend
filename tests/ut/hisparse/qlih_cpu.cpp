@@ -241,12 +241,6 @@ static void TestMixedEviction() {
 }
 
 static void TestDemandGeometry() {
-  for (int n : {0, 1, 31, 32, 33, 127, 128, 129}) {
-    std::vector<int16_t> slots(n + 2, 7);
-    hisparse_slots::FillSlots(slots.data() + 1, n, hisparse_slots::kMiss);
-    assert(slots.front() == 7 && slots.back() == 7);
-    for (int i = 1; i <= n; ++i) assert(slots[i] == hisparse_slots::kMiss);
-  }
   for (int k : {1, 16, 128, 4096}) {
     const int pages = 32768 / k;
     const int width = pages + 1;

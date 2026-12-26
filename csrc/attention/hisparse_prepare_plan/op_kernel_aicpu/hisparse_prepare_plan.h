@@ -4,9 +4,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#if defined(VLLM_HISPARSE_PREPARE_A3) && defined(__aarch64__) && defined(__ARM_NEON)
-#include <arm_neon.h>
-#endif
 
 namespace hisparse_slots {
 constexpr int32_t kMaxSlots = 32768;
@@ -75,24 +72,6 @@ struct Demand {
 constexpr int16_t kResident = -1;
 constexpr int16_t kMiss = -2;
 
-inline void FillSlots(int16_t *slots, int count, int16_t value)
-{
-#if defined(VLLM_HISPARSE_PREPARE_A3) && defined(__aarch64__) && defined(__ARM_NEON)
-    // AICPU's scalar halfword loop is costly for long rows. Write one
-    // cache line at a time, preserving the untouched tail of a partial page.
-    const auto v = vdupq_n_s16(value);
-    while (count >= 32) {
-        vst1q_s16(slots, v);
-        vst1q_s16(slots + 8, v);
-        vst1q_s16(slots + 16, v);
-        vst1q_s16(slots + 24, v);
-        slots += 32;
-        count -= 32;
-    }
-#endif
-    std::fill_n(slots, count, value);
-}
-
 // Each active state row has exactly one writer. Skip padded rows even when
 // their state happens to refer to a live request.
 inline bool PrepareRow(const Batch &b, const Demand &d, int64_t i)
@@ -126,7 +105,7 @@ inline bool PrepareRow(const Batch &b, const Demand &d, int64_t i)
         std::fill_n(inverse, d.hostPages, -1);
         for (int page = 0; page < pages; ++page) {
             const bool off = resident[page] == b.nullPage;
-            FillSlots(slot + page * b.block, std::min(b.block, length - page * b.block), off ? kMiss : kResident);
+            std::fill_n(slot + page * b.block, std::min(b.block, length - page * b.block), off ? kMiss : kResident);
             if (!off) continue;
             const int id = source[page];
             if (id <= 0 || id >= d.hostPages || inverse[id] >= 0 ||
@@ -136,38 +115,10 @@ inline bool PrepareRow(const Batch &b, const Demand &d, int64_t i)
         }
     } else {
         if (b.lastPages[row] > 0) return false;
-        FillSlots(slot, length, kResident);
+        std::fill_n(slot, length, kResident);
     }
 
     int n = 0;
-#ifdef VLLM_HISPARSE_PREPARE_A3
-    // Decouple random slot accesses from tag decoding. Apply updates in
-    // original slot order, including duplicate detection and free IDs.
-    constexpr int tile = 64;
-    int positions[tile];
-    const int shift = __builtin_ctz(static_cast<unsigned>(b.block));
-    for (int start = 0; start < capacity; start += tile) {
-        const int size = std::min(tile, capacity - start);
-        for (int j = 0; j < size; ++j) {
-            const int tag = tags[start + j];
-            const int page = tag >> shift;
-            const int base = tag >= 0 && page < d.hostPages ? inverse[page] : -1;
-            positions[j] = base < 0 ? -1 : base + (tag & (b.block - 1));
-            if (base >= 0) __builtin_prefetch(slot + positions[j], 1, 1);
-        }
-        for (int j = 0; j < size; ++j) {
-            const int s = start + j;
-            if (positions[j] < 0) {
-                tags[s] = -1;
-                empty[n++] = s;
-            } else {
-                auto &entry = slot[positions[j]];
-                if (entry != kMiss) return false;
-                entry = static_cast<int16_t>(s);
-            }
-        }
-    }
-#else
     for (int s = 0; s < capacity; ++s) {
         const int tag = tags[s];
         const int base = tag >= 0 && tag / b.block < d.hostPages ? inverse[tag / b.block] : -1;
@@ -180,7 +131,6 @@ inline bool PrepareRow(const Batch &b, const Demand &d, int64_t i)
             entry = static_cast<int16_t>(s);
         }
     }
-#endif
     meta[1] = capacity;
     meta[2] = n;
     meta[5] = offloaded;
