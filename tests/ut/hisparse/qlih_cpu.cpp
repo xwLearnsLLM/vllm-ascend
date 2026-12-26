@@ -81,7 +81,16 @@ static void TestDemandSlots() {
                           ends};
   hisparse_slots::Demand d{depth, pitch, host, tags, inverse, slots, empty, meta};
   auto prepare = [&]() {
+#ifdef VLLM_HISPARSE_PREPARE_A3
+    assert(hisparse_slots::Prepare(b, d, [](int64_t jobs, auto stage) {
+      while (jobs > 0) {
+        if (!stage(--jobs)) return false;
+      }
+      return true;
+    }));
+#else
     assert(hisparse_slots::Prepare(b, d));
+#endif
     for (int i = 0; i < rows; ++i) assert(hisparse_slots::PrepareRow(b, d, i));
     assert(valid == 2 && ends[0] == 4 && ends[1] == 5 && ends[2] == 5 && meta[12] == -1);
   };
