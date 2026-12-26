@@ -273,12 +273,81 @@ def benchmark_indexer(policy, reference):
         print("QLIH", batch, "MTP3 H32 Miss512 median_us", round(median(times), 3), flush=True)
 
 
+def measure_prepare(batch, active, length, block=128):
+    """Replay steady, fragmented hot entries with a resident suffix and verify all live slot maps."""
+    pages = length // block
+    pages_off = pages - 3
+    pitch = pages * block
+    rng = np.random.default_rng(101)
+    source = np.arange(1, batch * pages + 1, dtype=np.int32).reshape(batch, pages)
+    resident = source.copy()
+    resident[:active, :pages_off] = 0
+    hot = np.arange(1, batch * (HOT // block) + 1, dtype=np.int32).reshape(batch, -1)
+    ids = np.arange(batch, dtype=np.int32)
+    starts = np.arange(batch + 1, dtype=np.int32) * 4
+    lengths = np.full(batch, length, dtype=np.int32)
+    data = (starts, np.repeat(ids, 4), lengths, ids, source, resident, hot)
+    args = [torch.from_numpy(x).npu() for x in data]
+
+    def buf(*shape, value=-1, dtype=torch.int32):
+        return torch.full(shape, value, dtype=dtype, device="npu")
+
+    history = (buf(batch + 1, HOT // block), buf(batch + 1), buf(batch + 1))
+    tables, valid, ends = buf(3, batch, pages), buf(1), buf(batch)
+    tags, inverse = buf(batch, HOT), buf(batch, max(7769, batch * pages + 1))
+    slots, free, meta = buf(batch, pitch, dtype=torch.int16), buf(batch, HOT), buf(batch, 6)
+
+    def launch():
+        torch.ops._C_ascend.hisparse_prepare_plan(
+            *args, *history, tables, valid, ends, tags, inverse, slots, free, meta, 1, block, 0
+        )
+
+    launch()
+    initial = np.full((batch, HOT), -1, dtype=np.int32)
+    expected = np.full((active, pitch), -1, dtype=np.int16)
+    holes = []
+    for i in range(active):
+        live = np.sort(rng.choice(HOT, HOT - RESERVE, replace=False))
+        tokens = rng.choice(pages_off * block, live.size, replace=False)
+        initial[i, live] = tokens + source[i, 0] * block
+        expected[i, : pages_off * block] = -2
+        expected[i, tokens] = live
+        holes.append(np.flatnonzero(initial[i] < 0))
+    tags.copy_(torch.from_numpy(initial))
+    elapsed = time_graph(launch)
+    np.testing.assert_array_equal(valid.cpu().numpy(), [batch])
+    np.testing.assert_array_equal(ends.cpu().numpy(), starts[1:])
+    np.testing.assert_array_equal(tags.cpu().numpy(), initial)
+    np.testing.assert_array_equal(slots[:active].cpu().numpy(), expected)
+    np.testing.assert_array_equal(free[:active, :RESERVE].cpu().numpy(), np.array(holes))
+    np.testing.assert_array_equal(meta[:, 5].cpu().numpy(), np.where(ids < active, pages_off * block, 0))
+    np.testing.assert_array_equal(tables[0].cpu().numpy(), source)
+    np.testing.assert_array_equal(tables[1].cpu().numpy(), resident)
+    np.testing.assert_array_equal(tables[2, :active, : hot.shape[1]].cpu().numpy(), hot[:active])
+    np.testing.assert_array_equal(tables[2, active:].cpu().numpy(), 0)
+    np.testing.assert_array_equal(inverse[0, 1 : pages_off + 1].cpu().numpy(), np.arange(pages_off) * block)
+    return elapsed
+
+
+def benchmark_prepare():
+    print("prepare batch active length block median_us", flush=True)
+    for length in (64000, 128000, 256000, 1024000):
+        for batch in (1, 2, 4, 6, 8, 15, 16, 32) if length == 64000 else (6, 15):
+            for active in sorted({batch, max(1, batch - 4)}):
+                us = measure_prepare(batch, active, length)
+                print("prepare", batch, active, length, BLOCK, round(us, 3), flush=True)
+    for block in (64, 256):
+        us = measure_prepare(15, 12, LENGTH, block)
+        print("prepare", 15, 12, LENGTH, block, round(us, 3), flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--policy", required=True, choices=("last", "max", "pool", "all"), help="Policy of the loaded binary"
     )
     parser.add_argument("--reference", type=Path, help="Also compare QLIH with outputs from the full-query binary")
+    parser.add_argument("--prepare", action="store_true", help="Check and time PreparePlan only")
     args = parser.parse_args()
     policy = args.policy
     bootstrap_custom_op_env(include_vendor_lib=True)
@@ -287,6 +356,9 @@ def main():
     if not enable_custom_op():
         raise RuntimeError("Failed to load vllm-ascend custom operators")
     print(torch.npu.get_device_name(0), policy)
+    if args.prepare:
+        benchmark_prepare()
+        return
     if args.reference:
         benchmark_indexer(policy, args.reference)
     for layers in (1, 4):
