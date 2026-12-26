@@ -14,7 +14,6 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
-from vllm.config.compilation import CUDAGraphMode
 
 from tests.ut.hisparse.test_fused_ops_plan import (
     _draft_copy,
@@ -252,10 +251,6 @@ class TestPlanPipeline(unittest.TestCase):
             ops._native.hisparse_fused_quant_lightning_indexer_hit_v1 = Mock(side_effect=AssertionError("old QLIH"))
             ops._native.hisparse_find_evict_v1 = Mock(side_effect=AssertionError("old FE"))
         worker = bind_qlih_fe(self.layers, reserve=317, score_routes=14, null_page=-1)
-        self.ctx.cudagraph_runtime_mode = CUDAGraphMode.FULL
-        self.ctx.ubatch_slices = None
-        self.pipe.prime(self.ctx)
-        self.assertEqual(len(plans), int(dtype == torch.int8))
         for name, layer in self.layers.items():
             impl = layer.impl
             cache = impl.hisparse_cache
@@ -264,9 +259,6 @@ class TestPlanPipeline(unittest.TestCase):
                 if not impl.skip_topk:
                     heads = 8 if not hits else 64
                     self._select_qlih(ops, cache, plan, dtype, heads)
-                    if len(hits) == 1:
-                        self.assertEqual(len(plans), 2 if dtype == torch.int8 else 1)
-                        self.assertIs(plan, self.pipe._plan)
                 self.assertEqual(plan.copy_is_first_fill.tolist(), [0])
                 ops.copy_sfa(plan, cache, torch.zeros(4, 8, 512), torch.zeros(4, 8, 64), 0.125)
         self.pipe.finish(failed=False)

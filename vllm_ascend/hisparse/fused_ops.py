@@ -1077,8 +1077,6 @@ class AscendHiSparseFusedOps:
         if plan.pipeline is not None:
             plan.pipeline.eviction = plan.eviction
         self.qlih_fe.select(native, lim_args)
-        if plan.pipeline is not None and demand and index_cache.dtype == torch.int8:
-            plan.pipeline.after_select(plan)
         return self.topk_src[rows]
 
     # -------------------------------------------------------------- Copy-SFA

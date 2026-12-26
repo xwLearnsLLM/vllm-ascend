@@ -700,12 +700,6 @@ class NPUModelRunner(GPUModelRunner):
                 self.model_state.hisparse_plan_pipeline = AicpuPlanPipeline(
                     self.compilation_config.static_forward_context, draft_layer_names
                 )
-                if (
-                    self.speculator is not None
-                    and self._eviction_stream.demand
-                    and self._eviction_stream.index_dtype == torch.int8
-                ):
-                    self.speculator.hisparse_draft_pipeline = self.model_state.hisparse_plan_pipeline.draft
             self.kv_connector = adapt_pcp_hisparse_connector(self)
             self.kv_connector = overlap_target_host_mirror(self)
 
