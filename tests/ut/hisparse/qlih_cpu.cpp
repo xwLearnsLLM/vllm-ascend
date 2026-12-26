@@ -245,11 +245,28 @@ static void TestDemandGeometry() {
     std::vector<int16_t> slots(32768 + ((k + 127) / 128) * 128);
     for (int i = 0; i < pages; ++i) source[i] = hot[i] = i + 1;
     resident.back() = 0;  // With a -1 sentinel, physical page zero is valid.
-    hisparse_slots::Batch batch{1, 1, 15, width, 2, starts, ids, seq, states,
-        {source.data(), width, width}, {resident.data(), width, width}, {hot.data(), pages, pages},
-        lastHot.data(), lastPages, lastSeq, tables.data(), &valid, ends, k, -1};
-    hisparse_slots::Demand demand{32768, int(slots.size()), width, tags.data(), inverse.data(),
-                                  slots.data(), empty.data(), meta};
+    hisparse_slots::Batch batch{1,
+                                1,
+                                15,
+                                width,
+                                2,
+                                starts,
+                                ids,
+                                seq,
+                                states,
+                                {source.data(), width, width},
+                                {resident.data(), width, width},
+                                {hot.data(), pages, pages},
+                                lastHot.data(),
+                                lastPages,
+                                lastSeq,
+                                tables.data(),
+                                &valid,
+                                ends,
+                                k,
+                                -1};
+    hisparse_slots::Demand demand{32768,          int(slots.size()), width,        tags.data(),
+                                  inverse.data(), slots.data(),      empty.data(), meta};
     assert(hisparse_slots::Prepare(batch, demand) && hisparse_slots::PrepareRow(batch, demand, 0));
     assert(valid == 1 && ends[0] == 14 && meta[2] == 32768 && empty.back() == 32767);
     assert(tables[width] == -1 && tables[2 * width] == 2 && slots[32768] == -1);

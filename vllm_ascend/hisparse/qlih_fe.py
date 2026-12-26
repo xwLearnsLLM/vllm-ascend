@@ -254,7 +254,9 @@ def bind_qlih_fe(
             if not hasattr(native, op):
                 raise RuntimeError(f"Missing {op}. Rebuild the HiSparse operators and extension.")
         if worker is None:
-            worker = EvictionStream(ops.device, ops.max_num_reqs, runtime.request_state_indices, index_dtype, score_routes)
+            worker = EvictionStream(
+                ops.device, ops.max_num_reqs, runtime.request_state_indices, index_dtype, score_routes
+            )
         if runtime.request_state_indices is None or runtime.request_state_indices is not worker.request_state_indices:
             raise RuntimeError("HiSparse QLIH requires a shared request state mapping across all groups")
         if ops.max_num_reqs != worker.max_reqs or ops.device != worker.device or ops.qlih_fe is not None:

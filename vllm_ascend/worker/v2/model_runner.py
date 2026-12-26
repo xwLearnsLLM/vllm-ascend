@@ -691,7 +691,9 @@ class NPUModelRunner(GPUModelRunner):
                     self._bind_lim_mtp_rows(draft_layer_names)
                 self._eviction_stream = bind_qlih_fe(
                     self.compilation_config.static_forward_context,
-                    self.ascend_config.hisparse_empty_slots if self.ascend_config.hisparse_fused_version == "v2" else None,
+                    self.ascend_config.hisparse_empty_slots
+                    if self.ascend_config.hisparse_fused_version == "v2"
+                    else None,
                     score_routes=max(4, 1 + (getattr(self.speculative_config, "num_speculative_tokens", 0) or 0)),
                     null_page=self.ascend_config.hisparse_resident_hot_block_null_value,
                 )
