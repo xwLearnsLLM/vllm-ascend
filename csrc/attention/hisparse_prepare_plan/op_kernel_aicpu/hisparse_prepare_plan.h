@@ -140,6 +140,34 @@ inline bool PrepareRow(const Batch &b, const Demand &d, int64_t i)
     }
 
     int n = 0;
+#ifdef VLLM_HISPARSE_PREPARE_A3
+    // Decouple random slot accesses from tag decoding. Apply updates in
+    // original slot order, including duplicate detection and free IDs.
+    constexpr int tile = 64;
+    int positions[tile];
+    const int shift = __builtin_ctz(static_cast<unsigned>(b.block));
+    for (int start = 0; start < capacity; start += tile) {
+        const int size = std::min(tile, capacity - start);
+        for (int j = 0; j < size; ++j) {
+            const int tag = tags[start + j];
+            const int page = tag >> shift;
+            const int base = tag >= 0 && page < d.hostPages ? inverse[page] : -1;
+            positions[j] = base < 0 ? -1 : base + (tag & (b.block - 1));
+            if (base >= 0) __builtin_prefetch(slot + positions[j], 1, 1);
+        }
+        for (int j = 0; j < size; ++j) {
+            const int s = start + j;
+            if (positions[j] < 0) {
+                tags[s] = -1;
+                empty[n++] = s;
+            } else {
+                auto &entry = slot[positions[j]];
+                if (entry != kMiss) return false;
+                entry = static_cast<int16_t>(s);
+            }
+        }
+    }
+#else
     for (int s = 0; s < capacity; ++s) {
         const int tag = tags[s];
         const int base = tag >= 0 && tag / b.block < d.hostPages ? inverse[tag / b.block] : -1;
@@ -152,6 +180,7 @@ inline bool PrepareRow(const Batch &b, const Demand &d, int64_t i)
             entry = static_cast<int16_t>(s);
         }
     }
+#endif
     meta[1] = capacity;
     meta[2] = n;
     meta[5] = offloaded;
