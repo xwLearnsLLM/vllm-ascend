@@ -195,8 +195,6 @@ class AicpuPlanStream:
             return
         if self._waiting or self._layer or plan is not self._plan or self._next is not None:
             raise RuntimeError("Unexpected HiSparse AICPU lookahead")
-        assert self.eviction is not None
-        self.stream = self.eviction.stream
         self._next = self._submit(group)
 
     def after_copy(self, plan: FusedPlan, cache: HiSparseCacheHandle) -> None:
