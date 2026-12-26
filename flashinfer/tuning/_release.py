@@ -10,6 +10,7 @@ import tempfile
 from ..runtime.hardware import HardwareSignature
 from .store import (
     _SCHEMA_VERSION,
+    _CandidateIdentities,
     _append_record,
     _digest,
     _identity_reasons,
@@ -51,9 +52,8 @@ def export_release_data(records, destination, *, registry_factory=None, max_byte
             raise ValueError("release requires a complete HardwareSignature and safe SoC name")
         if hardware.soc_model not in registries:
             registries[hardware.soc_model] = registry_factory(hardware.soc_model)
-        identities = tuple(
-            (d.kernel_id, d.fingerprint, d.capability.fingerprint)
-            for d in registries[hardware.soc_model].descriptors(op=record["op"])
+        identities = _CandidateIdentities.without_execution(
+            {d.kernel_id: d for d in registries[hardware.soc_model].descriptors(op=record["op"])}
         )
         reasons = _identity_reasons(record, hardware, identities)
         if reasons:

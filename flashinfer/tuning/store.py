@@ -13,7 +13,7 @@ import sqlite3
 from typing import Optional
 
 from ..runtime.hardware import HardwareSignature
-from ..runtime.schema import ShapeRange
+from ..runtime.schema import SchemaError, ShapeRange
 from ..runtime.signature import InputSignature
 
 
@@ -208,6 +208,78 @@ def _known_hardware(hardware):
     )
 
 
+class _CandidateIdentities:
+    """Identities of an operator's registered candidates, read one at a time.
+
+    A record names the implementations it compared, and only those decide
+    whether it is still current. Reading every registered candidate up front
+    would instead bind implementations this machine cannot run: where one
+    operator carries an Ascend C kernel for Ascend910B and a CATLASS DSL
+    kernel for Ascend950, an Ascend950 host would have to load the Ascend C
+    AOT contract -- never frozen there -- before it could read a record about
+    the CATLASS kernel, and the lookup would raise instead of reporting that
+    it found no usable record.
+    """
+
+    @classmethod
+    def without_execution(cls, descriptors):
+        """Identities a release export compares: what the record describes, not this process.
+
+        The machine that assembles a release is not the machine that measured,
+        so its torch build and adapter directory say nothing about whether a
+        record is still current, and no implementation needs to be bound.
+        """
+        return cls(descriptors, with_execution=False)
+
+    def __init__(self, descriptors, signature=None, hardware=None, *, with_execution=True):
+        self._descriptors = descriptors
+        self._signature = signature
+        self._hardware = hardware
+        self._with_execution = with_execution
+        self._executions = {}
+        # _lookup caches on this collection, so it stands for the identities it
+        # covers rather than for itself. Only the descriptor-level ones can be
+        # read without binding an implementation; an execution identity is a
+        # process-level constant, and the in-place package replacement that
+        # could move one already requires reload_tuning_records().
+        self._key = (
+            with_execution,
+            tuple((kernel_id, d.fingerprint, d.capability.fingerprint) for kernel_id, d in sorted(descriptors.items())),
+        )
+
+    def __eq__(self, other):
+        return isinstance(other, _CandidateIdentities) and self._key == other._key
+
+    def __hash__(self):
+        return hash(self._key)
+
+    def __contains__(self, kernel_id):
+        return kernel_id in self._descriptors
+
+    def current(self, kernel_id):
+        """This candidate's fingerprints by name, and why its identity is unreadable."""
+        descriptor = self._descriptors[kernel_id]
+        fingerprints = dict(
+            descriptor_fingerprint=descriptor.fingerprint,
+            capability_fingerprint=descriptor.capability.fingerprint,
+        )
+        if not self._with_execution:
+            return fingerprints, None
+        if kernel_id not in self._executions:
+            from .identity import candidate_identity
+
+            try:
+                identity = candidate_identity(descriptor, self._signature, self._hardware)
+                self._executions[kernel_id] = (identity.get("execution_fingerprint"), None)
+            except (SchemaError, OSError) as error:
+                # An implementation whose own metadata will not load here cannot
+                # be held to a saved fingerprint, so a record that compared it is
+                # stale. Reading one candidate must not end the dispatch.
+                self._executions[kernel_id] = (None, str(error))
+        execution, unreadable = self._executions[kernel_id]
+        return dict(fingerprints, execution_fingerprint=execution), unreadable
+
+
 def _identity_reasons(record, hardware, identities):
     """Reuse the stored identities; a comparison is stale if ANY participant changed."""
     reasons = []
@@ -221,14 +293,15 @@ def _identity_reasons(record, hardware, identities):
         reasons.append("HardwareSignature 不匹配：" + ", ".join(differences))
     elif not _known_hardware(hardware):
         reasons.append("HardwareSignature 信息不完整（SoC、核数、UB 必须已知）")
-    current = {identity[0]: identity[1:] for identity in identities}
     for key, saved in sorted(record["candidates"].items()):
-        if key not in current:
+        if key not in identities:
             reasons.append("比较候选已移除或未注册：%s" % key)
             continue
-        for name, value in zip(
-            ("descriptor_fingerprint", "capability_fingerprint", "execution_fingerprint"), current[key]
-        ):
+        current, unreadable = identities.current(key)
+        if unreadable is not None:
+            reasons.append("比较候选的实现标识不可读：%s；%s" % (key, unreadable))
+            continue
+        for name, value in current.items():
             if saved.get(name) != value:
                 reasons.append(
                     "实现指纹不匹配：%s %s saved=%s current=%s"
@@ -363,18 +436,8 @@ def _resolve_tuning_records(signature, hardware, registry=None):
         from ..runtime.registry import get_global_registry
 
         registry = get_global_registry()
-    from .identity import candidate_identity
-
-    identities = tuple(
-        (
-            d.kernel_id,
-            d.fingerprint,
-            d.capability.fingerprint,
-            candidate_identity(d, signature, hardware).get("execution_fingerprint"),
-        )
-        for d in registry.descriptors(op=signature.op)
-    )
-    return _lookup(*token, signature, hardware, identities)
+    descriptors = {d.kernel_id: d for d in registry.descriptors(op=signature.op)}
+    return _lookup(*token, signature, hardware, _CandidateIdentities(descriptors, signature, hardware))
 
 
 def read_tuning_record(signature, hardware, *, registry=None):
