@@ -4,6 +4,9 @@
 
 #include <algorithm>
 #include <cstdint>
+#if defined(VLLM_HISPARSE_PREPARE_A3) && defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 namespace hisparse_slots {
 constexpr int32_t kMaxSlots = 32768;
@@ -72,6 +75,24 @@ struct Demand {
 constexpr int16_t kResident = -1;
 constexpr int16_t kMiss = -2;
 
+inline void FillSlots(int16_t *slots, int count, int16_t value)
+{
+#if defined(VLLM_HISPARSE_PREPARE_A3) && defined(__aarch64__) && defined(__ARM_NEON)
+    // AICPU's scalar halfword loop is costly for long rows. Write one
+    // cache line at a time, preserving the untouched tail of a partial page.
+    const auto v = vdupq_n_s16(value);
+    while (count >= 32) {
+        vst1q_s16(slots, v);
+        vst1q_s16(slots + 8, v);
+        vst1q_s16(slots + 16, v);
+        vst1q_s16(slots + 24, v);
+        slots += 32;
+        count -= 32;
+    }
+#endif
+    std::fill_n(slots, count, value);
+}
+
 // Each active state row has exactly one writer. Skip padded rows even when
 // their state happens to refer to a live request.
 inline bool PrepareRow(const Batch &b, const Demand &d, int64_t i)
@@ -105,7 +126,7 @@ inline bool PrepareRow(const Batch &b, const Demand &d, int64_t i)
         std::fill_n(inverse, d.hostPages, -1);
         for (int page = 0; page < pages; ++page) {
             const bool off = resident[page] == b.nullPage;
-            std::fill_n(slot + page * b.block, std::min(b.block, length - page * b.block), off ? kMiss : kResident);
+            FillSlots(slot + page * b.block, std::min(b.block, length - page * b.block), off ? kMiss : kResident);
             if (!off) continue;
             const int id = source[page];
             if (id <= 0 || id >= d.hostPages || inverse[id] >= 0 ||
@@ -115,7 +136,7 @@ inline bool PrepareRow(const Batch &b, const Demand &d, int64_t i)
         }
     } else {
         if (b.lastPages[row] > 0) return false;
-        std::fill_n(slot, length, kResident);
+        FillSlots(slot, length, kResident);
     }
 
     int n = 0;
