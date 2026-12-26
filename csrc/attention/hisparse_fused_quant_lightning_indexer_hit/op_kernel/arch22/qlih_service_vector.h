@@ -203,9 +203,7 @@ __aicore__ inline void LIVectorMtpC8<LIT>::InitBuffers(TPipe *pipe)
     // Keep the accumulated TopK and the Q<=4 chunk-sort output in separate regions.
     pipe->InitBuffer(sortOutBuf_, 2 * topkElements * sizeof(float));
     pipe->InitBuffer(indexBuf_, s2BaseSize_ * sizeof(int32_t));
-    // Two blocks are reserved for the generic TopK pair output; two disjoint
-    // raw-score blocks ping-pong so an MTE3 score-scratch write can overlap
-    // the current TopK sort/merge and the next route's vector work.
+    // Keep the first AIV's two FP32 rows separate until the local max.
     pipe->InitBuffer(reduceOutBuf_, s2BaseSize_ * 4 * sizeof(float));
     // C8: k_scale chunk elements + fp32 cast view and the vec0
     // w*q_scale fold staging (<= 4 * mBaseSize floats).
@@ -454,7 +452,8 @@ __aicore__ inline void LIVectorMtpC8<LIT>::ProcessVec0(const LIMtpC8Common::RunI
 // Leave both the full-precision TopK input and its long-index tags intact.
 __aicore__ inline void PublishQlihScoreKeys(const GlobalTensor<uint16_t> &dst,
                                            const LocalTensor<float> &scores,
-                                           const LocalTensor<float> &sortScratch, uint32_t count)
+                                           const LocalTensor<float> &sortScratch, uint32_t count,
+                                           uint32_t protectedTail)
 {
     constexpr uint32_t TILE = MtpC8Workspace::S2_BASE_SIZE;
     static_assert(3U * TILE * sizeof(int16_t) <= 4U * BASE_TOPK * sizeof(float));
@@ -492,8 +491,18 @@ __aicore__ inline void PublishQlihScoreKeys(const GlobalTensor<uint16_t> &dst,
     Not(mask, mask, count);
     PipeBarrier<PIPE_V>();
     And(bits, tmp, mask, count);
+    if (protectedTail) {
+        // The final visible tile owns the whole causal suffix, even when
+        // the next tile has no work for this AIV. 0xffff is a sortable key.
+        static_assert(qlih::MAX_ROUTES <= 16);
+        PipeBarrier<PIPE_V>();
+        Duplicate(mask, static_cast<int16_t>(-1), 16);
+    }
     SetWaitFlag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
     LIMtpC8ServiceVec::CopyOut(dst, bits.ReinterpretCast<uint16_t>(), count);
+    if (protectedTail) {
+        LIMtpC8ServiceVec::CopyOut(dst[count], mask.ReinterpretCast<uint16_t>(), protectedTail);
+    }
     // DataCopyPad publishes just the causal tail. Sort immediately reuses UB.
     SetWaitFlag<HardEvent::MTE3_V>(HardEvent::MTE3_V);
 }
@@ -610,7 +619,11 @@ __aicore__ inline void LIVectorMtpC8<LIT>::ProcessVec(const LIMtpC8Common::RunIn
                               ? info.actS2Size - cuBaseS2Idx
                               : s2BaseSize_;
     LocalTensor<int32_t> payloadLocal = payloadBuf_.Get<int32_t>();
-    const bool publishScores = HasOffload(info.bIdx);
+    constexpr bool pool = qlih::demand::POOL_SCORES;
+    // Only the AIV containing query zero publishes eviction scores. The
+    // first tile has at most two rows per AIV, even for mixed Q1..14.
+    static_assert(MtpC8Workspace::S1_BASE_SIZE == 4);
+    const bool publishScores = (!pool || cuS1BeginIdxPerAiv == 0) && HasOffload(info.bIdx);
     // Keep full source IDs through TopK. Slot classification follows the final merge.
     if (sharedS2Len > 0) {
         if (sharedS2Len < s2BaseSize_) {
@@ -641,7 +654,7 @@ __aicore__ inline void LIVectorMtpC8<LIT>::ProcessVec(const LIMtpC8Common::RunIn
         int32_t cuS1Idx = cuS1BeginIdxPerAiv + innerS1Idx;
         if (cuRealAcSeq > 0 && cuS2Len > 0) {
             int32_t cuS2LenVecAlign = CeilDiv(cuS2Len, s2BaseSize_) * s2BaseSize_;
-            LocalTensor<float> sortScoreUb = reduceOutBuff;
+            LocalTensor<float> sortScoreUb = reduceOutBuff[pool ? innerS1Idx * s2BaseSize_ : 0];
             PipeBarrier<PIPE_V>();
             // C8: cube 已完成反量化+头归约, mm1ResGm 存本 chunk 的最终 fp32 分数行
             // (两段mma流程), 向量侧只剩乘 k_scale 后进 sort/topk
@@ -659,12 +672,19 @@ __aicore__ inline void LIVectorMtpC8<LIT>::ProcessVec(const LIMtpC8Common::RunIn
             bool isS2End = cuBaseS2Idx + s2BaseSize_ >= cuRealAcSeq;
 
             LocalTensor<float> tmpSortBuf = outQueue_.AllocTensor<float>();
-            // Publish the raw score before normalization, padding or source
-            // tagging. PublishQlihScoreKeys waits for its DMA before returning.
-            if (publishScores && static_cast<uint32_t>(cuS1Idx) < scoreRoutes_) {
-                const uint64_t row = static_cast<uint64_t>(info.bIdx) * scoreRoutes_ + cuS1Idx;
+            if (publishScores && (!pool || innerS1Idx + 1 == cuS1ProcNumPerAiv)) {
+                // Row zero has already contributed its own TopK. Its causal
+                // padding is -inf. If only row one sees this tile, use it alone.
+                LocalTensor<float> keys = sortScoreUb;
+                if (pool && innerS1Idx && cuS2Len > 1) {
+                    AscendC::Max(reduceOutBuff, reduceOutBuff, sortScoreUb, cuS2Len);
+                    PipeBarrier<PIPE_V>();
+                    keys = reduceOutBuff;
+                }
+                const uint64_t row = static_cast<uint64_t>(info.bIdx) * scoreRoutes_ + (pool ? 0 : cuS1Idx);
+                const uint32_t tail = pool && isS2End ? info.actS2Size - cuRealAcSeq : 0;
                 PublishQlihScoreKeys(scoreKeysGm_[row * scoreStride_ + cuBaseS2Idx],
-                                     sortScoreUb, tmpSortBuf, static_cast<uint32_t>(cuS2Len));
+                                     keys, tmpSortBuf, static_cast<uint32_t>(cuS2Len), tail);
             }
             // Only causal padding needs initialization; the valid prefix
             // was already produced in place by Mul.
@@ -690,7 +710,7 @@ __aicore__ inline void LIVectorMtpC8<LIT>::ProcessVec(const LIMtpC8Common::RunIn
                 int64_t globalTopkUbCacheIdx = (info.s2Idx - blockS2StartIdx_) % sortCacheDepth_;
                 Sort<float, true>(
                     SortedBasicBlock_[innerS1Idx * BASE_TOPK * 2 + globalTopkUbCacheIdx * s2BaseSize_ * 2],
-                    reduceOutBuff, payloadLocal.template ReinterpretCast<uint32_t>(), tmpSortBuf,
+                    sortScoreUb, payloadLocal.template ReinterpretCast<uint32_t>(), tmpSortBuf,
                     cuS2LenVecAlign / 32);
                 // 缓存满 sortCacheDepth_ 块或者S2结束, 需要进行精排
                 if (globalTopkUbCacheIdx == sortCacheDepth_ - 1 || isS2End || info.isAllLoopEnd) {

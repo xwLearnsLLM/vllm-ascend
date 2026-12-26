@@ -10,6 +10,13 @@
 
 set(OPTEST_NAME optest_${PKG_NAME})
 
+# QLIH and FindEvict must agree on the score layout. A multi-SoC package
+# shares the AICPU library, so keep per-query scores there and on A5.
+set(hisparse_socs ${ASCEND_COMPUTE_UNIT})
+if (hisparse_socs STREQUAL "ascend910_93")
+    set(hisparse_pool_scores ON)
+endif()
+
 file(GLOB CURRENT_DIRS RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/*)
 foreach(SUB_DIR ${CURRENT_DIRS})
     if (DEFINED ASCEND_OP_NAME AND NOT "${ASCEND_OP_NAME}" STREQUAL "")

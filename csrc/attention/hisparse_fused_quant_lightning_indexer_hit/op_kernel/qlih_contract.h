@@ -14,6 +14,11 @@ constexpr int64_t SMALL_ROUTES = 4;
 constexpr int64_t MAX_ROUTES = 14;
 constexpr int PLAN_CAPACITY = 32768;
 namespace demand {
+#ifdef VLLM_HISPARSE_POOL_SCORES
+constexpr bool POOL_SCORES = true;
+#else
+constexpr bool POOL_SCORES = false;
+#endif
 constexpr int MAX_HOT_SLOTS = 1 << 15;
 constexpr int MAX_SOURCE_TOKENS = 1 << 21;
 constexpr int MAX_KV_BLOCK_SIZE = 4096;

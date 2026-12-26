@@ -10,5 +10,8 @@ if (BUILD_WITH_INSTALLED_DEPENDENCY_CANN_PKG AND NOT BUILD_OPS_RTY_KERNEL)
         # The helper also sets the cross compiler as a launcher. Here it is
         # already the actual compiler, so do not pass its executable as input.
         set_property(TARGET hisparse_find_evict_obj PROPERTY CXX_COMPILER_LAUNCHER "")
+        if (hisparse_pool_scores)
+            target_compile_definitions(hisparse_find_evict_obj PRIVATE VLLM_HISPARSE_POOL_SCORES=1)
+        endif()
     endif()
 endif()

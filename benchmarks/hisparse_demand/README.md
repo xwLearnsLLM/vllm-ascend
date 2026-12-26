@@ -29,7 +29,11 @@ A higher target leaves less space for cached hits.
 - FE commits copied tags, then invalidates enough low-scoring tags to restore the target.
   The framework passes the number of layers sharing the plan. With at least three layers, FE scores all live slots.
   Shorter groups have less time to hide FE. They sample up to `max(256, 2 * need)` live slots, rotating the start with sequence length.
-  In both cases FE ranks a token by the maximum key over valid query rows, breaking ties by slot ID.
+  A3-only builds pool the first AIV's scores in FP32 before encoding row zero. Q1 and Q2 use the first query.
+  Q3–Q14 use the maximum of the first two queries where visible. Tokens invisible to both receive key 65535.
+  FE reads only row zero. Other score rows are undefined. Each query still computes its own TopK.
+  A5 and multi-SoC packages retain per-query scores and FE takes their causal maximum.
+  All paths break ties by slot ID.
   When the entire offloaded region fits, FE keeps every valid tag.
   FE never writes KV data or the active Copy-SFA plan.
 - A3 runs the INT8 indexer with FP16 scales, keeping full token IDs. Each AIV gathers the selected slots from 64K-token tiles.
@@ -40,7 +44,7 @@ A higher target leaves less space for cached hits.
 
 ## Check both devices
 
-The public operators, tensor shapes, eviction policy and tests are identical on both devices.
+The public operators and tensor shapes are identical on both devices.
 The indexer accepts **1 to 64 local query heads** per TP rank, head dimension 128 and one to fourteen queries per request (MTP0–13, including mixed batches).
 These are indexer heads. Copy-SFA has its own attention head constraints.
 A3 takes INT8 queries and keys with FP16 scales. A5 takes FP8 E4M3FN with FP32 scales.

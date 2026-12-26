@@ -152,9 +152,9 @@ inline int ScoreRange(const Batch &b, int i, const Scan &scan, int begin, int en
     const unsigned shift = __builtin_ctz(static_cast<unsigned>(b.kvBlockSize));
     const int mask = b.kvBlockSize - 1;
     auto *keys = b.scratch + int64_t(i) * b.depth + begin;
-    // Q1 has no cross-route reduction. Decode each live slot directly into
-    // its final key, preserving the rotating window and shard boundaries.
-    if (q == 1) {
+    // A3 QLIH publishes the pooled key in row zero. Other rows can be
+    // stale on graph replay. The real Q still bounds the copy plan.
+    if (contract::POOL_SCORES || q == 1) {
         int n = 0;
         for (int j = begin; j < end && n < sample; ++j) {
             const int slot = start + j < cap ? start + j : start + j - cap;
