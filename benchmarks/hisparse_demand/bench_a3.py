@@ -6,6 +6,7 @@ directory with --policy pool to check the new AIV scores and copy plans.
 """
 
 import argparse
+import runpy
 from pathlib import Path
 from statistics import median
 
@@ -274,11 +275,43 @@ def benchmark_prepare():
         print("prepare", 15, 12, LENGTH - 1, block, round(us, 3), flush=True)
 
 
+def benchmark_copy():
+    """Replay both sides of the per-request gate with the CopySFA test oracle."""
+    root = Path.cwd()
+    suite = root / "tests/e2e/nightly/single_node/ops/singlecard_ops"
+    fixture = runpy.run_path(str(suite / "test_hisparse_fused_scatter_copy_quant_sparse_flash_attention.py"))
+    opts = dict(batch=15, heads=32, page=128, routes=4, source_len=64000, cache=HOT, kv_encoding="int8")
+    make_case = fixture["make_case"]
+    base = make_case(**opts, union=0)
+    runner = fixture["DeviceCase"](base, torch.device("npu:0"), padded=False)
+    runner.call()
+    torch.npu.synchronize()
+    vendor = root / "vllm_ascend/_cann_ops_custom/vendors/custom_transformer/op_api/lib/libcust_opapi.so"
+    paths = {
+        Path(line.split()[-1]).resolve()
+        for line in Path("/proc/self/maps").read_text().splitlines()
+        if line.endswith("/custom_transformer/op_api/lib/libcust_opapi.so")
+    }
+    if paths != {vendor.resolve()}:
+        raise RuntimeError(f"Unexpected custom_transformer libraries: {paths}")
+    for peak in (0, 511, 512, 513, 768, 1023, 1024, 1025):
+        for mixed in (False, True):
+            union = [peak] + [min(192, peak)] * 12 + [0, 0] if mixed else peak
+            per_query = None if mixed else fixture["default_query_miss"](peak)
+            case = make_case(**opts, union=union, per_query=per_query, dram_data=base.dram)
+            runner.load(case, reload_dram=False)
+            elapsed = time_graph(runner.call, runner.reset)
+            runner.verify(case.golden())
+            print("copy", "mixed" if mixed else "uniform", peak, round(elapsed, 3), flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--policy", required=True, choices=("last", "max", "pool"), help="Policy of the loaded binary")
     parser.add_argument("--reference", type=Path, help="Also compare QLIH with outputs from the full-query binary")
-    parser.add_argument("--prepare", action="store_true", help="Check and time PreparePlan only")
+    ops = parser.add_mutually_exclusive_group()
+    ops.add_argument("--prepare", action="store_true", help="Check and time PreparePlan only")
+    ops.add_argument("--copy", action="store_true", help="Check and time CopySFA only")
     args = parser.parse_args()
     policy = args.policy
     bootstrap_custom_op_env(include_vendor_lib=True)
@@ -289,6 +322,9 @@ def main():
     print(torch.npu.get_device_name(0), policy)
     if args.prepare:
         benchmark_prepare()
+        return
+    if args.copy:
+        benchmark_copy()
         return
     if args.reference:
         benchmark_indexer(policy, args.reference)

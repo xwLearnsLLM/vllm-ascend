@@ -26,7 +26,7 @@ namespace hisparse_detail {
 // Arch22 gathers a miss prefix across S2 tiles directly from DRAM. Its
 // request-level gate can change without resizing a tile or the A5 workspace.
 #if defined(VLLM_HISPARSE_COPY_SFA_A3) && defined(__CCE_AICORE__) && __CCE_AICORE__ == 220
-constexpr int32_t ARCH22_A3_UNION_COPY_THRESHOLD = 512;
+constexpr int32_t ARCH22_A3_UNION_COPY_THRESHOLD = 1024;
 static_assert(ARCH22_A3_UNION_COPY_THRESHOLD <= TOPK_CAPACITY, "miss prefix exceeds TopK");
 constexpr int32_t UNION_COPY_THRESHOLD = ARCH22_A3_UNION_COPY_THRESHOLD;
 #else
