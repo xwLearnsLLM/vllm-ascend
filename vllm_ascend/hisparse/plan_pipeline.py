@@ -80,6 +80,7 @@ class AicpuPlanStream:
         self._current_events = self._eager_events
         self._ctx: ForwardContext | None = None
         self._plan: FusedPlan | None = None
+        self._next: FusedPlan | None = None
         self.eviction: EvictionStream | None = None
         self._group = self._layer = 0
         self._waiting = False
@@ -93,9 +94,9 @@ class AicpuPlanStream:
     def _events(self) -> list[tuple[Any, Any]]:
         return [(torch.npu.Event(), torch.npu.Event()) for _ in self.groups]
 
-    def _submit(self) -> None:
+    def _submit(self, group: int) -> FusedPlan:
         assert self._ctx is not None
-        layers = self.groups[self._group]
+        layers = self.groups[group]
         name = layers[0]
         cache = self.target[name].hisparse_cache
         ops = cache.runtime.cache_ops.fused
@@ -126,13 +127,13 @@ class AicpuPlanStream:
         # run on the current stream, so the fork must stay inside this graph.
         if self.is_draft and (cache.dummy_batch or cache.runtime._swap_step != 0 or ops.mtp is None):
             raise RuntimeError(f"HiSparse AICPU requires the first bound MTP pass at {name}")
-        inputs_ready, ready = self._current_events[self._group]
+        inputs_ready, ready = self._current_events[group]
         inputs_ready.record(torch.npu.current_stream())
-        self._waiting = True
         with torch.npu.stream(self.stream):
             self.stream.wait_event(inputs_ready)
-            self._plan = ops.plan_for_batch(cache, cache, meta, layer_name=name, pipeline=self)
+            plan = ops.plan_for_batch(cache, cache, meta, layer_name=name, pipeline=self)
             ready.record(self.stream)
+        return plan
 
     @contextmanager
     def layer(
@@ -154,7 +155,8 @@ class AicpuPlanStream:
                     self._capture_events.append(self._current_events)
                 else:
                     self._current_events = self._eager_events
-                self._submit()
+                self._waiting = True
+                self._plan = self._submit(0)
             group, layer = self._group, self._layer
             names = self.groups[group]
             plan = self._plan
@@ -186,6 +188,17 @@ class AicpuPlanStream:
         torch.npu.current_stream().wait_event(self._current_events[self._group][1])
         self._waiting = False
 
+    def after_select(self, plan: FusedPlan) -> None:
+        """A3 demand QLIH has released the shared slot map. Keep the current plan for Copy-SFA."""
+        group = self._group + 1
+        if group == len(self.groups):
+            return
+        if self._waiting or self._layer or plan is not self._plan or self._next is not None:
+            raise RuntimeError("Unexpected HiSparse AICPU lookahead")
+        assert self.eviction is not None
+        self.stream = self.eviction.stream
+        self._next = self._submit(group)
+
     def after_copy(self, plan: FusedPlan, cache: HiSparseCacheHandle) -> None:
         names = self.groups[self._group]
         if self._waiting or plan is not self._plan or cache is not self.target[names[self._layer]].hisparse_cache:
@@ -198,11 +211,14 @@ class AicpuPlanStream:
         if self._group == len(self.groups):
             self._clear()
         else:
-            self._submit()
+            self._waiting = True
+            self._plan = self._next if self._next is not None else self._submit(self._group)
+            self._next = None
 
     def _clear(self) -> None:
         self._ctx = None
         self._plan = None
+        self._next = None
         self._group = self._layer = 0
         self._waiting = False
 
@@ -220,7 +236,7 @@ class AicpuPlanStream:
         self._join_eviction()
         if self._ctx is None:
             return
-        if self._waiting:
+        if failed or self._waiting or self._next is not None:
             torch.npu.current_stream().wait_stream(self.stream)
         self._clear()
         self.reset_history()
