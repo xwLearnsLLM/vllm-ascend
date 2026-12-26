@@ -155,6 +155,18 @@ static void TestDemandSlots() {
   starts[0] = 0;
   prepare();
   assert(meta[8] == depth);  // Rebinding must clear the old request's tags.
+  resident[1] = 9;
+  slots[pitch + 128] = 123;
+  prepare();
+  assert(meta[7] == 0 && meta[8] == 0 && meta[11] == 0);
+#ifdef VLLM_HISPARSE_PREPARE_A3
+  assert(slots[pitch + 128] == 123);
+#else
+  assert(slots[pitch + 128] == -1);
+#endif
+  resident[1] = 0;
+  prepare();
+  assert(slots[pitch + 128] == -2 && meta[8] == depth);
   source[1] = source[0];
   assert(hisparse_slots::Prepare(b, d));
   assert(!hisparse_slots::PrepareRow(b, d, 0));

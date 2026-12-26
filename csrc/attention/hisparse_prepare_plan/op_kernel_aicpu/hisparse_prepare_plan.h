@@ -115,7 +115,11 @@ inline bool PrepareRow(const Batch &b, const Demand &d, int64_t i)
         }
     } else {
         if (b.lastPages[row] > 0) return false;
+#ifndef VLLM_HISPARSE_PREPARE_A3
+        // A3 QLIH publishes resident rows directly and skips Lookup when
+        // OFFLOAD_COUNT is zero. A later transition rewrites the full row.
         std::fill_n(slot, length, kResident);
+#endif
     }
 
     int n = 0;
