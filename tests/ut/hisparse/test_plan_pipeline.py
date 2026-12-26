@@ -259,6 +259,9 @@ class TestPlanPipeline(unittest.TestCase):
                 if not impl.skip_topk:
                     heads = 8 if not hits else 64
                     self._select_qlih(ops, cache, plan, dtype, heads)
+                    if len(hits) == 1:
+                        self.assertEqual(len(plans), 2 if dtype == torch.int8 else 1)
+                        self.assertIs(plan, self.pipe._plan)
                 self.assertEqual(plan.copy_is_first_fill.tolist(), [0])
                 ops.copy_sfa(plan, cache, torch.zeros(4, 8, 512), torch.zeros(4, 8, 64), 0.125)
         self.pipe.finish(failed=False)
