@@ -453,7 +453,7 @@ __aicore__ inline void LIVectorMtpC8<LIT>::ProcessVec0(const LIMtpC8Common::RunI
 __aicore__ inline void PublishQlihScoreKeys(const GlobalTensor<uint16_t> &dst,
                                            const LocalTensor<float> &scores,
                                            const LocalTensor<float> &sortScratch, uint32_t count,
-                                           uint32_t protectedTail)
+                                           uint32_t maskedTail, bool partial)
 {
     constexpr uint32_t TILE = MtpC8Workspace::S2_BASE_SIZE;
     static_assert(3U * TILE * sizeof(int16_t) <= 4U * BASE_TOPK * sizeof(float));
@@ -491,17 +491,22 @@ __aicore__ inline void PublishQlihScoreKeys(const GlobalTensor<uint16_t> &dst,
     Not(mask, mask, count);
     PipeBarrier<PIPE_V>();
     And(bits, tmp, mask, count);
-    if (protectedTail) {
-        // The final visible tile owns the whole causal suffix, even when
-        // the next tile has no work for this AIV. 0xffff is a sortable key.
+    if (partial) {
+        // Bias unsigned keys for the signed int16 vector Max on arch22.
+        PipeBarrier<PIPE_V>();
+        Adds(bits, bits, static_cast<int16_t>(-32768), count);
+    }
+    if (maskedTail) {
+        // The last visible tile owns the entire causal suffix, including
+        // any part in the next tile. Masked keys contribute unsigned zero.
         static_assert(qlih::MAX_ROUTES <= 16);
         PipeBarrier<PIPE_V>();
-        Duplicate(mask, static_cast<int16_t>(-1), 16);
+        Duplicate(mask, static_cast<int16_t>(-32768), 16);
     }
     SetWaitFlag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
     LIMtpC8ServiceVec::CopyOut(dst, bits.ReinterpretCast<uint16_t>(), count);
-    if (protectedTail) {
-        LIMtpC8ServiceVec::CopyOut(dst[count], mask.ReinterpretCast<uint16_t>(), protectedTail);
+    if (maskedTail) {
+        LIMtpC8ServiceVec::CopyOut(dst[count], mask.ReinterpretCast<uint16_t>(), maskedTail);
     }
     // DataCopyPad publishes just the causal tail. Sort immediately reuses UB.
     SetWaitFlag<HardEvent::MTE3_V>(HardEvent::MTE3_V);
@@ -620,10 +625,9 @@ __aicore__ inline void LIVectorMtpC8<LIT>::ProcessVec(const LIMtpC8Common::RunIn
                               : s2BaseSize_;
     LocalTensor<int32_t> payloadLocal = payloadBuf_.Get<int32_t>();
     constexpr bool pool = qlih::demand::POOL_SCORES;
-    // Only the AIV containing query zero publishes eviction scores. The
-    // first tile has at most two rows per AIV, even for mixed Q1..14.
+    // Each four-query tile contributes one or two contiguous partial rows.
     static_assert(MtpC8Workspace::S1_BASE_SIZE == 4);
-    const bool publishScores = (!pool || cuS1BeginIdxPerAiv == 0) && HasOffload(info.bIdx);
+    const bool publishScores = HasOffload(info.bIdx);
     // Keep full source IDs through TopK. Slot classification follows the final merge.
     if (sharedS2Len > 0) {
         if (sharedS2Len < s2BaseSize_) {
@@ -681,10 +685,11 @@ __aicore__ inline void LIVectorMtpC8<LIT>::ProcessVec(const LIMtpC8Common::RunIn
                     PipeBarrier<PIPE_V>();
                     keys = reduceOutBuff;
                 }
-                const uint64_t row = static_cast<uint64_t>(info.bIdx) * scoreRoutes_ + (pool ? 0 : cuS1Idx);
+                const uint32_t part = 2 * info.gS1Idx + blockId_ % 2;
+                const uint64_t row = static_cast<uint64_t>(info.bIdx) * scoreRoutes_ + (pool ? part : cuS1Idx);
                 const uint32_t tail = pool && isS2End ? info.actS2Size - cuRealAcSeq : 0;
                 PublishQlihScoreKeys(scoreKeysGm_[row * scoreStride_ + cuBaseS2Idx],
-                                     keys, tmpSortBuf, static_cast<uint32_t>(cuS2Len), tail);
+                                     keys, tmpSortBuf, static_cast<uint32_t>(cuS2Len), tail, pool && info.actS1Size > 1);
             }
             // Only causal padding needs initialization; the valid prefix
             // was already produced in place by Mul.

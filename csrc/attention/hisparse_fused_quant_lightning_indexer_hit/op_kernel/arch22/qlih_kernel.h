@@ -548,12 +548,52 @@ struct Selector {
         return n;
     }
 
-    __aicore__ inline void Process(TPipe &pipe, int active, int batch, int total)
+    // The score-stage barrier has published every AIV's partial maximum.
+    // Split the sequence across AIVs and reuse the selector's idle UB.
+    // Only row zero survives. No inter-tile dependency or new barrier.
+    __aicore__ inline void PoolScores(GM_ADDR scores, const LihTilingData &t, int active, int lane, int step)
+    {
+        constexpr int tile = 16384;
+        static_assert(2 * tile * sizeof(int16_t) <= kWords * kWordBytes);
+        GlobalTensor<int16_t> keys;
+        keys.SetGlobalBuffer(reinterpret_cast<__gm__ int16_t *>(scores));
+        auto best = ub.ReinterpretCast<int16_t>();
+        auto next = best[tile];
+        for (int i = 0; i < active; ++i) {
+            const auto row = meta[i * contract::META_WIDTH];
+            const int q = row.GetValue(contract::QUERY_COUNT);
+            if (q == 1 || !row.GetValue(contract::OFFLOAD_COUNT)) continue;
+            const int parts = 2 * (q / 4) + (q % 4 == 1 ? 1 : q % 4 ? 2 : 0);
+            const int length = row.GetValue(contract::SEQ_LENGTH);
+            const auto base = keys[uint64_t(i) * t.scoreRoutes * t.sourceCapacity];
+            for (; lane * tile < length; lane += step) {
+                const int start = lane * tile;
+                const int n = length - start < tile ? length - start : tile;
+                const int aligned = (n + kSlotAlign - 1) & -kSlotAlign;
+                DataCopy(best, base[start], aligned);
+                for (int p = 1; p < parts; ++p) {
+                    DataCopy(next, base[p * t.sourceCapacity + start], aligned);
+                    SetWaitFlag<HardEvent::MTE2_V>(HardEvent::MTE2_V);
+                    Max(best, best, next, n);
+                    SetWaitFlag<HardEvent::V_MTE2>(HardEvent::V_MTE2);
+                }
+                PipeBarrier<PIPE_V>();
+                Adds(best, best, static_cast<int16_t>(-32768), n);
+                SetWaitFlag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
+                DataCopyPad(base[start], best, DataCopyExtParams{1, uint32_t(n) * 2U, 0, 0, 0});
+                SetWaitFlag<HardEvent::MTE3_MTE2>(HardEvent::MTE3_MTE2);
+            }
+            lane -= (length + tile - 1) / tile;
+        }
+    }
+
+    __aicore__ inline void Process(TPipe &pipe, int active, int batch, int total, GM_ADDR scores, const LihTilingData &t)
     {
         TBuf<TPosition::VECCALC> buf;
         pipe.InitBuffer(buf, kWords * sizeof(int32_t));
         ub = buf.Get<int32_t>();
         int lane = GetBlockIdx(), step = 2 * GetBlockNum();
+        if (contract::POOL_SCORES) PoolScores(scores, t, active, lane, step);
         int b = 0;
         for (int i = lane; i < total; i += step) {
             while (b < active && i >= ends.GetValue(b)) ++b;
@@ -609,7 +649,7 @@ __aicore__ inline void Run(TPipe &pipe, const LihTilingData &t, GM_ADDR weights,
         op.depth = t.depth;
         op.pitch = t.slotPitch;
         // Active batches already published padding in the TopK stage.
-        op.Process(pipe, active, active ? active : t.batchSize, active ? last : t.totalQueryRows);
+        op.Process(pipe, active, active ? active : t.batchSize, active ? last : t.totalQueryRows, scores, t);
     }
 }
 } // namespace demand22

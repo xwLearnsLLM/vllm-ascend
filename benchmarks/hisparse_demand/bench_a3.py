@@ -65,8 +65,8 @@ def inputs(queries, layers, misses, policy, seed):
         live = order[expected[row, order] >= 0]
         if layers < 3:
             live = live[: max(256, 2 * misses)]
-        if policy == "pool":
-            scores[i, 0] = scores[i, : local_rows(q)].max(axis=0)
+        if policy in ("pool", "all"):
+            scores[i, 0] = scores[i, : q if policy == "all" else local_rows(q)].max(axis=0)
             scores[i, 1:] = 65535  # detect accidental reads of other rows
             keys = scores[i, 0]
         else:
@@ -129,7 +129,7 @@ def check_indexer(path, policy, queries, lengths, scores, outputs, misses):
             if n == 2:
                 np.maximum(pooled[i, : end - 1], keys[i, 0, : end - 1], out=pooled[i, : end - 1])
             pooled[i, end:length] = 65535
-        np.savez(path, pooled=pooled, **fields)
+        np.savez(path, pooled=pooled, causal=causal_max(keys, queries, lengths), **fields)
         return
     with np.load(path) as ref:
         for name, values in fields.items():
@@ -137,6 +137,61 @@ def check_indexer(path, policy, queries, lengths, scores, outputs, misses):
         if policy == "pool":
             np.testing.assert_array_equal(keys[:, 0], ref["pooled"], err_msg="pooled keys")
             np.testing.assert_array_equal(keys[:, 1:], SENTINEL)
+        elif policy == "all":
+            np.testing.assert_array_equal(keys[:, 0], ref["causal"], err_msg="causal maximum")
+
+
+def causal_max(keys, queries, lengths):
+    result = np.full_like(keys[:, 0], SENTINEL)
+    for i, (q, length) in enumerate(zip(queries, lengths)):
+        best = result[i, :length]
+        best.fill(0)
+        for r in range(q):
+            end = length - q + r + 1
+            np.maximum(best[:end], keys[i, r, :end], out=best[:end])
+    return result
+
+
+def replay(policy, path, args, hot, free, info, scores, outputs, slots, meta, offload, table, depth):
+    """Advance the same physical tags for multiple selectors and compare the next union."""
+    batch, pages = table.shape
+    source = table + 1
+    inverse = torch.full((batch, 1 + batch * pages), -1, dtype=torch.int32)
+    for i, n in enumerate(offload):
+        inverse[i, source[i, : n // BLOCK].long()] = torch.arange(0, n, BLOCK, dtype=torch.int32)
+    source, inverse = source.npu(), inverse.npu()
+    tags = torch.full((batch, depth), -1, dtype=torch.int32, device="npu")
+    snapshots = {}
+    for step in range(5):
+        current = tags.cpu().numpy()
+        for i, n in enumerate(offload):
+            live = np.flatnonzero(current[i] >= 0)
+            holes = np.flatnonzero(current[i] < 0)
+            slots[i, :n] = -2
+            slots[i, current[i, live] - (1 + i * pages) * BLOCK] = live
+            free[i, : len(holes)].copy_(torch.from_numpy(holes.astype(np.int32)))
+            meta[i, 2] = len(holes)
+        hot.copy_(torch.from_numpy(slots))
+        info.copy_(torch.from_numpy(meta))
+        if step:
+            args[2][::4].copy_(torch.randint_like(args[2][::4].cpu(), -25, 26))
+        torch.ops._C_ascend.hisparse_fused_quant_lightning_indexer_hit(*args, hot, free, info, scores, *outputs)
+        counts = outputs[-1].cpu().numpy().copy()
+        assert (counts >= 0).all()
+        snapshots[f"counts{step}"] = counts
+        for name, values in zip(("src", "dst"), outputs[3:5]):
+            snapshots[f"{name}{step}"] = np.concatenate([v[:n] for v, n in zip(values.cpu().numpy(), counts)])
+        torch.ops._C_ascend.hisparse_find_evict(
+            info, scores, *outputs[3:], source, inverse, tags, free, RESERVE, 4, BLOCK
+        )
+        snapshots[f"tags{step}"] = tags.cpu().numpy().copy()
+    if policy == "max":
+        np.savez(path, **snapshots)
+    elif policy == "all":
+        with np.load(path) as ref:
+            for name, array in snapshots.items():
+                np.testing.assert_array_equal(array, ref[name], err_msg=name)
+    print("replay union totals", [int(snapshots[f"counts{s}"].sum()) for s in range(5)], flush=True)
 
 
 def indexer_case(queries, lengths, heads, policy, path, seed, timed=False):
@@ -182,6 +237,22 @@ def indexer_case(queries, lengths, heads, policy, path, seed, timed=False):
     launch()
     elapsed = time_graph(launch) if timed else None
     check_indexer(path, policy, queries, lengths, scores, outputs, misses)
+    if timed and seed == 101:
+        replay(
+            policy,
+            path.with_suffix(".replay.npz"),
+            args,
+            hot,
+            free,
+            info,
+            scores,
+            outputs,
+            slots,
+            meta,
+            offload,
+            table,
+            depth,
+        )
     return elapsed
 
 
@@ -204,7 +275,9 @@ def benchmark_indexer(policy, reference):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--policy", required=True, choices=("last", "max", "pool"), help="Policy of the loaded binary")
+    parser.add_argument(
+        "--policy", required=True, choices=("last", "max", "pool", "all"), help="Policy of the loaded binary"
+    )
     parser.add_argument("--reference", type=Path, help="Also compare QLIH with outputs from the full-query binary")
     args = parser.parse_args()
     policy = args.policy
