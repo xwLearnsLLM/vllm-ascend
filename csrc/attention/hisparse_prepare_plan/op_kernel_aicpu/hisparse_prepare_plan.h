@@ -4,6 +4,9 @@
 
 #include <algorithm>
 #include <cstdint>
+#if defined(VLLM_HISPARSE_PREPARE_A3) && defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 namespace hisparse_slots {
 constexpr int32_t kMaxSlots = 32768;
@@ -72,6 +75,24 @@ struct Demand {
 constexpr int16_t kResident = -1;
 constexpr int16_t kMiss = -2;
 
+inline void FillSlots(int16_t *slots, int count, int16_t value)
+{
+#if defined(VLLM_HISPARSE_PREPARE_A3) && defined(__aarch64__) && defined(__ARM_NEON)
+    // AICPU's scalar halfword loop is costly for long rows. Write one
+    // cache line at a time, preserving the untouched tail of a partial page.
+    const auto v = vdupq_n_s16(value);
+    while (count >= 32) {
+        vst1q_s16(slots, v);
+        vst1q_s16(slots + 8, v);
+        vst1q_s16(slots + 16, v);
+        vst1q_s16(slots + 24, v);
+        slots += 32;
+        count -= 32;
+    }
+#endif
+    std::fill_n(slots, count, value);
+}
+
 // Each active state row has exactly one writer. Skip padded rows even when
 // their state happens to refer to a live request.
 inline bool PrepareRow(const Batch &b, const Demand &d, int64_t i)
@@ -105,7 +126,7 @@ inline bool PrepareRow(const Batch &b, const Demand &d, int64_t i)
         std::fill_n(inverse, d.hostPages, -1);
         for (int page = 0; page < pages; ++page) {
             const bool off = resident[page] == b.nullPage;
-            std::fill_n(slot + page * b.block, std::min(b.block, length - page * b.block), off ? kMiss : kResident);
+            FillSlots(slot + page * b.block, std::min(b.block, length - page * b.block), off ? kMiss : kResident);
             if (!off) continue;
             const int id = source[page];
             if (id <= 0 || id >= d.hostPages || inverse[id] >= 0 ||
@@ -115,11 +136,7 @@ inline bool PrepareRow(const Batch &b, const Demand &d, int64_t i)
         }
     } else {
         if (b.lastPages[row] > 0) return false;
-#ifndef VLLM_HISPARSE_PREPARE_A3
-        // A3 QLIH publishes resident rows directly and skips Lookup when
-        // OFFLOAD_COUNT is zero. A later transition rewrites the full row.
-        std::fill_n(slot, length, kResident);
-#endif
+        FillSlots(slot, length, kResident);
     }
 
     int n = 0;
@@ -141,19 +158,17 @@ inline bool PrepareRow(const Batch &b, const Demand &d, int64_t i)
     return true;
 }
 
-template <typename Schedule>
-inline bool Prepare(const Batch &b, const Demand &d, Schedule schedule)
+inline bool Prepare(const Batch &b, const Demand &d)
 {
     if (b.block < 1 || b.block > 4096 || (b.block & (b.block - 1))) return false;
     const int64_t plane = b.capacity * b.width;
     const int32_t tokens = b.starts[b.rows];
     if (b.starts[0] != 0 || tokens < 0 || tokens > b.tokenRows) return false;
     const int64_t budget = std::min(b.hot.width, int64_t(kMaxSlots / b.block));
-    // Only read shared history in the parallel phase. Each task owns a
-    // batch row regardless of the request's position in the state pool.
-    auto stage = [&](int64_t i) {
+    int32_t valid = 0;
+    for (int64_t i = 0; i < b.rows; ++i) {
         const int32_t begin = b.starts[i];
-        if (begin < 0 || begin > b.starts[i + 1] || b.starts[i + 1] > tokens || b.lengths[i] < 0) {
+        if (begin < 0 || begin > b.starts[i + 1] || b.lengths[i] < 0) {
             return false;
         }
         const int32_t req = begin < tokens ? b.requestIds[begin] : -1;
@@ -161,6 +176,7 @@ inline bool Prepare(const Batch &b, const Demand &d, Schedule schedule)
         const int32_t state = req < 0 ? -1 : b.states[req];
         if (state >= b.capacity) return false;
         const bool bound = state >= 0;
+        valid += bound;
         const int32_t row = std::max(state, 0);
         auto *source = b.tables + i * b.width;
         auto *resident = source + plane;
@@ -195,15 +211,9 @@ inline bool Prepare(const Batch &b, const Demand &d, Schedule schedule)
         meta[3] = bound ? b.starts[i + 1] - begin : 0;
         meta[4] = bound ? b.lengths[i] : 0;
         if (!bound) meta[2] = meta[5] = 0;
-        if (bound && (meta[3] < 1 || meta[3] > kMaxRoutes || meta[3] > meta[4])) return false;
+        if (bound && (meta[3] < 1 || meta[3] > kMaxRoutes || meta[3] > meta[4] || valid != i + 1)) return false;
         // Use the unpublished output for scratch so this task needs no heap.
         b.ends[i] = misses;
-        return true;
-    };
-    if (!schedule(b.rows, stage)) return false;
-    int32_t valid = 0;
-    for (int64_t i = 0; i < b.rows; ++i) {
-        if (d.meta[i * 6] >= 0 && ++valid != i + 1) return false;
     }
 
     // Read all old histories before scattering. Absent rows must reset even
@@ -222,14 +232,5 @@ inline bool Prepare(const Batch &b, const Demand &d, Schedule schedule)
     }
     *b.valid = valid;
     return true;
-}
-
-inline bool Prepare(const Batch &b, const Demand &d)
-{
-    return Prepare(b, d, [](int64_t rows, auto stage) {
-        for (int64_t i = 0; i < rows; ++i)
-            if (!stage(i)) return false;
-        return true;
-    });
 }
 }  // namespace hisparse_slots

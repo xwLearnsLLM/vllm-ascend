@@ -89,22 +89,16 @@ public:
             empty->NumElements() != rows * ((depth + 127) / 128 * 128) || meta->NumElements() != rows * 6) return KERNEL_STATUS_PARAM_INVALID;
         const hisparse_slots::Demand d{int(depth), int(pitch), int(pages), data(tags), data(inverse),
             static_cast<int16_t *>(slots->GetData()), data(empty), data(meta)};
-        auto parallel = [&](int64_t jobs, auto task) {
-            if (jobs == 1) return task(0);
-            std::atomic<bool> ok{true};
-            auto shard = [&](int64_t begin, int64_t end) {
-                for (int64_t i = begin; i < end; ++i)
-                    if (!task(i)) ok.store(false, std::memory_order_relaxed);
-            };
-            return CpuKernelUtils::ParallelFor(ctx, jobs, 1, shard) == KERNEL_STATUS_OK && ok.load();
-        };
-#ifdef VLLM_HISPARSE_PREPARE_A3
-        if (!hisparse_slots::Prepare(batch, d, parallel)) return KERNEL_STATUS_PARAM_INVALID;
-#else
         if (!hisparse_slots::Prepare(batch, d)) return KERNEL_STATUS_PARAM_INVALID;
-#endif
-        return parallel(rows, [&](int64_t i) { return hisparse_slots::PrepareRow(batch, d, i); })
-            ? KERNEL_STATUS_OK : KERNEL_STATUS_PARAM_INVALID;
+        std::atomic<bool> ok{true};
+        auto shard = [&](int64_t begin, int64_t end) {
+            for (int64_t i = begin; i < end; ++i) {
+                if (!hisparse_slots::PrepareRow(batch, d, i)) ok.store(false, std::memory_order_relaxed);
+            }
+        };
+        if (rows == 1) shard(0, 1);
+        else if (CpuKernelUtils::ParallelFor(ctx, rows, 1, shard) != KERNEL_STATUS_OK) return KERNEL_STATUS_PARAM_INVALID;
+        return ok.load() ? KERNEL_STATUS_OK : KERNEL_STATUS_PARAM_INVALID;
     }
 
 private:

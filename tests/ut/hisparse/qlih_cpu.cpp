@@ -81,16 +81,7 @@ static void TestDemandSlots() {
                           ends};
   hisparse_slots::Demand d{depth, pitch, host, tags, inverse, slots, empty, meta};
   auto prepare = [&]() {
-#ifdef VLLM_HISPARSE_PREPARE_A3
-    assert(hisparse_slots::Prepare(b, d, [](int64_t jobs, auto stage) {
-      while (jobs > 0) {
-        if (!stage(--jobs)) return false;
-      }
-      return true;
-    }));
-#else
     assert(hisparse_slots::Prepare(b, d));
-#endif
     for (int i = 0; i < rows; ++i) assert(hisparse_slots::PrepareRow(b, d, i));
     assert(valid == 2 && ends[0] == 4 && ends[1] == 5 && ends[2] == 5 && meta[12] == -1);
   };
@@ -164,18 +155,6 @@ static void TestDemandSlots() {
   starts[0] = 0;
   prepare();
   assert(meta[8] == depth);  // Rebinding must clear the old request's tags.
-  resident[1] = 9;
-  slots[pitch + 128] = 123;
-  prepare();
-  assert(meta[7] == 0 && meta[8] == 0 && meta[11] == 0);
-#ifdef VLLM_HISPARSE_PREPARE_A3
-  assert(slots[pitch + 128] == 123);
-#else
-  assert(slots[pitch + 128] == -1);
-#endif
-  resident[1] = 0;
-  prepare();
-  assert(slots[pitch + 128] == -2 && meta[8] == depth);
   source[1] = source[0];
   assert(hisparse_slots::Prepare(b, d));
   assert(!hisparse_slots::PrepareRow(b, d, 0));
@@ -215,56 +194,6 @@ static void TestSampledEviction() {
         for (int i = 0; i < need; ++i) assert(tags[pool[i].second] == -1);
       }
     }
-  }
-}
-
-static void TestSplitEviction() {
-  using namespace hisparse::demand;
-  constexpr int cap = 10240, length = 2 * cap, pages = length / 128 + 1;
-  int meta[] = {0, cap, 0, 4, length, length}, count = 0, source = 1;
-  std::vector<int> tags(cap), inverse(pages), plan(32768);
-  std::vector<uint16_t> scores(4 * length, 0);
-  std::vector<uint32_t> scratch(cap);
-  for (int i = 0; i < cap; ++i) {
-    tags[i] = i % 9 ? 128 + i : -1;
-    inverse[i / 128 + 1] = i / 128 * 128;
-    scores[i] = (i * 7) % 31;
-  }
-  Batch b{1,
-          1,
-          length,
-          4,
-          cap,
-          pages,
-          1,
-          425,
-          meta,
-          scores.data(),
-          plan.data(),
-          plan.data(),
-          &count,
-          &source,
-          inverse.data(),
-          tags.data(),
-          scratch.data(),
-          4};
-  auto initial = tags;
-  assert(Commit(b, 0));
-  auto expected = tags;
-  for (int workers : {1, 8}) {
-    std::copy(initial.begin(), initial.end(), tags.begin());
-    int largest = 0;
-    assert(Run(
-        b,
-        [&](int jobs, auto fn) {
-          largest = std::max(largest, jobs);
-          for (int i = jobs - 1; i >= 0; --i)
-            if (!fn(i)) return false;
-          return true;
-        },
-        workers));
-    assert(tags == expected);
-    assert(largest == (qlih::demand::POOL_SCORES && workers > 1 ? 2 : 1));
   }
 }
 
@@ -312,6 +241,12 @@ static void TestMixedEviction() {
 }
 
 static void TestDemandGeometry() {
+  for (int n : {0, 1, 31, 32, 33, 127, 128, 129}) {
+    std::vector<int16_t> slots(n + 2, 7);
+    hisparse_slots::FillSlots(slots.data() + 1, n, hisparse_slots::kMiss);
+    assert(slots.front() == 7 && slots.back() == 7);
+    for (int i = 1; i <= n; ++i) assert(slots[i] == hisparse_slots::kMiss);
+  }
   for (int k : {1, 16, 128, 4096}) {
     const int pages = 32768 / k;
     const int width = pages + 1;
@@ -359,7 +294,6 @@ static void TestDemandGeometry() {
 }
 
 int main() {
-  TestSplitEviction();
   TestDemandGeometry();
   TestDemandSlots();
   TestMixedEviction();

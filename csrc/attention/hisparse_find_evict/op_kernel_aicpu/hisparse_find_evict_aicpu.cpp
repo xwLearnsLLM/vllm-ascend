@@ -56,13 +56,7 @@ public:
             };
             return CpuKernelUtils::ParallelFor(ctx, jobs, 1, shard) == KERNEL_STATUS_OK && ok.load();
         };
-        int workers = 1;
-        if constexpr (fe_contract::POOL_SCORES) {
-            if (batch.groupSize >= hisparse::demand::kFullScanGroupSize)
-                workers = static_cast<int>(std::min<uint32_t>(CpuKernelUtils::GetCPUNum(ctx),
-                    hisparse::demand::kMaxShards * hisparse::demand::kMaxSplitRows));
-        }
-        return hisparse::demand::Run(batch, parallel, workers) ? KERNEL_STATUS_OK : KERNEL_STATUS_PARAM_INVALID;
+        return hisparse::demand::Run(batch, parallel) ? KERNEL_STATUS_OK : KERNEL_STATUS_PARAM_INVALID;
     }
 
 };
