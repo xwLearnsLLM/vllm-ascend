@@ -237,18 +237,31 @@ constexpr int kMaxSplitRows = 32;
 // ParallelFor is synchronous. Never nest it, and select victims globally
 // only after all shards have finished reading the committed tags.
 template <typename Parallel>
-inline bool Run(const Batch &b, Parallel parallel)
+inline bool Run(const Batch &b, Parallel parallel, int workers = 1)
 {
     if (b.groupSize < kFullScanGroupSize || b.rows > kMaxSplitRows ||
-        b.depth < 2 * kMinShardSlots || b.routes <= qlih::SMALL_ROUTES)
+        b.depth < 2 * kMinShardSlots || (!contract::POOL_SCORES && b.routes <= qlih::SMALL_ROUTES))
         return parallel(b.rows, [&](int i) { return Commit(b, i); });
 
+    int limit = kMaxShards;
+    if constexpr (contract::POOL_SCORES) {
+        // Only full scans with too few live requests benefit from extra jobs.
+        int active = 0;
+        for (int i = 0; i < b.rows; ++i) {
+            const auto *row = b.meta + i * contract::META_WIDTH;
+            active += row[contract::POOL_ROW] >= 0 && row[contract::OFFLOAD_COUNT] > row[contract::HOT_CAPACITY] &&
+                (b.counts[i] || row[contract::FREE_COUNT] < b.target);
+        }
+        if (!active || active >= workers)
+            return parallel(b.rows, [&](int i) { return Commit(b, i); });
+        limit = std::min(kMaxShards, (workers + active - 1) / active);
+    }
     Scan scans[kMaxSplitRows]{};
     int sizes[kMaxSplitRows][kMaxShards]{};
     if (!parallel(b.rows, [&](int i) { return Prepare(b, i, scans[i]); })) return false;
     int parts = 0;
     for (int i = 0; i < b.rows; ++i)
-        if (scans[i].need) parts = std::max(parts, std::clamp(scans[i].cap / kMinShardSlots, 1, kMaxShards));
+        if (scans[i].need) parts = std::max(parts, std::clamp(scans[i].cap / kMinShardSlots, 1, limit));
     if (!parts) return true;
     if (!parallel(b.rows * parts, [&](int job) {
         const int i = job / parts, part = job % parts;
