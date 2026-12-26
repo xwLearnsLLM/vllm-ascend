@@ -141,17 +141,19 @@ inline bool PrepareRow(const Batch &b, const Demand &d, int64_t i)
     return true;
 }
 
-inline bool Prepare(const Batch &b, const Demand &d)
+template <typename Schedule>
+inline bool Prepare(const Batch &b, const Demand &d, Schedule schedule)
 {
     if (b.block < 1 || b.block > 4096 || (b.block & (b.block - 1))) return false;
     const int64_t plane = b.capacity * b.width;
     const int32_t tokens = b.starts[b.rows];
     if (b.starts[0] != 0 || tokens < 0 || tokens > b.tokenRows) return false;
     const int64_t budget = std::min(b.hot.width, int64_t(kMaxSlots / b.block));
-    int32_t valid = 0;
-    for (int64_t i = 0; i < b.rows; ++i) {
+    // Only read shared history in the parallel phase. Each task owns a
+    // batch row regardless of the request's position in the state pool.
+    auto stage = [&](int64_t i) {
         const int32_t begin = b.starts[i];
-        if (begin < 0 || begin > b.starts[i + 1] || b.lengths[i] < 0) {
+        if (begin < 0 || begin > b.starts[i + 1] || b.starts[i + 1] > tokens || b.lengths[i] < 0) {
             return false;
         }
         const int32_t req = begin < tokens ? b.requestIds[begin] : -1;
@@ -159,7 +161,6 @@ inline bool Prepare(const Batch &b, const Demand &d)
         const int32_t state = req < 0 ? -1 : b.states[req];
         if (state >= b.capacity) return false;
         const bool bound = state >= 0;
-        valid += bound;
         const int32_t row = std::max(state, 0);
         auto *source = b.tables + i * b.width;
         auto *resident = source + plane;
@@ -194,9 +195,15 @@ inline bool Prepare(const Batch &b, const Demand &d)
         meta[3] = bound ? b.starts[i + 1] - begin : 0;
         meta[4] = bound ? b.lengths[i] : 0;
         if (!bound) meta[2] = meta[5] = 0;
-        if (bound && (meta[3] < 1 || meta[3] > kMaxRoutes || meta[3] > meta[4] || valid != i + 1)) return false;
+        if (bound && (meta[3] < 1 || meta[3] > kMaxRoutes || meta[3] > meta[4])) return false;
         // Use the unpublished output for scratch so this task needs no heap.
         b.ends[i] = misses;
+        return true;
+    };
+    if (!schedule(b.rows, stage)) return false;
+    int32_t valid = 0;
+    for (int64_t i = 0; i < b.rows; ++i) {
+        if (d.meta[i * 6] >= 0 && ++valid != i + 1) return false;
     }
 
     // Read all old histories before scattering. Absent rows must reset even
@@ -215,5 +222,14 @@ inline bool Prepare(const Batch &b, const Demand &d)
     }
     *b.valid = valid;
     return true;
+}
+
+inline bool Prepare(const Batch &b, const Demand &d)
+{
+    return Prepare(b, d, [](int64_t rows, auto stage) {
+        for (int64_t i = 0; i < rows; ++i)
+            if (!stage(i)) return false;
+        return true;
+    });
 }
 }  // namespace hisparse_slots
