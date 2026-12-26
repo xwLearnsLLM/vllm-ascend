@@ -52,7 +52,7 @@ mla_prolog_opt(
 | `kr_cache` | bfloat16 | `[0]`，位置编码已存入 `kv_cache` |
 | `cache_index` | int32 / int64 | `[T]`，线性槽号，负值跳过该行缓存写入 |
 | `scale_x` | float8_e8m0fnu | `[T,H/32]` |
-| `scale_w_dq`、`scale_w_uq_qr`、`scale_w_dkv_kr` | float8_e8m0fnu | 依次为 `[R,H/32]`、`[U,R/32]`、`[576,H/32]`，始终使用 ND |
+| `scale_w_dq`、`scale_w_uq_qr`、`scale_w_dkv_kr` | float8_e8m0fnu | 依次为 `[R,H/32]`、`[U,R/32]`、`[576,H/32]`，也可分别传 `[⌈H/64⌉,R,2]`、`[R/64,U,2]`、`[⌈H/64⌉,576,2]`，均为 ND |
 | `eps_cq`、`eps_ckv` | float | 两路 RMSNorm 的精度补偿项，均默认为 `1e-5` |
 | `qc_qr_scale`、`kc_scale` | float | 两路归一化后的尺度校正因子，均默认为 `1.0` |
 | `query_layout` | int | `0` 分开输出（默认），`1` 合并输出 |
@@ -99,9 +99,11 @@ assert kv is args["kv_cache"]
 
 算子在调用方的当前 NPU 流上提交内核、非连续 KV 的写回和可选的头优先变换。同一流可直接消费返回的 Query 和 KV。调用方跨流生产输入或消费输出时，请用事件或 `wait_stream` 建立依赖，读取 Host 结果或计时时再等待完成。连续调用可能复用同一输出，需要保留时请在下次调用前复制。
 
-Eager 按设备、归一化参数、T 和缓存容量复用只读参数。新规格首次准备时有一次 Host 到设备的拷贝。权重 Scale 的重排结果可按张量对象、版本和流复用。推理张量没有版本计数，仍会读取本次值。建议传入连续的 INT32 槽号，减少 INT64 转换。
+Eager 和 NPUGraph 都在内核启动时按值传递六个 FP32 归一化常数、INT32 的 T 和缓存容量，无需初始化设备参数张量。建议传入连续的 INT32 槽号，减少 INT64 转换。
 
-使用 `torch.npu.NPUGraph` 前，在同一设备上预热相同模型规格及布局，确保完成 JIT 和启动器加载。捕获期间使用图内临时空间并记录设备参数的初始化，绕开 Eager 的启动计划。回放时保留外部张量及其存储，固定地址、形状、步长、类型和标量参数，通过原地写入更新输入内容和槽号。更换 T、缓存容量或地址后需要重新捕获。以下示例沿用上文的 `args`，预热会写入 KV 缓存。
+固定权重可在加载时按[权重与反量化因子排布](../../../flashinfer/catlass_dsl/attention/mla_prolog_opt/README.md#权重与反量化因子排布)将三路权重 Scale 分别预打包为连续三维张量，并在预热、捕获时传入。这样回放时可省去三次转置。二维输入仍可使用，Eager 可按张量对象、版本和流复用重排结果，推理张量和捕获时会重新排布。预打包后，更新权重也要更新对应的打包张量，仅修改原二维张量不会更新打包结果。
+
+使用 `torch.npu.NPUGraph` 前，在同一设备上预热相同模型规格及布局，确保完成 JIT 和启动器加载。捕获期间使用图内临时空间，绕开 Eager 的启动计划。回放时保留外部张量及其存储，固定地址、形状、步长、类型和标量参数，通过原地写入更新输入内容和槽号。更换 T、缓存容量或地址后需要重新捕获。以下示例沿用上文的 `args`，预热会写入 KV 缓存。
 
 ```python
 mla_prolog_opt(**args, backend="catlass_dsl")
@@ -115,7 +117,7 @@ graph.replay()
 query = captured[0]
 ```
 
-[图回放测试](../../../tests/operators/test_mla_prolog_opt_graph.py)在 Ascend 950 上使用 TorchNPU NPUGraph 和 `TASK_QUEUE_ENABLE=1`，覆盖 H6144、NZ 权重、T 为 4、8、16 的分离和合并输出。测试还检查多图交错回放、动态输入、跨流重绑和非连续 KV 写回。图中其他算子、集合通信及模型调度由接入方另行验证。
+[图回放测试](../../../tests/operators/test_mla_prolog_opt_graph.py)在 Ascend 950 上使用 TorchNPU NPUGraph 和 `TASK_QUEUE_ENABLE=1`，覆盖 H6144、NZ 权重、T 为 4、6、8、16 的分离和合并输出，以及预打包权重因子的原地更新。测试还检查多图交错回放、动态输入、跨流重绑和非连续 KV 写回。图中其他算子、集合通信及模型调度由接入方另行验证。
 
 ## 实现
 

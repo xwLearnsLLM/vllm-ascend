@@ -1,5 +1,8 @@
 """Public MXFP8 MLA Prolog interface for Ascend950."""
 
+# Model adapters can keep native 2-D scales when loading an older runtime.
+SUPPORTS_PREPACKED_MX_SCALES = True
+
 
 def mla_prolog_opt(
     token_x,
@@ -34,6 +37,8 @@ def mla_prolog_opt(
 
     Returns (query, query_rope, kv_cache, kr_cache, dequant_scale_q_nope,
     query_norm, dequant_scale_q_norm). The two caches are the original objects.
+    Each weight scale accepts [N, K/32] or prepacked [ceil(K/64), N, 2]
+    MX pairs. Pass contiguous prepacked scales to skip layout conversion.
     Set query_layout=1 to concatenate the 512 NoPE and 64 RoPE channels.
     Set query_head_major=1 to concatenate those channels and transpose to
     [N,T,576], leaving query_rope empty. Set weight_layout=1 for FRACTAL_NZ

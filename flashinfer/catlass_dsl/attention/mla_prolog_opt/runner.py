@@ -5,7 +5,7 @@ dependencies are local imports so catalog discovery works on CPU hosts.
 """
 
 from dataclasses import dataclass
-from functools import lru_cache, wraps
+from functools import wraps
 from threading import RLock
 from typing import Any
 import weakref
@@ -65,31 +65,6 @@ def _serialize_launch(fn):
             return fn(token_x, *args, **kwargs)
 
     return call
-
-
-@lru_cache(maxsize=128)
-def _eager_params(device, values, tokens, capacity):
-    """Cache immutable parameter words. The initial blocking copy finishes before publication."""
-    import torch
-
-    params = torch.tensor((*values, 0, 0), dtype=torch.float32, device="cpu")
-    extents = params.view(torch.int32)
-    extents[6] = tokens
-    extents[7] = capacity
-    return params.to(device)
-
-
-def _graph_params(device, values, tokens, capacity):
-    """Record device writes to private graph storage, independent of the eager LRU."""
-    import torch
-
-    params = torch.empty(8, dtype=torch.float32, device=device)
-    for i, value in enumerate(values):
-        params[i : i + 1].fill_(value)
-    extents = params.view(torch.int32)
-    extents[6:7].fill_(tokens)
-    extents[7:].fill_(capacity)
-    return params
 
 
 def _static(buf, element_type=None, layout_tag=None, origin_shape=None):
@@ -199,6 +174,10 @@ def _scale_binding(buf, kind, prepare):
     import torch
     from catlass import tla
 
+    if kind != "a" and buf.ndim == 3:
+        # Already interleaved [ceil(K/64), N, 2]. Bind the caller-owned storage directly.
+        pairs, cols, _ = buf.shape
+        return _bind_scale_inplace(buf.detach().view(torch.uint8).contiguous().view(pairs * 2, cols))
     if kind == "a" or torch.is_inference(buf) or torch.npu.is_current_stream_capturing():
         bits = prepare(buf)
         return _static(bits, tla.Float8E8M0, origin_shape=tuple(bits.shape))
@@ -403,6 +382,9 @@ def run(
         norm_scale = torch.empty(0, low_rank // 32, dtype=torch.float8_e8m0fnu, device=device)
         return query, query_rope, kv_cache, kr_cache, empty, query_norm, norm_scale
 
+    capacity = kv_cache.numel() // _CACHE
+    if max(tokens, capacity) > 2**31 - 1:
+        raise ValueError("Token count and cache capacity must fit in int32")
     sig = None if capturing else _plan_signature(options, buffers)
     if not capturing:
         _PLAN = None
@@ -452,14 +434,11 @@ def run(
         rope_out = query_rope.view(tokens, heads * _KR)
     query_flat = query.view(tokens, heads * query.shape[-1])
     values = (*options[3:], 1.0 / low_rank, 1.0 / _KV)
-    params = _graph_params if capturing else _eager_params
-    scalars = params(device, values, tokens, updated.numel() // _CACHE)
     index32 = cache_index.to(torch.int32).contiguous()
     cache_storage = updated.view(torch.uint8).view(-1, _CACHE)
     # Bind a single row to give CATLASS a fixed layout and GM base pointer.
     # Compact any strided input before slicing so all rows share that storage.
-    # Rebuild full views from the two extents in the norm parameter buffer.
-    bound = (
+    tensors = (
         _static_fp8(token_x.contiguous()[:1]),
         _weight_binding(weight_dq, hidden, low_rank, weight_layout),
         _weight_binding(weight_dkv_kr, hidden, _KV + _KR, weight_layout),
@@ -474,7 +453,6 @@ def run(
         _static(rope_sin.contiguous()[:1]),
         _static(rope_cos.contiguous()[:1]),
         _static(index32[:1]),
-        _static(scalars),
         _static(mm1[:1]),
         _static(mm2[:1]),
         _static(mm3[:1]),
@@ -484,12 +462,17 @@ def run(
         _bind_scale_inplace(norm_scale[:1]),
         _static(cache_storage[:1]),
     )
+    # The launch packet owns the scalar values, including during graph replay.
+    bound = (*tensors, *values, tokens, capacity)
     if artifact is None:
         from catlass import tla
 
         artifact = tla.compile(
             mla_prolog_kernel,
-            *bound,
+            *tensors,
+            *(tla.Float32(value) for value in values),
+            tla.Int32(tokens),
+            tla.Int32(capacity),
             hidden,
             block_num,
             family,
@@ -504,7 +487,7 @@ def run(
         return None
     # Keep the actual materialized tensors alive in the TorchNPU queue. The
     # zero-copy DLPack alias of a logical NZ matrix has external storage.
-    owners = tuple(arg._dlpack_source for arg in bound)
+    owners = tuple(arg._dlpack_source for arg in tensors)
     if weight_layout:
         owners += tuple(w.detach() for w in (weight_dq, weight_dkv_kr, weight_uq_qr) if w.ndim == 2)
     if sig is not None and updated is kv_cache:

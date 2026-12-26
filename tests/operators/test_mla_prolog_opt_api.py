@@ -108,6 +108,9 @@ def test_query_head_major_metadata(tokens, merged):
     [
         ("weight_uq_qr", (1536, 18400)),
         ("scale_w_dq", (224, 1536)),
+        ("scale_w_dq", (1536, 112, 2)),
+        ("scale_w_uq_qr", (24, 18432, 1)),
+        ("scale_w_dkv_kr", (111, 576, 2)),
         ("scale_x", (32, 223)),
         ("rope_sin", (31, 64)),
         ("cache_index", (31,)),
@@ -120,6 +123,13 @@ def test_invalid_shape(name, shape):
     inputs[name] = inputs[name].new_empty(shape)
     with pytest.raises(ValueError):
         mla_prolog_opt(**inputs)
+
+
+def test_mixed_scale_layouts():
+    inputs = _inputs()
+    inputs["scale_w_dq"] = inputs["scale_w_dq"].new_empty(112, 1536, 2)
+    inputs["scale_w_uq_qr"] = inputs["scale_w_uq_qr"].new_empty(24, 18432, 2)
+    assert mla_prolog_opt(**inputs)[0].shape == (32, 96, 512)
 
 
 def test_invalid_index_type():

@@ -51,7 +51,8 @@ def _validate(
             raise ValueError("FRACTAL_NZ output widths must be multiples of 32")
         packed = weight_layout and w.ndim == 4
         expected = (cols // 32, rows // 16, 16, 32) if packed else (rows, cols)
-        if w.shape != expected or scale.shape != (cols, rows // 32):
+        scale_shapes = ((cols, rows // 32), ((rows + 63) // 64, cols, 2))
+        if w.shape != expected or scale.shape not in scale_shapes:
             raise ValueError("projection weight or MX scale shape does not match the model")
     return t, n, r
 
@@ -86,6 +87,9 @@ def launch(*tensors, backend="auto", kernel_id=None, compile_only=False, **attrs
                 or signature.physical_layouts[i] != ("NZ" if attrs.get("weight_layout") else "ND")
             ):
                 raise ValueError("MXFP8 projection weights must match weight_layout")
+        for i in (13, 14, 15):
+            if tensors[i].ndim == 3 and signature.physical_layouts and signature.physical_layouts[i] == "NZ":
+                raise ValueError("prepacked MX scales require ND storage")
         return signature
 
     _, runner = resolve_operator_runner(

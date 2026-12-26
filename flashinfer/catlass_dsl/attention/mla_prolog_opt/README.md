@@ -140,9 +140,9 @@ $$
 | `kr_cache` | 输入/输出 | Key 位置编码已存入 `kv_cache`，此处传入 Shape 为 `(0,)` 的空张量并原样返回。 | BFLOAT16 | ND |
 | `cache_index` | 输入 | 每个 token 的线性缓存槽号，Shape 为 `(T,)`。负值跳过缓存写入。 | INT32、INT64 | ND |
 | `scale_x` | 输入 | `token_x` 的反量化因子，Shape 为 `(T,H/32)`。 | FLOAT8_E8M0 | ND |
-| `scale_w_dq` | 输入 | `weight_dq` 的反量化因子，Shape 为 `(R,H/32)`。 | FLOAT8_E8M0 | ND |
-| `scale_w_uq_qr` | 输入 | `weight_uq_qr` 的反量化因子，Shape 为 `(U,R/32)`。 | FLOAT8_E8M0 | ND |
-| `scale_w_dkv_kr` | 输入 | `weight_dkv_kr` 的反量化因子，Shape 为 `(576,H/32)`。 | FLOAT8_E8M0 | ND |
+| `scale_w_dq` | 输入 | `weight_dq` 的反量化因子，Shape 为 `(R,H/32)` 或 `(⌈H/64⌉,R,2)`。 | FLOAT8_E8M0 | ND |
+| `scale_w_uq_qr` | 输入 | `weight_uq_qr` 的反量化因子，Shape 为 `(U,R/32)` 或 `(R/64,U,2)`。 | FLOAT8_E8M0 | ND |
+| `scale_w_dkv_kr` | 输入 | `weight_dkv_kr` 的反量化因子，Shape 为 `(576,H/32)` 或 `(⌈H/64⌉,576,2)`。 | FLOAT8_E8M0 | ND |
 | `eps_cq` | 属性 | 计算 *c*<sup>Q</sup> 的 RMSNorm 精度补偿项 *ϵ*<sub>cq</sub>，默认值为 `1e-5`。 | FLOAT | - |
 | `eps_ckv` | 属性 | 计算 *c*<sup>KV</sup> 的 RMSNorm 精度补偿项 *ϵ*<sub>ckv</sub>，默认值为 `1e-5`。 | FLOAT | - |
 | `qc_qr_scale` | 属性 | Query 归一化后的尺度校正因子 *α*<sub>q</sub>，在 MXFP8 量化前生效，默认值为 `1.0`。 | FLOAT | - |
@@ -164,10 +164,27 @@ $$
 
 | `weight_layout` | 权重格式 | 权重传入方式 | 权重反量化因子的 Shape 与格式 |
 | --- | --- | --- | --- |
-| `0` | ND | 二维张量 `(K,O)` | `(O,K/32)`，ND |
-| `1` | FRACTAL_NZ | 逻辑 Shape 为 `(K,O)` 的格式 29 张量，或连续的四维打包张量 `(O/32,K/16,16,32)` | `(O,K/32)`，ND |
+| `0` | ND | 二维张量 `(K,O)` | `(O,K/32)` 或 `(⌈K/64⌉,O,2)`，ND |
+| `1` | FRACTAL_NZ | 逻辑 Shape 为 `(K,O)` 的格式 29 张量，或连续的四维打包张量 `(O/32,K/16,16,32)` | `(O,K/32)` 或 `(⌈K/64⌉,O,2)`，ND |
 
 使用 `torch_npu.npu_format_cast(weight, 29)` 可将二维 ND 权重转换为格式 29。手工打包时，先将 ND 权重重排为 `(K/16,16,O/32,32)`，再按 `(2,0,1,3)` 置换维度并连续化。仅改变 Shape 会导致权重顺序错误。
+
+三路权重因子可独立选择二维或预打包的三维形式。对于二维因子 `s`，打包后 `packed[g // 2, o, g % 2] = s[o, g]`。若组数为奇数，在末尾补一个编码为 127 的组。建议固定权重在加载时执行一次以下转换，并在预热和捕获时直接传入连续的打包结果，省去每次回放的三次布局转换。激活因子 `scale_x` 保持二维。
+
+```python
+def pack_weight_scale(scale):
+    bits = scale.view(torch.uint8)
+    if bits.shape[1] % 2:
+        bits = torch.nn.functional.pad(bits, (0, 1), value=127)
+    pairs = bits.reshape(bits.shape[0], -1, 2).transpose(0, 1)
+    return pairs.contiguous().view(torch.float8_e8m0fnu)
+
+
+for name in ("scale_w_dq", "scale_w_uq_qr", "scale_w_dkv_kr"):
+    args[name] = pack_weight_scale(args[name])
+```
+
+调用方须在图存续期间保持打包张量有效。更新权重时同步原地更新对应打包因子，或在更换存储后重新捕获。二维输入仍支持直接传入，捕获时会记录相应的重排。两种布局共享相同的计算内核和编译缓存。
 
 ### 量化与缓存格式
 
@@ -296,7 +313,7 @@ outputs = mla_prolog_opt(*request_args, backend="catlass_dsl")          # 可以
 
 ### 融合计算与数据流
 
-1. **动态绑定**　Host 按实际长度准备完整的连续存储，通过固定形状的首行视图传入 GM 基址。参数区前六个字存放 FP32 归一化常数，最后两个字按 INT32 存放实际 T 和缓存槽数。Cube 与 Vector 依据这两个值和编译期行宽还原完整视图。Query 量化结果和 scale 的字节视图分别复用各自的输出地址。三路 NZ 权重保持静态二维视图，内核恢复 zN 布局。
+1. **动态绑定**　Host 按实际长度准备完整的连续存储，通过固定形状的首行视图传入 GM 基址。六个 FP32 归一化常数和两个 INT32 尺寸（实际 T 和缓存槽数）作为运行时标量按值传入，图回放时无需初始化参数张量。Cube 与 Vector 依据这两个值和编译期行宽还原完整视图。Query 量化结果和 scale 的字节视图分别复用各自的输出地址。三路 NZ 权重保持静态二维视图，内核恢复 zN 布局。
 2. **输入投影**　一次 C1V2 MIX 启动内，Cube 和 Vector 读取相同的实际 T 选择分块及同步方式。互斥分支复用片上缓冲。MM1、MM2 工作区按实际 Split-K 份数分配，内核将一维存储还原为对应行宽。分 K 时由 Vector 合并 FP32 部分和后归一化。
 3. **Query 计算**　Vector 计算 RMSNorm，每 32 个通道量化为 E4M3 和 E8M0 scale。Cube 上投影得到 Qc 和 Qr，再用 BF16 Qc 与 `weight_uk` 相乘。分头流水路径用事件通知 Vector 旋转 Qr，连续行块循环使用三个事件槽。当 `query_layout=1` 时，NoPE 和 RoPE 直接写入 576 维输出的对应区域。
 4. **KV 更新**　Vector 归一化 Ckv，按 128 通道分组量化，对 Kr 应用 RoPE。每个有效槽写入 512 字节 FP8 Ckv、128 字节 BF16 Kr 和 16 字节 FP32 scale。
@@ -305,7 +322,7 @@ outputs = mla_prolog_opt(*request_args, backend="catlass_dsl")          # 可以
 
 编译对象、启动参数和模型张量描述符分别复用。推理张量没有版本计数时，完整启动参数每次重新绑定。换 T 时按新长度准备工作区、输出和输入视图。已编译内核继续复用。
 
-`_weight_binding` 将模型固定的 K、输出列数和 NZ 步长保留为编译期常量，减少各核在首个矩阵乘前的地址计算。`_prepare_scale_a` 和 `_prepare_scale_b` 在设备上处理量化因子，避免为对齐分组而往返主机。`run` 在持锁期间复用工作区，执行后同步设备再返回。
+`_weight_binding` 将模型固定的 K、输出列数和 NZ 步长保留为编译期常量，减少各核在首个矩阵乘前的地址计算。`_prepare_scale_a` 和 `_prepare_scale_b` 在设备上处理二维量化因子，连续的预打包权重因子直接绑定到原存储。`run` 在锁内准备启动参数，通过 TorchNPU 任务队列异步下发。
 
 对于连续的三路 MXFP8 权重、BF16 `weight_uk` 和两路 RMSNorm 的 gamma，`_model_view` 按用途和张量对象保留零拷贝描述符。命中前核对对象身份、地址、形状、步长、类型、设备、存储格式及可用的版本号。推理张量的视图与原张量共享存储，原地写入的值对内核可见。使用弱引用在原张量释放时删除对应条目。非连续张量走原有构造路径，需转换的 scale 和按请求创建的输出不进入该缓存。持续复用同一批权重对象时可节省绑定开销。若每次调用都新建权重对象，无法命中这些条目。
 

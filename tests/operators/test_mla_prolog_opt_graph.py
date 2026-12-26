@@ -78,6 +78,74 @@ def test_capture_replays_new_values(npu_runtime, layout):
                 previous[tokens] = query
 
 
+@pytest.mark.parametrize("layout", [0, 1])
+def test_capture_packed_scales(npu_runtime, layout):
+    """Warm up with ND scales, then replay packed scales at fixed addresses."""
+    from flashinfer.catlass_dsl.attention.mla_prolog_opt import runner
+
+    torch, torch_npu = npu_runtime
+    with torch.inference_mode():
+        inputs, options, _ = cases.sample(torch, torch_npu, model="h6144", tokens=6, storage="nz")
+        options.update(query_layout=layout, backend="catlass_dsl")
+        args = list(inputs)
+        args[11] = args[11].int()
+        warm_query = mla_prolog_opt(*args, **options)[0].view(torch.uint8).cpu()
+        for i in (13, 14, 15):
+            codes = args[i].view(torch.uint8)
+            packed = codes.reshape(codes.shape[0], -1, 2).transpose(0, 1).contiguous()
+            args[i] = packed.view(args[i].dtype)
+
+        # The graph must own its scalar values even when warmup used different ones.
+        options.update(eps_cq=0.125, eps_ckv=0.25, qc_qr_scale=0.5, kc_scale=1.5)
+        torch.npu.synchronize()
+        graph = torch.npu.NPUGraph()
+        with patch.object(runner, "_prepare_scale_b", side_effect=AssertionError("unexpected scale reorder")):
+            with torch.npu.graph(graph):
+                outputs = mla_prolog_opt(*args, **options)
+
+        for index in (None, 13, 14, 15):
+            if index is not None:
+                codes = args[index].view(torch.uint8)
+                codes[: codes.shape[0] // 2].fill_(124)
+                original = inputs[index].view(torch.uint8)
+                original[:, : original.shape[1] // 2].fill_(124)
+            query = _check_replay(torch, graph, inputs, outputs, options)
+            if index is None:
+                assert not torch.equal(query, warm_query)
+
+
+@pytest.mark.parametrize("layout", [0, 1])
+def test_prefill_reuses_packed_scales(npu_runtime, layout):
+    """Use one set of NZ weights across a full PCP chunk and shorter tails."""
+    from flashinfer.catlass_dsl.attention.mla_prolog_opt import runner
+
+    torch, torch_npu = npu_runtime
+    with torch.inference_mode():
+        inputs = [v.npu() for v in cases._inputs(torch, "h6144", 2048)]
+        for i in (1, 2, 4):
+            inputs[i] = torch_npu.npu_format_cast(inputs[i], 29)
+        packed = []
+        for scale in inputs[13:16]:
+            pairs = scale.view(torch.uint8).reshape(scale.shape[0], -1, 2)
+            packed.append(pairs.transpose(0, 1).contiguous().view(scale.dtype))
+
+        options = dict(query_layout=layout, weight_layout=1, backend="catlass_dsl")
+        for tokens in (2048, 513, 1):
+            args = list(inputs)
+            for i in (0, 7, 8, 11, 12):
+                args[i] = inputs[i][:tokens]
+            args[11] = args[11].int()
+            args[9].view(torch.uint8).fill_(0x35)
+            expected = tuple(v.view(torch.uint8).cpu() for v in mla_prolog_opt(*args, **options))
+            args[9].view(torch.uint8).fill_(0x35)
+            args[13:16] = packed
+            with patch.object(runner, "_prepare_scale_b", side_effect=AssertionError("unexpected scale reorder")):
+                actual = mla_prolog_opt(*args, **options)
+            assert len(actual) == len(expected) == 7
+            for i, (value, ref) in enumerate(zip(actual, expected, strict=True)):
+                assert torch.equal(value.view(torch.uint8).cpu(), ref), (tokens, layout, i)
+
+
 def test_capture_requires_warmup(npu_runtime, monkeypatch):
     """A cold capture must fail before attempting a CATLASS compile."""
     from catlass import tla

@@ -2764,7 +2764,6 @@ def _mla_prolog_kernel(
     sin: tla.Tensor,
     cos: tla.Tensor,
     index: tla.Tensor,
-    scalars: tla.Tensor,
     mm1: tla.Tensor,
     mm2: tla.Tensor,
     mm3: tla.Tensor,
@@ -2773,6 +2772,14 @@ def _mla_prolog_kernel(
     query_norm: tla.Tensor,
     scale_mx: tla.Tensor,
     cache: tla.Tensor,
+    eps_cq: tla.Float32,
+    eps_ckv: tla.Float32,
+    qc_qr_scale: tla.Float32,
+    kc_scale: tla.Float32,
+    inv_rank: tla.Float32,
+    inv_kv: tla.Float32,
+    rows: tla.Int32,
+    cache_rows: tla.Int32,
     hidden: tla.Constexpr[int],
     cores: tla.Constexpr[int],
     family: tla.Constexpr[int],
@@ -2785,14 +2792,7 @@ def _mla_prolog_kernel(
         weight_dq = _nz_from_storage(weight_dq)
         weight_dkv = _nz_from_storage(weight_dkv)
         weight_uq = _nz_from_storage(weight_uq)
-    # The first six words are FP32 norm constants. The last two words
-    # are exact int32 extents, shared by the Cube and Vector dispatch.
-    sizes = tla.make_tensor(
-        tla.recast_ptr(scalars.ptr, dtype=tla.Int32),
-        tla.make_layout(tla.make_shape(8), tla.make_stride(1)),
-    )
-    rows = sizes[6]
-    cache_rows = sizes[7]
+    scalars = (eps_cq, eps_ckv, qc_qr_scale, kc_scale, inv_rank, inv_kv)
     # Keep both FP8 activations rank-two for CATLASS 2.3's shared
     # RowMajor -> zN copy helper, including the packed NZ path.
     token_x = _dense_rows(token_x, rows, weight_dq.origin_shape[0])
