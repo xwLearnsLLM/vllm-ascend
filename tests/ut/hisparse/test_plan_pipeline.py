@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
+from vllm.config.compilation import CUDAGraphMode
 
 from tests.ut.hisparse.test_fused_ops_plan import (
     _draft_copy,
@@ -251,6 +252,10 @@ class TestPlanPipeline(unittest.TestCase):
             ops._native.hisparse_fused_quant_lightning_indexer_hit_v1 = Mock(side_effect=AssertionError("old QLIH"))
             ops._native.hisparse_find_evict_v1 = Mock(side_effect=AssertionError("old FE"))
         worker = bind_qlih_fe(self.layers, reserve=317, score_routes=14, null_page=-1)
+        self.ctx.cudagraph_runtime_mode = CUDAGraphMode.FULL
+        self.ctx.ubatch_slices = None
+        self.pipe.prime(self.ctx)
+        self.assertEqual(len(plans), int(dtype == torch.int8))
         for name, layer in self.layers.items():
             impl = layer.impl
             cache = impl.hisparse_cache
