@@ -245,6 +245,14 @@ static void TestDemandGeometry() {
     tags.back() = k;
     assert(hisparse_slots::Prepare(batch, demand) && hisparse_slots::PrepareRow(batch, demand, 0));
     assert(slots[0] == 32767 && meta[2] == 32767);
+    if (k > 1) {
+      // The final physical row is padding, even though it has a valid page ID.
+      demand.depth = 32767;
+      empty.back() = -99;
+      assert(hisparse_slots::Prepare(batch, demand) && hisparse_slots::PrepareRow(batch, demand, 0));
+      assert(meta[1] == 32767 && meta[2] == 32767 && slots[0] == hisparse_slots::kMiss);
+      assert(empty.back() == -99);
+    }
     starts[1] = 15;
     assert(!hisparse_slots::Prepare(batch, demand));
     starts[1] = 14;

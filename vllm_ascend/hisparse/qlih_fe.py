@@ -228,14 +228,17 @@ def bind_qlih_fe(layers: dict[str, Any], reserve: int = 1536, *, max_query_rows:
             raise RuntimeError("HiSparse QLIH requires a shared request state mapping across all groups")
         if ops.max_num_reqs != worker.max_reqs or ops.device != worker.device or ops.qlih_fe is not None:
             raise RuntimeError(f"HiSparse QLIH requires independent groups with matching request capacity at {name}")
-        depth = runtime.hot_block_table.shape[1] * runtime.hot.block_size
+        tags = runtime.index_group.device_global_indices
+        depth = tags.shape[1]
         block = runtime.hot.block_size
         if not 1 <= block <= 4096 or block & (block - 1) or runtime.host_cache.shape[0] % block:
             raise ValueError(f"Invalid HiSparse KV page geometry at {name}: {block}")
+        if runtime.hot_block_table.shape[1] * block < depth:
+            raise ValueError(f"HiSparse hot table cannot cover {depth} slots at {name}")
         ops.qlih_fe = QlihFeGroup(
             worker,
             depth,
-            tags=runtime.index_group.device_global_indices,
+            tags=tags,
             host_pages=runtime.host_cache.shape[0] // runtime.hot.block_size,
             reserve=reserve,
             group_size=len(cache.index_group_caches),

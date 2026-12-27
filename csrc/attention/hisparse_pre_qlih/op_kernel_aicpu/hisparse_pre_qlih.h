@@ -215,8 +215,9 @@ inline bool PrepareRow(const Batch &b, const Demand &d, int64_t i)
 
     int blocks = 0;
     while (blocks < b.hot.width && hot[blocks] != b.nullPage) ++blocks;
-    const int capacity = blocks * b.block;
-    if (capacity > d.depth || blocks > int64_t(kMaxSlots / b.block)) return false;
+    // Core rounds Hot storage up to pages, but keeps exactly one tag per configured slot.
+    if (blocks > (d.depth + b.block - 1) / b.block) return false;
+    const int capacity = std::min(blocks * b.block, d.depth);
     auto *history = d.History(row);
     const int previousLength = history && meta[5] == offloadPages &&
         history[2] == i && history[1] <= length ? history[1] : 0;

@@ -624,6 +624,9 @@ def test_qlih_joint_decode(npu, monkeypatch, mtp):
     )
     resolved = core.ResolvedHiSparseConfig.from_vllm_config(config, TOPK, BLOCK)
     assert resolved.device_buffer_size == (rows + 1) * TOPK
+    if mtp == 5:
+        config.attention_config.hisparse_config.device_buffer_size = resolved.device_buffer_size - 1
+        resolved = core.ResolvedHiSparseConfig.from_vllm_config(config, TOPK, BLOCK)
     config.attention_config.hisparse_config.device_buffer_size = rows * TOPK - 1
     with pytest.raises(ValueError, match="device_buffer_size"):
         core.ResolvedHiSparseConfig.from_vllm_config(config, TOPK, BLOCK)
@@ -639,7 +642,7 @@ def test_qlih_joint_decode(npu, monkeypatch, mtp):
         backend.prepare_hisparse_workspaces(layers)
         assert runtime._ascend_profiled_cache_ops[0] is None
     depth, pages = resolved.device_buffer_size, length // BLOCK
-    blocks = depth // BLOCK + 2
+    blocks = (depth + BLOCK - 1) // BLOCK + 2
     slab = torch.zeros(blocks * BLOCK * 656, dtype=torch.uint8, device=device)
     hot = torch.arange(2, blocks, device=device, dtype=torch.int32).view(1, -1)
     runtime.bind_hot_cache(
