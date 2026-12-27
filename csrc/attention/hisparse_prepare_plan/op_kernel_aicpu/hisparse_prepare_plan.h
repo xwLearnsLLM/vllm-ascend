@@ -82,6 +82,17 @@ struct Demand {
     {
         return b.lastHot + row * (b.hot.width + (cached ? depth + 1 : 0));
     }
+
+    bool StageInWorker() const
+    {
+#ifdef VLLM_HISPARSE_PREPARE_NEON
+        // In A3-only builds spread the table copies across the row workers
+        // even when the slot projection is rebuilt from scratch.
+        return true;
+#else
+        return cached;
+#endif
+    }
 };
 
 constexpr int16_t kResident = -1;
@@ -235,7 +246,7 @@ inline bool PrepareRow(const Batch &b, const Demand &d, int64_t i)
         if (j != i && row == d.meta[j * 6]) return false;
     }
 
-    if (d.cached) {
+    if (d.StageInWorker()) {
         int32_t misses;
         if (!StageTables(b, d, i, row, true, misses)) return false;
         SaveHistory(b, d, i, row);
@@ -335,7 +346,7 @@ inline bool Prepare(const Batch &b, const Demand &d)
         // Keep the old page count for the parallel worker. The serial
         // scatter below marks absent requests invalid before workers start.
         int32_t misses = b.lastPages[row];
-        if ((!d.cached || !bound) && !StageTables(b, d, i, row, bound, misses)) return false;
+        if ((!d.StageInWorker() || !bound) && !StageTables(b, d, i, row, bound, misses)) return false;
         meta[3] = bound ? b.starts[i + 1] - begin : 0;
         meta[4] = bound ? b.lengths[i] : 0;
         if (!bound) meta[2] = meta[5] = 0;
@@ -353,7 +364,7 @@ inline bool Prepare(const Batch &b, const Demand &d)
             b.ends[i] = b.starts[valid];
             continue;
         }
-        if (!d.cached) SaveHistory(b, d, i, entry);
+        if (!d.StageInWorker()) SaveHistory(b, d, i, entry);
         b.lastPages[entry] = b.ends[i];
         b.ends[i] = b.starts[std::min<int64_t>(i + 1, valid)];
     }
