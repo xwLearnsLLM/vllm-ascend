@@ -275,12 +275,12 @@ def benchmark_prepare():
         print("prepare", 15, 12, LENGTH - 1, block, round(us, 3), flush=True)
 
 
-def benchmark_copy():
+def benchmark_copy(capture):
     """Replay both sides of the per-request gate with the CopySFA test oracle."""
     root = Path.cwd()
-    suite = root / "tests/e2e/nightly/single_node/ops/singlecard_ops"
+    suite = Path(__file__).resolve().parents[2] / "tests/e2e/nightly/single_node/ops/singlecard_ops"
     fixture = runpy.run_path(str(suite / "test_hisparse_fused_scatter_copy_quant_sparse_flash_attention.py"))
-    opts = dict(batch=15, heads=32, page=128, routes=4, source_len=64000, cache=HOT, kv_encoding="int8")
+    opts = dict(batch=15, heads=32, page=128, routes=4, source_len=96000, cache=HOT, kv_encoding="int8")
     make_case = fixture["make_case"]
     base = make_case(**opts, union=0)
     runner = fixture["DeviceCase"](base, torch.device("npu:0"), padded=False)
@@ -294,6 +294,24 @@ def benchmark_copy():
     }
     if paths != {vendor.resolve()}:
         raise RuntimeError(f"Unexpected custom_transformer libraries: {paths}")
+    if capture:
+        with np.load(capture, allow_pickle=False) as data:
+            counts = data["last_row_miss"].reshape(-1, 15, 4)
+            ids = data["last_top"].reshape(-1, 15, 4, 2048)
+            unions = data["miss_counts"][-1]
+            for group, union in enumerate(unions):
+                selected = []
+                for row, sizes in enumerate(counts[group]):
+                    mask = np.arange(2048) < sizes[:, None]
+                    tokens, inverse = np.unique(ids[group, row][mask], return_inverse=True)
+                    assert len(tokens) == union[row]
+                    selected.append([torch.from_numpy(a) for a in np.split(inverse, sizes.cumsum()[:-1])])
+                case = make_case(**opts, union=union.tolist(), captured_misses=selected, dram_data=base.dram)
+                runner.load(case, reload_dram=False)
+                elapsed = median(time_graph(runner.call, runner.reset) for _ in range(3))
+                runner.verify(case.golden())
+                print("replay", group, union.max(), counts[group].max(), round(elapsed, 3), flush=True)
+        return
     for peak in (0, 511, 512, 513, 768, 1023, 1024, 1025):
         for mixed in (False, True):
             union = [peak] + [min(192, peak)] * 12 + [0, 0] if mixed else peak
@@ -303,6 +321,11 @@ def benchmark_copy():
             elapsed = time_graph(runner.call, runner.reset)
             runner.verify(case.golden())
             print("copy", "mixed" if mixed else "uniform", peak, round(elapsed, 3), flush=True)
+    case = make_case(**opts, union=768, dtype=torch.float16, dram_data=base.dram)
+    fp16 = fixture["DeviceCase"](case, torch.device("npu:0"), padded=True)
+    time_graph(fp16.call, fp16.reset)
+    fp16.verify(case.golden())
+    print("FP16 padded replay verified", flush=True)
 
 
 def main():
@@ -312,6 +335,7 @@ def main():
     ops = parser.add_mutually_exclusive_group()
     ops.add_argument("--prepare", action="store_true", help="Check and time PreparePlan only")
     ops.add_argument("--copy", action="store_true", help="Check and time CopySFA only")
+    parser.add_argument("--capture", type=Path)
     args = parser.parse_args()
     policy = args.policy
     bootstrap_custom_op_env(include_vendor_lib=True)
@@ -324,7 +348,7 @@ def main():
         benchmark_prepare()
         return
     if args.copy:
-        benchmark_copy()
+        benchmark_copy(args.capture)
         return
     if args.reference:
         benchmark_indexer(policy, args.reference)
