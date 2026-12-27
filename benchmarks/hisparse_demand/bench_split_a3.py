@@ -41,7 +41,7 @@ def time_graph(launch, reset=lambda: None):
     return elapsed
 
 
-def indexer_case(queries, lengths, heads, path, seed, misses, record, active, rounds):
+def indexer_case(queries, lengths, heads, path, seed, misses, record, active, rounds, duplicate=False):
     """Warm the hot buffer from the same TopK, leaving a fixed number of union misses."""
     torch.manual_seed(seed)
     batch, rows = len(queries), sum(queries)
@@ -58,6 +58,9 @@ def indexer_case(queries, lengths, heads, path, seed, misses, record, active, ro
     weights = torch.randn(rows, heads).to(torch.bfloat16)
     qs = torch.rand(rows, heads).half()
     ks = torch.rand(batch * pages, BLOCK, 1).half()
+    if duplicate:
+        for x in query, weights, qs:
+            x[:] = x[::4].repeat_interleave(4, 0)
     offload = [(n // BLOCK - 2) * BLOCK for n in lengths]
     offload[active:] = [0] * (batch - active)
     meta = np.array([[i, depth, depth, q, lengths[i], offload[i]] for i, q in enumerate(queries)], np.int32)
@@ -92,6 +95,32 @@ def indexer_case(queries, lengths, heads, path, seed, misses, record, active, ro
     launch()
     elapsed = median(time_graph(launch) for _ in range(rounds))
     src, dst, sizes, moves, targets, counts = (x.cpu().numpy() for x in outputs)
+    if not np.array_equal(counts, misses):
+        for i in np.flatnonzero(counts != misses)[:3]:
+            end = ends[i]
+            ids = src[end - queries[i] : end, 0]
+            want = np.unique(ids[slots[i, ids] == -2])
+            got = moves[i, : max(0, counts[i])]
+            bad = np.flatnonzero(np.diff(got.astype(np.int64)) <= 0)
+            print(
+                "bad",
+                path.stem,
+                i,
+                queries[i],
+                sizes[end - queries[i] : end],
+                counts[i],
+                misses[i],
+                "extra",
+                np.setdiff1d(got, want)[:8],
+                "missing",
+                np.setdiff1d(want, got)[:8],
+                "inversions",
+                bad[:5],
+                [got[max(0, j - 2) : j + 4].tolist() for j in bad[:3]],
+                "tail",
+                got[-6:],
+                flush=True,
+            )
     np.testing.assert_array_equal(counts, misses)
     mask = np.arange(moves.shape[1])[None, :] < counts[:, None]
     fields = dict(src=src, dst=dst, sizes=sizes, moves=moves[mask], targets=targets[mask], scores=scores.cpu().numpy())
@@ -106,6 +135,8 @@ def indexer_case(queries, lengths, heads, path, seed, misses, record, active, ro
         np.testing.assert_array_equal(moves[i, :count], np.unique(ids[hit == -2]))
         slots[i, moves[i, :count]] = targets[i, :count]
         np.testing.assert_array_equal(dst[end - queries[i] : end, 0], slots[i, ids])
+    if record is None:
+        return
     if record:
         np.savez(path, **fields)
     else:
@@ -137,6 +168,44 @@ def run_indexer(args):
     queries = list(range(1, 15))
     for h in (7, 32):
         indexer_case(queries, [32769 + i for i in queries], h, ref / f"wide{h}.npz", 7, [1590] * 14, args.record, 14, 1)
+
+
+def stress():
+    failures = 0
+    count = 0
+    rng = np.random.default_rng(106)
+    for step in range(46):
+        duplicate = step % 2 == 1
+        seed = 101 + step
+        h = (32, 32, 8, 16, 64, 7)[step % 6]
+        misses = rng.integers(0, 1920 if duplicate else 4901, 15).tolist()
+        if step == 0:
+            misses = [3200] + [512] * 13 + [0]
+        elif step in (1, 3):
+            misses = [1, 31, 32, 33, 127, 128, 255, 256, 511, 512, 513, 1023, 1024, 1025, 1537]
+        elif step % 4 == 2:
+            misses = [0, 1, 2, 3, 7, 15, 127, 256, 512, 1024, 1536, 1537, 2000, 3000, 3900]
+        elif step % 4 == 3:
+            misses = rng.integers(840, 1070, 15).tolist()
+        try:
+            indexer_case(
+                [4] * 15,
+                [97408 if step < 2 else 65311] * 15,
+                h,
+                Path(f"sample{step}"),
+                seed,
+                misses,
+                None,
+                14 if step == 0 else 15,
+                1,
+                duplicate,
+            )
+            count += 1
+        except AssertionError as exc:
+            print("failed", step, str(exc)[:160], flush=True)
+            failures += 1
+    print("results", count, "passed", failures, "failed", flush=True)
+    assert failures == 0
 
 
 def benchmark_copy(capture):
@@ -183,7 +252,7 @@ def benchmark_copy(capture):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("op", choices=("index", "copy"))
+    parser.add_argument("op", choices=("index", "copy", "stress"))
     parser.add_argument("capture", type=Path)
     parser.add_argument("reference", type=Path)
     parser.add_argument("--record", action="store_true")
@@ -194,7 +263,9 @@ def main():
     if not enable_custom_op():
         raise RuntimeError("Failed to load vllm-ascend custom operators")
     print(torch.npu.get_device_name(0), args.op)
-    if args.op == "index":
+    if args.op == "stress":
+        stress()
+    elif args.op == "index":
         run_indexer(args)
     else:
         benchmark_copy(args.capture)
