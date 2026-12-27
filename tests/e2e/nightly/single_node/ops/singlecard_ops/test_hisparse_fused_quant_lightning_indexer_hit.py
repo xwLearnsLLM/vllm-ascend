@@ -655,6 +655,8 @@ def test_qlih_joint_decode(npu, monkeypatch, mtp):
         for row in range(rows):
             case["query"][row, :, row] = 1
             key[row * TOPK : (row + 1) * TOPK, row] = 1
+        # Reserve a disjoint slice for the replacement step.
+        key[rows * TOPK : (rows + 1) * TOPK, rows] = 1
     q, qs, k, ks, w = _quantized_inputs(case)
     indexer = SimpleNamespace(n_head=heads, enable_sparse_li_c8=True, k_cache=SimpleNamespace(kv_cache=(k, ks)))
     table = SimpleNamespace(block_table=case["block_table"])
@@ -702,7 +704,11 @@ def test_qlih_joint_decode(npu, monkeypatch, mtp):
         for stage in ("cold", "reuse", "replacement", "recycle"):
             if stage == "replacement":
                 # Drastically change TopK and request enough free space to force eviction.
-                q, qs = quantize(case, torch.randn_like(case["query"]))
+                replacement = torch.randn_like(case["query"])
+                if mtp == 13:
+                    replacement.zero_()
+                    replacement[:, :, rows] = 1
+                q, qs = quantize(case, replacement)
                 fused.qlih_fe.reserve = depth - 128
             if stage == "recycle":
                 stream.invalidate(ids[:1].long())
@@ -723,7 +729,12 @@ def test_qlih_joint_decode(npu, monkeypatch, mtp):
             stream.join()
             torch.npu.synchronize()
             count = int(fused.miss_counts[0])
-            assert count == 0 if stage == "reuse" else count > 0
+            if stage == "reuse":
+                assert count == 0
+            elif mtp == 13 and stage != "cold":
+                assert count == TOPK, stage
+            else:
+                assert count > 0, stage
             if mtp == 13 and stage == "cold":
                 assert count == rows * TOPK
                 assert torch.equal(src.cpu().flatten().long(), torch.arange(count))
