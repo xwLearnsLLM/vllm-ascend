@@ -72,7 +72,7 @@ class Plan:
 def run(batch, active, length, q, changes, repeats, check_layout=False):
     """Replay alternating snapshots. Tag copies and all host checks stay outside the timed intervals."""
     rng = np.random.default_rng(1000 + batch)
-    width = 1024 if length == 128000 else 520
+    width = {64000: 520, 96000: 776, 128000: 1024}[length]
     host = max(15377 if length == 128000 else 7769, batch * width + 1)
     ref, test = [Plan(batch, width, host, cached) for cached in (False, True)]
     off = length // BLOCK - 3

@@ -30,7 +30,7 @@ def local_rows(q):
     return 1 if q <= 2 else 2
 
 
-def inputs(queries, layers, misses, policy, seed):
+def inputs(queries, layers, misses, policy, seed, *, length=LENGTH, shuffled=False):
     """Reproduce the sampled window and tie break using logical token IDs on CPU."""
     rng = np.random.default_rng(seed)
     batch = len(queries)
@@ -41,45 +41,51 @@ def inputs(queries, layers, misses, policy, seed):
     tags = np.full((batch, HOT), -1, np.int32)
     expected = np.empty_like(tags)
     meta = np.empty((batch, 6), np.int32)
-    pages = LENGTH // BLOCK
+    offloaded = length - 3 * BLOCK
+    pages = length // BLOCK
     source = np.arange(1, batch * pages + 1, dtype=np.int32).reshape(batch, pages)
+    if shuffled:
+        rng.shuffle(source.reshape(-1))
     inverse = np.full((batch, batch * pages + 1), -1, np.int32)
-    scores = rng.integers(0, 4096, (batch, routes, LENGTH), dtype=np.uint16)
+    scores = rng.integers(0, 4096, (batch, routes, length), dtype=np.uint16)
+    counts = np.broadcast_to(misses, batch).astype(np.int32)
     for i, q in enumerate(queries):
+        count = counts[i]
         row = batch - 1 - i
-        meta[i] = row, HOT, RESERVE, q, LENGTH, OFFLOAD
+        meta[i] = row, HOT, RESERVE, q, length, offloaded
         inverse[i, source[i]] = np.arange(pages) * BLOCK
         scores[i, q:] = 65535
-        tokens = rng.permutation(OFFLOAD)[:HOT]
+        tokens = rng.permutation(offloaded)[:HOT]
         free = np.sort(rng.choice(HOT, RESERVE, replace=False))
-        dst[i, :misses] = free[:misses]
-        src[i, :misses] = tokens[free[:misses]]
-        physical = tokens + source[i, 0] * BLOCK
+        chosen = np.r_[free, np.setdiff1d(np.arange(HOT), free)][:count]
+        dst[i, :count] = chosen
+        src[i, :count] = tokens[chosen]
+        physical = source[i, tokens // BLOCK] * BLOCK + tokens % BLOCK
         tags[row] = physical
         tags[row, free] = -1
         expected[row] = physical
-        expected[row, free[misses:]] = -1
+        expected[row, free[count:]] = -1
+        need = min(RESERVE, count)
         order = np.arange(HOT)
         if layers < 3:
-            start = ((LENGTH * 0x9E3779B9) & 0xFFFFFFFF) % HOT
+            start = ((length * 0x9E3779B9) & 0xFFFFFFFF) % HOT
             order = (order + start) % HOT
         live = order[expected[row, order] >= 0]
         if layers < 3:
-            live = live[: max(256, 2 * misses)]
+            live = live[: max(256, 2 * need)]
         if policy == "pool":
             scores[i, 0] = scores[i, : local_rows(q)].max(axis=0)
             scores[i, 1:] = 65535  # detect accidental reads of other rows
             keys = scores[i, 0]
         else:
             keys = scores[i, q - 1] if policy == "last" else scores[i, :q].max(axis=0)
-        victims = live[np.lexsort((live, keys[tokens[live]]))[:misses]]
+        victims = live[np.lexsort((live, keys[tokens[live]]))[:need]]
         expected[row, victims] = -1
-    counts = np.full(batch, misses, np.int32)
     return (meta, scores, src, dst, counts, source, inverse, tags), expected
 
 
-def measure(queries, layers, misses, policy, seed):
-    tensors, expected = inputs(queries, layers, misses, policy, seed)
+def measure(queries, layers, misses, policy, seed, **kwargs):
+    tensors, expected = inputs(queries, layers, misses, policy, seed, **kwargs)
     *args, initial = [torch.from_numpy(x).to("npu") for x in tensors]
     tags = initial.clone()
     scratch = torch.empty_like(tags)
@@ -121,6 +127,11 @@ def check_indexer(path, policy, queries, lengths, scores, outputs, misses):
     src, dst, sizes, moves, targets, counts = (x.cpu().numpy() for x in outputs)
     np.testing.assert_array_equal(counts, misses)
     fields = dict(src=src, dst=dst, sizes=sizes, moves=moves[:, :misses], targets=targets[:, :misses])
+    if policy == "record":
+        np.savez(path, scores=keys, **fields)
+        return
+    if policy == "compare":
+        fields["scores"] = keys
     if policy == "max":
         pooled = np.full_like(keys[:, 0], SENTINEL)
         for i, (q, length) in enumerate(zip(queries, lengths)):
@@ -140,7 +151,7 @@ def check_indexer(path, policy, queries, lengths, scores, outputs, misses):
             np.testing.assert_array_equal(keys[:, 1:], SENTINEL)
 
 
-def indexer_case(queries, lengths, heads, policy, path, seed, timed=False):
+def indexer_case(queries, lengths, heads, policy, path, seed, timed=False, shuffled=False):
     """Warm the hot buffer from the same TopK, leaving a fixed number of union misses."""
     torch.manual_seed(seed)
     batch, rows = len(queries), sum(queries)
@@ -150,6 +161,8 @@ def indexer_case(queries, lengths, heads, policy, path, seed, timed=False):
     misses = 512
     ends = np.cumsum(queries)
     table = torch.arange(batch * pages, dtype=torch.int32).view(batch, pages)
+    if shuffled:
+        table = table.flatten()[torch.randperm(batch * pages)].view(batch, pages)
     query = torch.randint(-25, 26, (rows, heads, 128), dtype=torch.int8)
     key = torch.randint(-25, 26, (batch * pages, BLOCK, 1, 128), dtype=torch.int8)
     weights = torch.randn(rows, heads).to(torch.bfloat16)
