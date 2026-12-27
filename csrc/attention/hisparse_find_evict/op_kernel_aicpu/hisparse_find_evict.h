@@ -154,7 +154,7 @@ inline int ScoreRange(const Batch &b, int i, const Scan &scan, int begin, int en
     auto *keys = b.scratch + int64_t(i) * b.depth + begin;
     // A3 QLIH publishes the pooled key in row zero. Other rows can be
     // stale on graph replay. The real Q still bounds the copy plan.
-    if (contract::POOL_SCORES || q == 1) {
+    if (!contract::POOL_SCORES && q == 1) {
         int n = 0;
         for (int j = begin; j < end && n < sample; ++j) {
             const int slot = start + j < cap ? start + j : start + j - cap;
@@ -203,12 +203,21 @@ inline int ScoreRange(const Batch &b, int i, const Scan &scan, int begin, int en
             const int token = base + (tag & mask);
             if (token >= length) return -1;
             tokens[j] = token;
-            if (sampled) {
+            if constexpr (contract::POOL_SCORES) {
+                __builtin_prefetch(score + token, 0, 1);
+            } else if (sampled) {
                 const int firstRoute = std::max(0, token - (length - q));
                 __builtin_prefetch(score + firstRoute * b.pitch + token, 0, 1);
             }
         }
-        ScoreSlots(score, b.pitch, q, length, tokens, keys + n, size);
+        if constexpr (contract::POOL_SCORES) {
+            // Decode and prefetch a tile before consuming its scattered
+            // scores. Preserve the scan order, including wrapped samples.
+            for (int j = 0; j < size; ++j)
+                keys[n + j] |= uint32_t(score[tokens[j]]) << kKeyShift;
+        } else {
+            ScoreSlots(score, b.pitch, q, length, tokens, keys + n, size);
+        }
         n += size;
     }
     return n;
