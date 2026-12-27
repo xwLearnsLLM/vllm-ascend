@@ -84,15 +84,18 @@ __aicore__ inline void UnionCopy(TPipe &pipe, GM_ADDR hbm, GM_ADDR dram,
     GM_ADDR copyCounts, GM_ADDR firstFill, bool copyAll,
     const HisparseFusedScatterCopyQuantSparseFlashAttentionTilingData &td)
 {
-    // Keep both event pairs. A3 queues several independent mapped Host reads per event.
+    // Keep two groups of Host reads in flight during A3 writeback. This
+    // staging area is released before allocating the vector service buffers.
 #if defined(VLLM_HISPARSE_COPY_SFA_A3) && defined(__CCE_AICORE__) && __CCE_AICORE__ == 220
     constexpr uint32_t ROWS_PER_SLOT = 8;
+    constexpr uint32_t STAGES = 3;
 #else
     constexpr uint32_t ROWS_PER_SLOT = 1;
+    constexpr uint32_t STAGES = 2;
 #endif
-    static_assert(2 * ROWS_PER_SLOT * ALIGNED_KV_ROW_BYTES <= 16 * 1024, "union staging exceeds 16 KiB");
+    static_assert(STAGES * ROWS_PER_SLOT * ALIGNED_KV_ROW_BYTES <= 16 * 1024, "union staging exceeds 16 KiB");
     TBuf<TPosition::VECIN> storage;
-    pipe.InitBuffer(storage, 2 * ROWS_PER_SLOT * ALIGNED_KV_ROW_BYTES);
+    pipe.InitBuffer(storage, STAGES * ROWS_PER_SLOT * ALIGNED_KV_ROW_BYTES);
     if ASCEND_IS_AIV {
         GlobalTensor<int8_t> hg, dg;
         GlobalTensor<int32_t> hot, source, sources, dests, sizes, fill;
@@ -105,11 +108,11 @@ __aicore__ inline void UnionCopy(TPipe &pipe, GM_ADDR hbm, GM_ADDR dram,
         sizes.SetGlobalBuffer((__gm__ int32_t *)copyCounts);
         fill.SetGlobalBuffer((__gm__ int32_t *)firstFill);
         auto buffers = storage.Get<int8_t>();
-        event_t readReady[2], writeDone[2];
-        bool wrote[2] = {false, false};
-        int64_t pendingDst[2 * ROWS_PER_SLOT];
+        event_t readReady[STAGES], writeDone[STAGES];
+        bool wrote[STAGES] = {};
+        int64_t pendingDst[STAGES * ROWS_PER_SLOT];
         uint32_t issued = 0, finished = 0;
-        for (uint32_t slot = 0; slot < 2; ++slot) {
+        for (uint32_t slot = 0; slot < STAGES; ++slot) {
             readReady[slot] = static_cast<event_t>(pipe.AllocEventID<HardEvent::MTE2_MTE3>());
             writeDone[slot] = static_cast<event_t>(pipe.AllocEventID<HardEvent::MTE3_MTE2>());
         }
@@ -137,7 +140,7 @@ __aicore__ inline void UnionCopy(TPipe &pipe, GM_ADDR hbm, GM_ADDR dram,
                     td.hbmPageStride, dests.GetValue(p), td, true);
                 ASSERT(so >= 0 && dest >= 0);
                 if (so < 0 || dest < 0) continue;
-                const uint32_t slot = issued % 2;
+                const uint32_t slot = issued % STAGES;
                 if (wrote[slot]) {
                     WaitFlag<HardEvent::MTE3_MTE2>(writeDone[slot]);
                     wrote[slot] = false;
@@ -151,8 +154,8 @@ __aicore__ inline void UnionCopy(TPipe &pipe, GM_ADDR hbm, GM_ADDR dram,
                 filled = 0;
                 SetFlag<HardEvent::MTE2_MTE3>(readReady[slot]);
                 ++issued;
-                if (issued - finished == 2) {
-                    const uint32_t out = finished % 2;
+                if (issued - finished == STAGES) {
+                    const uint32_t out = finished % STAGES;
                     WaitFlag<HardEvent::MTE2_MTE3>(readReady[out]);
                     for (uint32_t r = 0; r < ROWS_PER_SLOT; ++r) {
                         const uint32_t src = out * ROWS_PER_SLOT + r;
@@ -169,11 +172,11 @@ __aicore__ inline void UnionCopy(TPipe &pipe, GM_ADDR hbm, GM_ADDR dram,
             if constexpr (ROWS_PER_SLOT > 1) lane = i - n;
         }
         if (filled != 0) {
-            SetFlag<HardEvent::MTE2_MTE3>(readReady[issued % 2]);
+            SetFlag<HardEvent::MTE2_MTE3>(readReady[issued % STAGES]);
             ++issued;
         }
         while (finished != issued) {
-            const uint32_t out = finished % 2;
+            const uint32_t out = finished % STAGES;
             WaitFlag<HardEvent::MTE2_MTE3>(readReady[out]);
             const uint32_t rows = filled != 0 && issued - finished == 1 ? filled : ROWS_PER_SLOT;
             for (uint32_t r = 0; r < rows; ++r) {
@@ -185,7 +188,7 @@ __aicore__ inline void UnionCopy(TPipe &pipe, GM_ADDR hbm, GM_ADDR dram,
             wrote[out] = true;
             ++finished;
         }
-        for (uint32_t slot = 0; slot < 2; ++slot) {
+        for (uint32_t slot = 0; slot < STAGES; ++slot) {
             if (wrote[slot]) WaitFlag<HardEvent::MTE3_MTE2>(writeDone[slot]);
             pipe.ReleaseEventID<HardEvent::MTE2_MTE3>(readReady[slot]);
             pipe.ReleaseEventID<HardEvent::MTE3_MTE2>(writeDone[slot]);
