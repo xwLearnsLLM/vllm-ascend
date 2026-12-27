@@ -129,9 +129,16 @@ __aicore__ inline void UnionCopy(TPipe &pipe, GM_ADDR hbm, GM_ADDR dram,
                     i += (lanes - 1) * ROWS_PER_SLOT;
                     inGroup = 0;
                 }
+#if defined(VLLM_HISPARSE_COPY_SFA_A3) && defined(__CCE_AICORE__) && __CCE_AICORE__ == 220
+                const int32_t first = sources.GetValue(p);
+                const auto so = RowOffsetInRequest(source, td.sourceWidth,
+                    td.dramPhysicalBlocks, static_cast<uint64_t>(b) * td.sourceTableStride,
+                    td.dramPageStride, first, td);
+#else
                 const auto so = RowOffsetInRequest(source, td.sourceWidth,
                     td.dramPhysicalBlocks, static_cast<uint64_t>(b) * td.sourceTableStride,
                     td.dramPageStride, sources.GetValue(p), td);
+#endif
                 const auto dest = RowOffsetInRequest(hot, td.hotWidth,
                     td.hbmPhysicalBlocks, static_cast<uint64_t>(b) * td.hotTableStride,
                     td.hbmPageStride, dests.GetValue(p), td, true);
@@ -144,10 +151,35 @@ __aicore__ inline void UnionCopy(TPipe &pipe, GM_ADDR hbm, GM_ADDR dram,
                 }
                 const uint32_t row = slot * ROWS_PER_SLOT + filled;
                 auto buf = buffers[row * ALIGNED_KV_ROW_BYTES];
+#if defined(VLLM_HISPARSE_COPY_SFA_A3) && defined(__CCE_AICORE__) && __CCE_AICORE__ == 220
+                // Consecutive source rows within this request, page and lane
+                // can share a strided read. Each destination remains independent.
+                pendingDst[row] = dest;
+                uint16_t rows = 1;
+                const uint32_t space = td.baseParams.blockSize - (first & (td.baseParams.blockSize - 1));
+                while (inGroup && i < n && rows < space && filled + rows < ROWS_PER_SLOT) {
+                    if (sources.GetValue(p + rows) != first + rows) break;
+                    const auto next = RowOffsetInRequest(hot, td.hotWidth, td.hbmPhysicalBlocks,
+                        static_cast<uint64_t>(b) * td.hotTableStride, td.hbmPageStride, dests.GetValue(p + rows), td, true);
+                    if (next < 0) break;
+                    pendingDst[row + rows] = next;
+                    ++rows;
+                    ++i;
+                    if (++inGroup == ROWS_PER_SLOT) {
+                        i += (lanes - 1) * ROWS_PER_SLOT;
+                        inGroup = 0;
+                    }
+                }
+                DataCopyPad(buf, dg[so], DataCopyExtParams{rows, PACKED_KV_ROW_BYTES, 0, 0, 0},
+                    DataCopyPadExtParams<int8_t>{false, 0, 0, 0});
+                filled += rows;
+                if (filled != ROWS_PER_SLOT) continue;
+#else
                 DataCopyPad(buf, dg[so], DataCopyExtParams{1, PACKED_KV_ROW_BYTES, 0, 0, 0},
                     DataCopyPadExtParams<int8_t>{false, 0, 0, 0});
                 pendingDst[row] = dest;
                 if (++filled != ROWS_PER_SLOT) continue;
+#endif
                 filled = 0;
                 SetFlag<HardEvent::MTE2_MTE3>(readReady[slot]);
                 ++issued;
