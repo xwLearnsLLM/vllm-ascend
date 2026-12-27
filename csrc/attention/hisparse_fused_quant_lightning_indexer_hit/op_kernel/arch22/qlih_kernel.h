@@ -180,10 +180,26 @@ struct Selector {
         Read(ub[kHitBase + page * kTop], dst[(begin + route) * kTop + first], kTop - first);
     }
 
+    template<bool Dense>
+    __aicore__ inline void Mark(qlih22::Merge &plan, int slot)
+    {
+        if constexpr (Dense) {
+            if (slot < kUnion) plan.sources[slot] = 0;
+        } else {
+            plan.Protect(slot);
+        }
+    }
+
+    template<bool Dense = false>
     __aicore__ inline bool ProtectHits(qlih22::Merge &plan, int begin)
     {
         auto scratch = ub[kScratch];
-        Duplicate(scratch, 0, qlih22::kWords);
+        if constexpr (Dense) {
+            SetWaitFlag<HardEvent::S_V>(HardEvent::S_V);
+            Duplicate(ub, 1, kUnion);
+        } else {
+            Duplicate(scratch, 0, qlih22::kWords);
+        }
         plan.used = reinterpret_cast<__ubuf__ uint32_t *>(scratch.GetPhyAddr());
         int r = 0, page = 0;
         while (r < plan.routes && plan.lengths[r] == kTop) ++r;
@@ -205,16 +221,16 @@ struct Selector {
                     valid = false;
                     break;
                 }
-                // Keep ORs ordered: several slots may share one bitmap word.
-                if (a >= 0) plan.Protect(a);
-                if (b >= 0) plan.Protect(b);
-                if (c >= 0) plan.Protect(c);
-                if (d >= 0) plan.Protect(d);
+                // Repeated marks are idempotent, even for shared hits.
+                if (a >= 0) Mark<Dense>(plan, a);
+                if (b >= 0) Mark<Dense>(plan, b);
+                if (c >= 0) Mark<Dense>(plan, c);
+                if (d >= 0) Mark<Dense>(plan, d);
             }
             for (; valid && i < length; ++i) {
                 const int slot = row[i];
                 if (slot >= plan.capacity) valid = false;
-                else if (slot >= 0) plan.Protect(slot);
+                else if (slot >= 0) Mark<Dense>(plan, slot);
             }
             SetWaitFlag<HardEvent::S_MTE2>(HardEvent::S_MTE2);
             if (!valid) {
@@ -247,10 +263,19 @@ struct Selector {
         }
     };
 
+    template<bool Dense>
     __aicore__ inline bool Spill(qlih22::Merge &plan, int begin, int used, int n)
     {
-        if (!ProtectHits(plan, begin)) return false;
-        for (int i = 0; i < used; ++i) plan.Protect(plan.dest[i]);
+        if (!ProtectHits<Dense>(plan, begin)) return false;
+        for (int i = 0; i < used; ++i) Mark<Dense>(plan, plan.dest[i]);
+        if constexpr (Dense) {
+            // For up to four routes, distinct hits + union size <= kUnion.
+            // The first kUnion slots suffice even after excluding the reserve.
+            // Reuse the consumed prefixes as flags and pack once per spill.
+            SetWaitFlag<HardEvent::S_V>(HardEvent::S_V);
+            CompareScalar(ub[kScratch].ReinterpretCast<uint8_t>(), ub, int32_t(0), CMPMODE::EQ, kUnion);
+            SetWaitFlag<HardEvent::V_S>(HardEvent::V_S);
+        }
         FreeSlots cursor;
         while (used < n) {
             const int slot = cursor.Take(plan);
@@ -531,7 +556,8 @@ struct Selector {
             SetWaitFlag<HardEvent::MTE2_S>(HardEvent::MTE2_S);
             n = plan.MergePrefixes(meta.GetValue(b * contract::META_WIDTH + contract::SEQ_LENGTH));
         }
-        if (n < 0 || n > capacity || (n > free && !Spill(plan, begin, free, n))) return -1;
+        if (n < 0 || n > capacity) return -1;
+        if (n > free && !(wide ? Spill<false>(plan, begin, free, n) : Spill<true>(plan, begin, free, n))) return -1;
         SetWaitFlag<HardEvent::S_MTE3>(HardEvent::S_MTE3);
         SetWaitFlag<HardEvent::MTE2_MTE3>(HardEvent::MTE2_MTE3);
         Write(copySrc[uint64_t(b) * kPlan], ub[2 * kUnion], n);
