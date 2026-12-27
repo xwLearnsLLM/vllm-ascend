@@ -202,3 +202,19 @@ def test_pd_does_not_swallow_cleanup_failure(local_pool, monkeypatch, failure):
     arena.uninitialize.assert_called_once_with()
     mte.assert_not_called()
     assert host_pool._pd_urma_owners == []
+
+
+@pytest.mark.parametrize("fused", [True, False])
+def test_private_pool_placement_restores_affinity(local_pool, monkeypatch, fused):
+    pool, arena, _, mapped = local_pool
+    pool.vllm_config.additional_config = {"enable_hisparse_fused": fused, "hisparse_host_numa_nodes": [2]}
+    pool.vllm_config.kv_transfer_config.kv_connector_extra_config.pop("enable_hisparse_urma_prefetch")
+    monkeypatch.setattr(host_pool, "_local_pool_cpus", lambda nodes: (0, [1, 2]))
+    monkeypatch.setattr(host_pool.os, "sched_getaffinity", lambda pid: {0, 1})
+    bind = Mock()
+    monkeypatch.setattr(host_pool.os, "sched_setaffinity", bind)
+    mapped.side_effect = MemoryError("allocation failed")
+    with pytest.raises(MemoryError, match="allocation failed"):
+        pool.allocate(31)
+    assert bind.call_args_list == [call(0, {1}), call(0, {0, 1})]
+    arena.initialize.assert_not_called()
