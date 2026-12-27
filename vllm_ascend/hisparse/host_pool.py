@@ -18,6 +18,7 @@ from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from functools import wraps
+from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING
 
@@ -26,7 +27,7 @@ from vllm.logger import logger
 from vllm.triton_utils import triton
 
 from vllm_ascend.cpu_binding import DeviceInfo
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.device.hardware_profile import DeviceAddressingMode, HardwareCapability, get_current_hardware_profile
 
 if TYPE_CHECKING:
     from vllm.config import KVTransferConfig
@@ -359,11 +360,22 @@ class AscendHiSparseOffloadManager:
         return manager
 
 
-def _local_pool_cpus() -> tuple[int, list[int]]:
+def _local_pool_cpus(nodes: tuple[int, ...] = ()) -> tuple[int, list[int]]:
+    device = torch.npu.current_device()
+    if nodes:
+        from vllm.platforms import current_platform
+
+        die = current_platform.visible_device_id_to_physical_device_id(device)
+        if not 0 <= die < len(nodes):
+            raise ValueError(f"hisparse_host_numa_nodes has no entry for physical die {die}")
+        node = nodes[die]
+        cpus = Path(f"/sys/devices/system/node/node{node}/cpulist").read_text().strip()
+        logger.info("[hisparse] Host pool placement for physical die %d requests NUMA node %d", die, node)
+        return die, DeviceInfo.expand_cpu_list(cpus)
+
     # Import only in a live worker. The worker itself imports the HiSparse backend.
     from vllm_ascend.worker.worker import resolve_card_id_for_health
 
-    device = torch.npu.current_device()
     card, reason = resolve_card_id_for_health(device)
     if card is None:
         raise RuntimeError(f"cannot map visible NPU {device} to a card ({reason})")
@@ -371,10 +383,10 @@ def _local_pool_cpus() -> tuple[int, list[int]]:
 
 
 @contextmanager
-def _local_host_allocation() -> Iterator[None]:
+def _local_host_allocation(nodes: tuple[int, ...] = ()) -> Iterator[None]:
     """Place pinned pages at allocation time, before worker CPU binding and graph capture."""
     try:
-        card, local = _local_pool_cpus()
+        card, local = _local_pool_cpus(nodes)
         original = os.sched_getaffinity(0)
         allowed = original.intersection(local)
         if not allowed:
@@ -399,13 +411,18 @@ def _allocate_private_pool(size: int, *, memfabric: bool) -> torch.Tensor:
     from vllm_ascend.ascend_config import get_ascend_config
     from vllm_ascend.hisparse.fused_ops import fused_ops_enabled
 
-    bind = (
-        not memfabric
-        and fused_ops_enabled()
-        and get_current_hardware_profile().supports(HardwareCapability.CLUSTER_CPU_TOPOLOGY)
-        and get_ascend_config().enable_cpu_binding
-    )
-    with _local_host_allocation() if bind else nullcontext():
+    profile = get_current_hardware_profile()
+    nodes: tuple[int, ...] = ()
+    bind = False
+    if not memfabric:
+        if profile.device_addressing_mode == DeviceAddressingMode.DUAL_CHIP_CARD:
+            # Both Resolve and Copy-SFA read from the same private Host pool.
+            config = get_ascend_config()
+            nodes = config.hisparse_host_numa_nodes
+            bind = bool(nodes) and config.enable_cpu_binding
+        elif profile.supports(HardwareCapability.CLUSTER_CPU_TOPOLOGY) and fused_ops_enabled():
+            bind = get_ascend_config().enable_cpu_binding
+    with _local_host_allocation(nodes) if bind else nullcontext():
         return allocate_mapped_host((size,), torch.int8, memfabric=memfabric)
 
 

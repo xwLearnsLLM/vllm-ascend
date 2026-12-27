@@ -233,6 +233,13 @@ class TestQuantizedAllReduceConfig(TestBase):
 
 
 class TestAscendConfig(TestBase):
+    def test_hisparse_host_numa_nodes(self):
+        config = AscendConfig(sparse_kv_offload_config=None, hisparse_host_numa_nodes=[1, 1, 0, 0])
+        self.assertEqual(config.hisparse_host_numa_nodes, (1, 1, 0, 0))
+        for invalid in ([True], [-1], ["0"], [1.2]):
+            with self.subTest(nodes=invalid), self.assertRaises(ValueError):
+                AscendConfig(sparse_kv_offload_config=None, hisparse_host_numa_nodes=invalid)
+
     def test_hisparse_fusion_routes(self):
         vc = SimpleNamespace(
             attention_config=SimpleNamespace(hisparse_config={}, indexer_kv_dtype="fp8"),
