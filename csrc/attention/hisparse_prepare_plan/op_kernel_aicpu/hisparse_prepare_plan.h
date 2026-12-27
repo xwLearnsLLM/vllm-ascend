@@ -82,6 +82,17 @@ struct Demand {
     {
         return b.lastHot + row * (b.hot.width + (cached ? depth + 1 : 0));
     }
+
+    bool StageInWorker() const
+    {
+#ifdef VLLM_HISPARSE_PREPARE_NEON
+        // In A3-only builds spread the table copies across the row workers
+        // even when the slot projection is rebuilt from scratch.
+        return true;
+#else
+        return cached;
+#endif
+    }
 };
 
 constexpr int16_t kResident = -1;
@@ -145,7 +156,7 @@ inline bool UpdateSlots(int capacity, int block, int length, int hostPages, cons
     const unsigned shift = __builtin_ctz(static_cast<unsigned>(block));
     const int mask = block - 1;
     int tail = capacity;
-    for (int s = 0; s < capacity; ++s) {
+    auto update = [&](int s) {
         int tag = tags[s];
         const int old = previous[s];
         if (tag != old) {
@@ -163,12 +174,33 @@ inline bool UpdateSlots(int capacity, int block, int length, int hostPages, cons
             previous[s] = tag;
         }
         if (tag < 0) empty[n++] = s;
+        return true;
+    };
+    int s = 0;
+#if defined(VLLM_HISPARSE_PREPARE_NEON) && defined(__aarch64__) && defined(__ARM_NEON) && defined(__AARCH64EL__)
+    // An unchanged live slot has no side effects. Compress the other
+    // lanes to one bit per byte and visit them in ascending slot order.
+    auto unchanged = [&](int i) {
+        const auto current = vld1q_s32(tags + i);
+        return vandq_u32(vceqq_s32(current, vld1q_s32(previous + i)), vcgezq_s32(current));
+    };
+    for (; s + 8 <= capacity; s += 8) {
+        const auto skip = vuzp1q_u16(vreinterpretq_u16_u32(unchanged(s)), vreinterpretq_u16_u32(unchanged(s + 4)));
+        uint64_t mask = ~vget_lane_u64(vreinterpret_u64_u8(vmovn_u16(skip)), 0) & 0x0101010101010101ULL;
+        while (mask) {
+            if (!update(s + __builtin_ctzll(mask) / 8)) return false;
+            mask &= mask - 1;
+        }
+    }
+#endif
+    for (; s < capacity; ++s) {
+        if (!update(s)) return false;
     }
     for (int k = tail; k < capacity; ++k) {
-        const int s = empty[k], tag = tags[s];
+        const int index = empty[k], tag = tags[index];
         auto &entry = slot[inverse[tag >> shift] + (tag & mask)];
         if (entry != kMiss) return false;
-        entry = static_cast<int16_t>(s);
+        entry = static_cast<int16_t>(index);
     }
     return true;
 }
@@ -235,7 +267,7 @@ inline bool PrepareRow(const Batch &b, const Demand &d, int64_t i)
         if (j != i && row == d.meta[j * 6]) return false;
     }
 
-    if (d.cached) {
+    if (d.StageInWorker()) {
         int32_t misses;
         if (!StageTables(b, d, i, row, true, misses)) return false;
         SaveHistory(b, d, i, row);
@@ -335,7 +367,7 @@ inline bool Prepare(const Batch &b, const Demand &d)
         // Keep the old page count for the parallel worker. The serial
         // scatter below marks absent requests invalid before workers start.
         int32_t misses = b.lastPages[row];
-        if ((!d.cached || !bound) && !StageTables(b, d, i, row, bound, misses)) return false;
+        if ((!d.StageInWorker() || !bound) && !StageTables(b, d, i, row, bound, misses)) return false;
         meta[3] = bound ? b.starts[i + 1] - begin : 0;
         meta[4] = bound ? b.lengths[i] : 0;
         if (!bound) meta[2] = meta[5] = 0;
@@ -353,7 +385,7 @@ inline bool Prepare(const Batch &b, const Demand &d)
             b.ends[i] = b.starts[valid];
             continue;
         }
-        if (!d.cached) SaveHistory(b, d, i, entry);
+        if (!d.StageInWorker()) SaveHistory(b, d, i, entry);
         b.lastPages[entry] = b.ends[i];
         b.ends[i] = b.starts[std::min<int64_t>(i + 1, valid)];
     }
