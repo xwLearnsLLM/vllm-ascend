@@ -171,7 +171,6 @@ private:
     uint32_t sortCacheDepth_ = 4;
     // C8 k_scale gather (PA block table)
     uint32_t maxBlockNumPerBatch_ = 0;
-    uint32_t blockSize_ = 0;
     uint32_t scaleBlockStride_ = 0;
     uint32_t weightStride_ = 0;
 
@@ -268,7 +267,6 @@ __aicore__ inline void LIVectorMtpC8<LIT>::InitParams(const struct LIMtpC8Common
 
     // C8 k_scale gather (PA)
     maxBlockNumPerBatch_ = constInfo.maxBlockNumPerBatch;
-    blockSize_ = constInfo.kCacheBlockSize;
     scaleBlockStride_ = tilingData->scaleStride;
     weightStride_ = tilingData->weightStride;
 
@@ -361,21 +359,32 @@ __aicore__ inline void LIVectorMtpC8<LIT>::GatherKeyScaleRange(uint32_t bIdx, ui
                                                                uint32_t copyLen,
                                                                const LocalTensor<half> &dst)
 {
-    uint64_t s2BaseOffset = static_cast<uint64_t>(s2Idx) * s2BaseSize_;
-    uint64_t remaining = copyLen;
-    uint64_t dstOffset = 0;
-    while (remaining > 0) {
-        uint64_t blockId = (s2BaseOffset + dstOffset) / blockSize_;
-        uint64_t blockOffset = (s2BaseOffset + dstOffset) % blockSize_;
-        uint64_t blockRemain = blockSize_ - blockOffset;
-        uint64_t copyLenBlk = Min(remaining, blockRemain);
-        int32_t physicalBlock = blockTableGm_.GetValue(bIdx * maxBlockNumPerBatch_ + blockId);
-        uint64_t gmOffset = static_cast<uint64_t>(physicalBlock) * scaleBlockStride_ + blockOffset;
-        AscendC::DataCopyPad(dst[dstOffset], keyScaleGm_[gmOffset],
-                             AscendC::DataCopyExtParams{1, static_cast<uint32_t>(copyLenBlk * sizeof(half)), 0, 0, 0},
-                             AscendC::DataCopyPadExtParams<half>{false, 0, 0, 0});
-        dstOffset += copyLenBlk;
-        remaining -= copyLenBlk;
+    // A score tile starts on a logical page boundary. Physical pages can
+    // still be scattered, so use the actual scale stride for each lookup.
+    constexpr uint32_t pageSize = qlih::BLOCK_SIZE;
+    constexpr uint32_t pagesPerTile = MtpC8Workspace::S2_BASE_SIZE / pageSize;
+    static_assert(MtpC8Workspace::S2_BASE_SIZE % pageSize == 0);
+    const uint64_t base = static_cast<uint64_t>(bIdx) * maxBlockNumPerBatch_ + s2Idx * pagesPerTile;
+    AscendC::DataCopyExtParams copy{1, pageSize * sizeof(half), 0, 0, 0};
+    AscendC::DataCopyPadExtParams<half> pad{false, 0, 0, 0};
+    const uint32_t full = copyLen / pageSize;
+    if (full == pagesPerTile) {
+#pragma unroll 4
+        for (uint32_t p = 0; p < pagesPerTile; ++p) {
+            const uint64_t physical = blockTableGm_.GetValue(base + p);
+            AscendC::DataCopyPad(dst[p * pageSize], keyScaleGm_[physical * scaleBlockStride_], copy, pad);
+        }
+    } else {
+        for (uint32_t p = 0; p < full; ++p) {
+            const uint64_t physical = blockTableGm_.GetValue(base + p);
+            AscendC::DataCopyPad(dst[p * pageSize], keyScaleGm_[physical * scaleBlockStride_], copy, pad);
+        }
+        const uint32_t tail = copyLen % pageSize;
+        if (tail != 0) {
+            const uint64_t physical = blockTableGm_.GetValue(base + full);
+            copy.blockLen = tail * sizeof(half);
+            AscendC::DataCopyPad(dst[full * pageSize], keyScaleGm_[physical * scaleBlockStride_], copy, pad);
+        }
     }
     SetWaitFlag<HardEvent::MTE2_V>(HardEvent::MTE2_V);
 }
