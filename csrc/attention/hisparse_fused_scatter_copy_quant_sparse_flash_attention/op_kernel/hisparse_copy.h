@@ -121,6 +121,12 @@ __aicore__ inline void UnionCopy(TPipe &pipe, GM_ADDR hbm, GM_ADDR dram,
         for (uint32_t b = 0; b < td.baseParams.batchSize; ++b) {
             if (!UsesCopyList(copyAll, fill.GetValue(b))) continue;
             const uint32_t n = sizes.GetValue(b);
+#if defined(VLLM_HISPARSE_COPY_SFA_A3) && defined(__CCE_AICORE__) && __CCE_AICORE__ == 220
+            // Consecutive A3 source IDs often share a logical page. Physical
+            // block mappings are request-local, including for a split stripe.
+            uint32_t cachedPage = td.sourceWidth;
+            int64_t cachedBase = -1;
+#endif
             uint32_t i = lane;
             while (i < n) {
                 const uint64_t p = static_cast<uint64_t>(b) * COPY_CAPACITY + i;
@@ -129,9 +135,22 @@ __aicore__ inline void UnionCopy(TPipe &pipe, GM_ADDR hbm, GM_ADDR dram,
                     i += (lanes - 1) * ROWS_PER_SLOT;
                     inGroup = 0;
                 }
+#if defined(VLLM_HISPARSE_COPY_SFA_A3) && defined(__CCE_AICORE__) && __CCE_AICORE__ == 220
+                const auto token = static_cast<uint32_t>(sources.GetValue(p));
+                const uint32_t page = token >> td.blockShift;
+                if (page != cachedPage) {
+                    cachedPage = page;
+                    cachedBase = page < td.sourceWidth && token <= INT32_MAX ?
+                        PackedRowOffset(source.GetValue(static_cast<uint64_t>(b) * td.sourceTableStride + page),
+                            td.dramPhysicalBlocks, td.dramPageStride, 0, false) : -1;
+                }
+                const auto so = cachedBase < 0 ? -1 :
+                    cachedBase + (token & (td.baseParams.blockSize - 1)) * PACKED_KV_ROW_BYTES;
+#else
                 const auto so = RowOffsetInRequest(source, td.sourceWidth,
                     td.dramPhysicalBlocks, static_cast<uint64_t>(b) * td.sourceTableStride,
                     td.dramPageStride, sources.GetValue(p), td);
+#endif
                 const auto dest = RowOffsetInRequest(hot, td.hotWidth,
                     td.hbmPhysicalBlocks, static_cast<uint64_t>(b) * td.hotTableStride,
                     td.hbmPageStride, dests.GetValue(p), td, true);
