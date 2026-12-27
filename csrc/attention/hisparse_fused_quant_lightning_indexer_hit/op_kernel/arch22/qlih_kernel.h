@@ -509,10 +509,10 @@ struct Selector {
         plan.capacity = capacity;
         Read(ub[kCounts], counts[begin], q);
         SetWaitFlag<HardEvent::MTE2_S>(HardEvent::MTE2_S);
-        // Q2/Q3 otherwise scan all route heads twice per distinct miss.
-        // Keep the existing single-row and specialized four-way paths.
+        // Compact multi-query prefixes in UB, including MTP3. Fall back
+        // to the fixed-pitch four-way merge above the compact limit.
         const bool wide = q > qlih22::kRoutes;
-        const bool usePackedRows = wide || q == 2 || q == 3;
+        const bool usePackedRows = q > 1;
         int starts[qlih22::kWideRoutes];
         int sum = 0, padded = 0;
         for (int r = 0; r < q; ++r) {
