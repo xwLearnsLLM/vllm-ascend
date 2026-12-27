@@ -251,6 +251,7 @@ class TestPlanPipeline(unittest.TestCase):
             ops._native.hisparse_fused_quant_lightning_indexer_hit_v1 = Mock(side_effect=AssertionError("old QLIH"))
             ops._native.hisparse_find_evict_v1 = Mock(side_effect=AssertionError("old FE"))
         worker = bind_qlih_fe(self.layers, reserve=317, score_routes=14, null_page=-1)
+        worker.stream = Mock()
         for name, layer in self.layers.items():
             impl = layer.impl
             cache = impl.hisparse_cache
@@ -259,6 +260,11 @@ class TestPlanPipeline(unittest.TestCase):
                 if not impl.skip_topk:
                     heads = 8 if not hits else 64
                     self._select_qlih(ops, cache, plan, dtype, heads)
+                    if len(hits) == 1:
+                        self.assertEqual(len(plans), 2 if dtype == torch.int8 else 1)
+                        self.assertIs(plan, self.pipe._plan)
+                        expected = worker.stream if dtype == torch.int8 else self.pipe.stream
+                        self.assertIs(self.pipe._producer, expected)
                 self.assertEqual(plan.copy_is_first_fill.tolist(), [0])
                 ops.copy_sfa(plan, cache, torch.zeros(4, 8, 512), torch.zeros(4, 8, 64), 0.125)
         self.pipe.finish(failed=False)
@@ -283,6 +289,26 @@ class TestPlanPipeline(unittest.TestCase):
         self.assertEqual(hits[0][12].data_ptr(), hits[1][12].data_ptr())
         self.assertNotEqual(commits[0][7].data_ptr(), commits[1][7].data_ptr())
         self.assertNotEqual(commits[0][8].data_ptr(), commits[1][8].data_ptr())
+
+    def test_single_layer_lookahead_is_independent_and_drained_on_failure(self):
+        name = next(iter(self.layers))
+        cache = self.layers[name].impl.hisparse_cache
+        # Simulate a short group just after its selector. The second group's
+        # metadata is ready while the first group still needs its copy plan.
+        self.pipe.groups[0] = [name]
+        self.pipe.eviction = Mock()
+        with (
+            self.assertRaisesRegex(RuntimeError, "copy failed"),
+            self.pipe.layer(self.ctx, name, cache, self.metadata[name]) as plan,
+        ):
+            self.pipe.wait_for_lim(plan)
+            self.pipe.after_select(plan)
+            self.assertIs(self.pipe._producer, self.pipe.stream)
+            self.assertIsNotNone(self.pipe._next)
+            raise RuntimeError("copy failed")
+        self.main.wait_stream.assert_called_once_with(self.pipe.stream)
+        self.assertIsNone(self.pipe._next)
+        self.assertFalse(self.pipe.active)
 
     def test_split_selector_joins_on_score_reuse_and_graph_exit(self):
         hits, commits = [], []
