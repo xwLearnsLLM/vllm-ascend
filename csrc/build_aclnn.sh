@@ -183,6 +183,10 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
         "causal_conv1d_update_packed_qkv_beta"
         "attn_res_fwd_with_expert_add"
         "chunk_fwd_o_vllm"
+        "hisparse_pre_qlih"
+        "hisparse_fused_quant_lightning_indexer_hit"
+        "hisparse_post_qlih"
+        "hisparse_fused_scatter_copy_quant_sparse_flash_attention"
         "hisparse_resolve_residency"
         "fused_sparse_attention_overlap"
         "fused_lightning_indexer_manage"
@@ -228,6 +232,10 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "attn_res_fwd"
         "attn_res_fwd_with_expert_add"
         "chunk_fwd_o_vllm"
+        "hisparse_pre_qlih"
+        "hisparse_fused_quant_lightning_indexer_hit"
+        "hisparse_post_qlih"
+        "hisparse_fused_scatter_copy_quant_sparse_flash_attention"
         "hisparse_resolve_residency"
     )
 
