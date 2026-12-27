@@ -258,10 +258,10 @@ class AicpuPlanPipeline(AicpuPlanStream):
     def __init__(self, layers: dict[str, Any], draft_names: set[str]) -> None:
         target, draft = {}, {}
         for name, layer in layers.items():
-            impl = getattr(layer, "impl", None)
-            cache = getattr(impl, "hisparse_cache", None)
+            cache = getattr(layer, "hisparse_cache", None)
             if cache is None:
                 continue
+            impl = layer.impl
             if name not in draft_names and not cache.draft_layer:
                 target[name] = impl
             elif name in draft_names and getattr(impl, "_mtp_last_token_indices", None) is not None:

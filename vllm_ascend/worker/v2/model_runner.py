@@ -1038,9 +1038,8 @@ class NPUModelRunner(GPUModelRunner):
         layers = self.compilation_config.static_forward_context
         drafts = []
         for name in draft_layer_names:
-            impl = getattr(layers[name], "impl", None)
-            if getattr(impl, "hisparse_cache", None) is not None:
-                drafts.append(impl)
+            if getattr(layers[name], "hisparse_cache", None) is not None:
+                drafts.append(layers[name].impl)
         if len(drafts) != 1:
             raise RuntimeError(f"HiSparse fused MTP TopK reuse requires one draft attention layer, got {len(drafts)}")
         drafts[0].bind_mtp_topk(self.speculator.last_token_indices)

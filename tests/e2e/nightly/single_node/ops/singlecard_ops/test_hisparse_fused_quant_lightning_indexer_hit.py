@@ -611,6 +611,7 @@ def test_qlih_joint_decode(npu, monkeypatch, mtp):
     from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
     from vllm_ascend.hisparse import backend
     from vllm_ascend.hisparse.host_pool import allocate_mapped_host
+    from vllm_ascend.hisparse.plan_pipeline import AicpuPlanPipeline
     from vllm_ascend.hisparse.qlih_fe import bind_qlih_fe
 
     device, fp8, _ = npu
@@ -708,11 +709,16 @@ def test_qlih_joint_decode(npu, monkeypatch, mtp):
             slab.view(-1, BLOCK, 656)[1].copy_(host[-1].view(torch.uint8))
             member.runtime.bind_host_cache(host, registered_host_pool=pool)
             member.runtime.request_state_indices = owners
-        stream = bind_qlih_fe(layers, max_query_rows=max(4, rows))
+        # Core registers both the MLA wrapper and the attention it delegates to.
+        context = {**layers, "model.layers.0.self_attn": SimpleNamespace(impl=layers["model.layers.0"].impl)}
+        stream = bind_qlih_fe(context, max_query_rows=max(4, rows))
+        assert len(stream.groups) == 1
         assert runtime.cache_ops.workspace is None
         fused = runtime.cache_ops.fused
         if mtp in (3, 13):
-            fused.qlih_fe.reserve_projection(pages)
+            pipeline = AicpuPlanPipeline(context, set())
+            assert pipeline.groups == [list(layers)]
+            assert fused.qlih_fe.projection_state is not None
         fused.configure_payload(num_heads=heads, kv_lora_rank=512, qk_rope_head_dim=64, dtype=torch.bfloat16)
         for layer in layers.values():
             assert layer.hisparse_cache.runtime.cache_ops.fused is fused

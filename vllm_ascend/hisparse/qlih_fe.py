@@ -207,7 +207,9 @@ def bind_qlih_fe(layers: dict[str, Any], reserve: int = 1536, *, max_query_rows:
     worker = None
     groups = 0
     for name, layer in layers.items():
-        cache = getattr(getattr(layer, "impl", None), "hisparse_cache", None)
+        # The outer MLA wrapper exposes the same impl. Only the inner
+        # attention layer owns a Core cache and a forward metadata key.
+        cache = getattr(layer, "hisparse_cache", None)
         if cache is None:
             continue
         runtime = cache.runtime
