@@ -207,3 +207,44 @@ def test_load_native_names_the_missing_operator(monkeypatch):
     monkeypatch.setattr(fused_ops, "_native_namespace", lambda: namespace)
     with pytest.raises(RuntimeError, match="hisparse_fused_scatter_copy_quant_sparse_flash_attention"):
         ops._load_native()
+
+
+@pytest.mark.parametrize("prefill_owner", [2, -1])
+def test_draft_refill_only_invalidates_the_bound_prefill_owner(prefill_owner):
+    # A mixed step has one Decode request and a Prefill suffix that may be
+    # graph padding. State 0 belongs to an unscheduled request in both cases.
+    ops = AscendHiSparseFusedOps(device=torch.device("cpu"), max_num_reqs=3, max_rows=8)
+    ops.bind_mtp(torch.tensor([1, 7, 0]))
+    ops.topk_dst[1, 0, 0] = 42
+    ops.miss_src[0, 0, 0] = 123
+    tags = torch.full((3, LIM_TOPK), 9, dtype=torch.int32)
+    history = torch.full((3, LIM_TOPK + 3), 5, dtype=torch.int32)
+    ops.qlih_fe = SimpleNamespace(tags=tags, projection_state=history, worker=SimpleNamespace(join=lambda: None))
+    plan, cache, _, _ = _make_inputs()
+    cache.runtime.request_state_indices = torch.tensor([1, prefill_owner, -1])
+    cache.runtime.hot.attention_block_stride = LIM_CACHE_BLOCK_SIZE
+    cache.runtime.hot_block_table = torch.ones((3, LIM_TOPK // LIM_CACHE_BLOCK_SIZE), dtype=torch.int32)
+    cache.block_table = torch.tensor([[2, 2, 2], [3, 3, 3], [5, 0, 7]], dtype=torch.int32)
+    cache.source_block_table = cache.host_block_table = torch.ones_like(cache.block_table)
+    meta = SimpleNamespace(
+        num_reqs=2,
+        num_decodes=1,
+        num_prefills=1,
+        query_start_loc=torch.tensor([0, 2, 8]),
+        seq_lens=torch.tensor([256, 384]),
+        block_size=LIM_CACHE_BLOCK_SIZE,
+    )
+    logical = torch.full((8, LIM_TOPK), -1, dtype=torch.int32)
+    logical[7, :4] = torch.tensor([5, 130, 266, 180])
+    ops.prepare_mtp_reuse(cache, meta, logical, plan)
+
+    assert ops.mtp.slots[0, 0, 0] == 42
+    assert ops.miss_src[0, 0, 0] == 123
+    assert ops.mtp.inactive.tolist() == [False, prefill_owner < 0, True]
+    assert ops.mtp.pending.tolist() == [0, 2 if prefill_owner == 2 else 0, 0]
+    for i in range(3):
+        assert (tags[i] == (-1 if i == prefill_owner else 9)).all()
+        assert (history[i] == (-1 if i == prefill_owner else 5)).all()
+    if prefill_owner == 2:
+        assert ops.mtp.slots[1, 0, :4].tolist() == [-1, 0, -1, 1]
+        assert ops.miss_src[1, 0, :2].tolist() == [130, 180]
