@@ -637,17 +637,32 @@ def test_qlih_joint_decode(npu, monkeypatch, mtp):
     monkeypatch.setattr(backend, "_allocate_resolver_workspace", lambda _: pytest.fail("unexpected Resolve workspace"))
     runtime = core.HiSparseRuntime(resolved, 1, 656, dtype, device, max_swap_rows=rows)
     cache = core.HiSparseCacheHandle(runtime)
-    layers = {"model.layers.0": SimpleNamespace(hisparse_cache=cache, impl=SimpleNamespace(hisparse_cache=cache))}
+    members = [cache]
+    if mtp in (3, 13):
+        for _ in range(3):
+            follower = core.HiSparseRuntime(
+                resolved, 1, 656, dtype, device, max_swap_rows=rows, index_group=runtime.index_group
+            )
+            members.append(core.HiSparseCacheHandle(follower))
+    layers = {}
+    for i, member in enumerate(members):
+        member.index_group_caches = members
+        # Skip loading model weights, but use the actual selector and Decode dispatch.
+        impl = object.__new__(AscendHiSparseImpl)
+        impl.hisparse_cache = member
+        impl._fused_enabled, impl.skip_topk = True, i > 0
+        impl.scale = 576**-0.5
+        impl.index_group_index = i
+        impl.index_group = SimpleNamespace(set_logical_topk_ready=lambda index: None)
+        impl.ascend_hisparse_cache_handle = None
+        layers[f"model.layers.{i}"] = SimpleNamespace(hisparse_cache=member, impl=impl)
     if mtp != 5:  # Exercise binding without a profiled workspace too.
         backend.prepare_hisparse_workspaces(layers)
         assert runtime._ascend_profiled_cache_ops[0] is None
     depth, pages = resolved.device_buffer_size, length // BLOCK
     blocks = (depth + BLOCK - 1) // BLOCK + 2
-    slab = torch.zeros(blocks * BLOCK * 656, dtype=torch.uint8, device=device)
+    slabs = [torch.zeros(blocks * BLOCK * 656, dtype=torch.uint8, device=device) for _ in members]
     hot = torch.arange(2, blocks, device=device, dtype=torch.int32).view(1, -1)
-    runtime.bind_hot_cache(
-        slab, byte_offset=0, block_stride=BLOCK * 656, num_blocks=blocks, block_size=BLOCK, block_table=hot
-    )
     case = build_device_case(npu, heads, [rows], length)
     case["weights"].abs_()
     if mtp == 13:
@@ -679,31 +694,57 @@ def test_qlih_joint_decode(npu, monkeypatch, mtp):
         query_start_loc=ids.new_tensor([0, rows]),
         seq_lens=ids.new_tensor([length]),
     )
-    host = allocate_mapped_host((pages + 1, BLOCK, 656), dtype)
+    pool = allocate_mapped_host((len(members), pages + 1, BLOCK, 656), dtype)
+    owners = ids.new_zeros(1)
     try:
-        for begin in range(0, length, 2048):
-            raw = packed_tokens(torch.arange(begin, begin + 2048), 0, 7, encoding)
-            host.view(torch.int8)[1 + begin // BLOCK : 1 + (begin + 2048) // BLOCK].copy_(raw.view(-1, BLOCK, 656))
-        slab.view(-1, BLOCK, 656)[1].copy_(host[-1].view(torch.uint8))
-        runtime.bind_host_cache(host, registered_host_pool=host)
-        runtime.request_state_indices = ids.new_zeros(1)
+        for i, (member, slab, host) in enumerate(zip(members, slabs, pool)):
+            member.host_block_table, member.block_table = cache.host_block_table, cache.block_table
+            member.runtime.bind_hot_cache(
+                slab, byte_offset=0, block_stride=BLOCK * 656, num_blocks=blocks, block_size=BLOCK, block_table=hot
+            )
+            for begin in range(0, length, 2048):
+                raw = packed_tokens(torch.arange(begin, begin + 2048), 0, 7 + i, encoding)
+                host.view(torch.int8)[1 + begin // BLOCK : 1 + (begin + 2048) // BLOCK].copy_(raw.view(-1, BLOCK, 656))
+            slab.view(-1, BLOCK, 656)[1].copy_(host[-1].view(torch.uint8))
+            member.runtime.bind_host_cache(host, registered_host_pool=pool)
+            member.runtime.request_state_indices = owners
         stream = bind_qlih_fe(layers, max_query_rows=max(4, rows))
         assert runtime.cache_ops.workspace is None
         fused = runtime.cache_ops.fused
         if mtp in (3, 13):
             fused.qlih_fe.reserve_projection(pages)
         fused.configure_payload(num_heads=heads, kv_lora_rank=512, qk_rope_head_dim=64, dtype=torch.bfloat16)
-        fused.prepare_host_view(cache)
-        # Skip weight loading, but use the actual attention selector and Decode dispatch.
-        impl = object.__new__(AscendHiSparseImpl)
-        impl.hisparse_cache = cache
-        impl._fused_enabled, impl.skip_topk = True, False
-        impl._fused_ops_current = fused
-        impl.scale = 576**-0.5
-        impl.index_group_index = 0
-        impl.index_group = SimpleNamespace(set_logical_topk_ready=lambda index: None)
-        impl.ascend_hisparse_cache_handle = None
+        for layer in layers.values():
+            assert layer.hisparse_cache.runtime.cache_ops.fused is fused
+            fused.prepare_host_view(layer.hisparse_cache)
+            layer.impl._fused_ops_current = fused
         query = torch.randn(rows, heads, 576, dtype=torch.bfloat16, device=device)
+
+        def decode():
+            cache.prepare_group_for_batch(metadata)
+            plan = fused.plan_for_batch(cache, cache, metadata)
+            outputs = []
+            for i, (layer, slab) in enumerate(zip(layers.values(), slabs)):
+                impl = layer.impl
+                impl._fused_plan = plan
+                impl._prepare_indexer_metadata(table, metadata)
+                if i == 0:
+                    src = table.topk_selector(q, w, indexer, table, qs)
+                else:
+                    assert table.topk_selector is None
+                out = impl._execute_sparse_flash_attention_process(
+                    query[:, :, :512],
+                    query[:, :, 512:],
+                    (slab,),
+                    src,
+                    metadata,
+                    metadata.query_start_loc[1:],
+                    metadata.seq_lens,
+                )
+                outputs.append(out.clone())
+            stream.join()
+            return src, outputs
+
         for stage in ("cold", "reuse", "replacement", "recycle"):
             if stage == "replacement":
                 # Drastically change TopK and request enough free space to force eviction.
@@ -716,20 +757,14 @@ def test_qlih_joint_decode(npu, monkeypatch, mtp):
             if stage == "recycle":
                 stream.invalidate(ids[:1].long())
                 fused.qlih_fe.reserve = 1536
-            cache.prepare_group_for_batch(metadata)
-            impl._fused_plan = fused.plan_for_batch(cache, cache, metadata)
-            impl._prepare_indexer_metadata(table, metadata)
-            src = table.topk_selector(q, w, indexer, table, qs)
-            out = impl._execute_sparse_flash_attention_process(
-                query[:, :, :512],
-                query[:, :, 512:],
-                (slab,),
-                src,
-                metadata,
-                metadata.query_start_loc[1:],
-                metadata.seq_lens,
-            )
-            stream.join()
+            if stage == "reuse" and len(members) > 1:
+                torch.npu.synchronize()
+                graph = torch.npu.NPUGraph()
+                with torch.npu.graph(graph):
+                    src, outputs = decode()
+                graph.replay()
+            else:
+                src, outputs = decode()
             torch.npu.synchronize()
             count = int(fused.miss_counts[0])
             if stage == "reuse":
@@ -743,14 +778,16 @@ def test_qlih_joint_decode(npu, monkeypatch, mtp):
                 assert torch.equal(src.cpu().flatten().long(), torch.arange(count))
             moves = fused.miss_src[0, 0, :count].cpu().long()
             slots = fused.miss_dst[0, 0, :count].cpu().long()
-            actual = slab.view(-1, 656).view(torch.int8)[2 * BLOCK :].cpu()[slots]
-            assert torch.equal(actual, host.view(torch.int8)[1:].view(-1, 656)[moves])
             if stage == "replacement":
                 assert int((runtime.index_group.device_global_indices >= 0).sum()) == 128
             selected = [(0, row.long()) for row in src[:, 0].cpu()]
-            golden = Case(query.cpu(), host, slab, [], 0, selected, 7, BLOCK, kv_encoding=encoding)
-            check_attention(out, golden.golden())
+            for i, (out, slab, host) in enumerate(zip(outputs, slabs, pool)):
+                actual = slab.view(-1, 656).view(torch.int8)[2 * BLOCK :].cpu()[slots]
+                assert torch.equal(actual, host.view(torch.int8)[1:].view(-1, 656)[moves])
+                golden = Case(query.cpu(), host, slab, [], 0, selected, 7 + i, BLOCK, kv_encoding=encoding)
+                check_attention(out, golden.golden())
     finally:
         torch.npu.synchronize()
-        cache.unbind_cache()
-        host._hisparse_registration.close()
+        for member in members:
+            member.unbind_cache()
+        pool._hisparse_registration.close()
