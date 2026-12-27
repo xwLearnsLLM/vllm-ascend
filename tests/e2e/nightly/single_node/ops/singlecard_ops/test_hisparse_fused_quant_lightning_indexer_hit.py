@@ -541,6 +541,11 @@ def test_demand_query_rows(npu, heads, routes, length, reserve, group_size):
                 assert (free >= reserve).all()
 
     if routes == [1, 2, 3, 4] and length == 64000:
+        # The first three state rows are now owned by new short requests.
+        # Admission invalidates their physical tags even if the page IDs match.
+        tags[:3].fill_(-1)
+        if projection is not None:
+            projection[:3].fill_(-1)
         _check_short_demand(step, lengths, resident, meta, out)
     if heads in (7, 32, 64) and b in (2, 5, 15):
         _replay_demand(step, routes, owners, valid, active, meta, tags, out, ref, case)
@@ -603,6 +608,7 @@ def test_qlih_joint_decode(npu, monkeypatch, mtp):
     """Run actual cache binding, all four kernels and a CPU attention oracle across steps."""
     from vllm.v1.hisparse import runtime as core
 
+    from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
     from vllm_ascend.hisparse import backend
     from vllm_ascend.hisparse.host_pool import allocate_mapped_host
     from vllm_ascend.hisparse.qlih_fe import bind_qlih_fe
@@ -629,8 +635,9 @@ def test_qlih_joint_decode(npu, monkeypatch, mtp):
     runtime = core.HiSparseRuntime(resolved, 1, 656, dtype, device, max_swap_rows=rows)
     cache = core.HiSparseCacheHandle(runtime)
     layers = {"model.layers.0": SimpleNamespace(hisparse_cache=cache, impl=SimpleNamespace(hisparse_cache=cache))}
-    backend.prepare_hisparse_workspaces(layers)
-    assert runtime._ascend_profiled_cache_ops[0] is None
+    if mtp != 5:  # Exercise binding without a profiled workspace too.
+        backend.prepare_hisparse_workspaces(layers)
+        assert runtime._ascend_profiled_cache_ops[0] is None
     depth, pages = resolved.device_buffer_size, length // BLOCK
     blocks = depth // BLOCK + 2
     slab = torch.zeros(blocks * BLOCK * 656, dtype=torch.uint8, device=device)
@@ -640,6 +647,14 @@ def test_qlih_joint_decode(npu, monkeypatch, mtp):
     )
     case = build_device_case(npu, heads, [rows], length)
     case["weights"].abs_()
+    if mtp == 13:
+        # Query i selects precisely tokens [i*K, (i+1)*K). All are offloaded.
+        case["query"].zero_()
+        key = case["key"].view(length, HEAD_DIM)
+        key.fill_(0.01)
+        for row in range(rows):
+            case["query"][row, :, row] = 1
+            key[row * TOPK : (row + 1) * TOPK, row] = 1
     q, qs, k, ks, w = _quantized_inputs(case)
     indexer = SimpleNamespace(n_head=heads, enable_sparse_li_c8=True, k_cache=SimpleNamespace(kv_cache=(k, ks)))
     table = SimpleNamespace(block_table=case["block_table"])
@@ -674,6 +689,15 @@ def test_qlih_joint_decode(npu, monkeypatch, mtp):
             fused.qlih_fe.reserve_projection(pages)
         fused.configure_payload(num_heads=heads, kv_lora_rank=512, qk_rope_head_dim=64, dtype=torch.bfloat16)
         fused.prepare_host_view(cache)
+        # Skip weight loading, but use the actual attention selector and Decode dispatch.
+        impl = object.__new__(AscendHiSparseImpl)
+        impl.hisparse_cache = cache
+        impl._fused_enabled, impl.skip_topk = True, False
+        impl._fused_ops_current = fused
+        impl.scale = 576**-0.5
+        impl.index_group_index = 0
+        impl.index_group = SimpleNamespace(set_logical_topk_ready=lambda index: None)
+        impl.ascend_hisparse_cache_handle = None
         query = torch.randn(rows, heads, 576, dtype=torch.bfloat16, device=device)
         for stage in ("cold", "reuse", "replacement", "recycle"):
             if stage == "replacement":
@@ -684,13 +708,25 @@ def test_qlih_joint_decode(npu, monkeypatch, mtp):
                 stream.invalidate(ids[:1].long())
                 fused.qlih_fe.reserve = 1536
             cache.prepare_group_for_batch(metadata)
-            plan = fused.plan_for_batch(cache, cache, metadata)
-            src = fused.lim_select(plan, cache, q, w, indexer, table, qs)
-            out = fused.copy_sfa(plan, cache, query[:, :, :512], query[:, :, 512:], 576**-0.5)
+            impl._fused_plan = fused.plan_for_batch(cache, cache, metadata)
+            impl._prepare_indexer_metadata(table, metadata)
+            src = table.topk_selector(q, w, indexer, table, qs)
+            out = impl._execute_sparse_flash_attention_process(
+                query[:, :, :512],
+                query[:, :, 512:],
+                (slab,),
+                src,
+                metadata,
+                metadata.query_start_loc[1:],
+                metadata.seq_lens,
+            )
             stream.join()
             torch.npu.synchronize()
             count = int(fused.miss_counts[0])
             assert count == 0 if stage == "reuse" else count > 0
+            if mtp == 13 and stage == "cold":
+                assert count == rows * TOPK
+                assert torch.equal(src.cpu().flatten().long(), torch.arange(count))
             moves = fused.miss_src[0, 0, :count].cpu().long()
             slots = fused.miss_dst[0, 0, :count].cpu().long()
             actual = slab.view(-1, 656).view(torch.int8)[2 * BLOCK :].cpu()[slots]
