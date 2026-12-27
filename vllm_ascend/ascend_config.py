@@ -24,7 +24,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from statistics import NormalDist
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal
 from urllib.parse import urlparse
 
 from pydantic import ConfigDict, Field, TypeAdapter, field_validator, model_validator
@@ -912,6 +912,8 @@ class AscendConfig:
     sparse_kv_offload_config: Any = dataclasses.field(kw_only=True)
     kvpp_config: KVPPConfig = dataclasses.field(default_factory=KVPPConfig, kw_only=True)
     enable_hisparse_fused: bool = False
+    # Indexed by physical die ID. No portable die-to-node mapping exists on dual-chip boards.
+    hisparse_host_numa_nodes: tuple[Annotated[int, Field(strict=True, ge=0)], ...] = ()
     hisparse_fused_version: Literal["v1", "v2"] = "v2"
     hisparse_empty_slots: int = Field(default=1536, ge=0, le=32768, strict=True)
     hisparse_resident_hot_block_null_value: int = Field(default=0, ge=-(1 << 31), lt=1 << 31, strict=True)
