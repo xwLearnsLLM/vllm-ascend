@@ -41,7 +41,7 @@ def time_graph(launch, reset=lambda: None):
     return elapsed
 
 
-def indexer_case(queries, lengths, heads, path, seed, misses, record, active, rounds, duplicate=False):
+def indexer_case(queries, lengths, heads, path, seed, misses, record, active, rounds, duplicate=False, low_hits=False):
     """Warm the hot buffer from the same TopK, leaving a fixed number of union misses."""
     torch.manual_seed(seed)
     batch, rows = len(queries), sum(queries)
@@ -85,7 +85,7 @@ def indexer_case(queries, lengths, heads, path, seed, misses, record, active, ro
         tokens = tokens[(tokens >= 0) & (tokens < offload[i])]
         assert len(tokens) >= misses[i]
         keep = rng.permutation(tokens)[misses[i] :]
-        perm = rng.permutation(depth)
+        perm = np.roll(np.arange(depth), RESERVE) if low_hits else rng.permutation(depth)
         slots[i, keep] = perm[RESERVE : RESERVE + len(keep)]
         empty[i, :RESERVE] = torch.from_numpy(np.sort(perm[:RESERVE]))
         meta[i, 2] = RESERVE
@@ -131,6 +131,8 @@ def indexer_case(queries, lengths, heads, path, seed, misses, record, active, ro
         hits = np.unique(hit[hit >= 0])
         reserve = empty[i, : min(count, RESERVE)].numpy()
         take = np.setdiff1d(np.arange(depth), np.concatenate((reserve, hits)))[: max(0, count - RESERVE)]
+        if low_hits and queries[i] == 14:
+            assert take.size and take[0] >= 8192 and sizes[end - 14 : end].sum() <= 4096
         np.testing.assert_array_equal(targets[i, :count], np.concatenate((reserve, take)))
         np.testing.assert_array_equal(moves[i, :count], np.unique(ids[hit == -2]))
         slots[i, moves[i, :count]] = targets[i, :count]
@@ -204,6 +206,11 @@ def stress():
         except AssertionError as exc:
             print("failed", step, str(exc)[:160], flush=True)
             failures += 1
+    for h in (7, 32):
+        for seed in (101, 107, 113):
+            qs = list(range(1, 15))
+            indexer_case(qs, [97536] * 14, h, Path("wide"), seed, [1590] * 14, None, 14, 1, low_hits=True)
+            count += 1
     print("results", count, "passed", failures, "failed", flush=True)
     assert failures == 0
 
