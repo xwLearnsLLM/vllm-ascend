@@ -15,13 +15,17 @@ A higher target leaves less space for cached hits.
 
 | Operator | Reads | Produces |
 | --- | --- | --- |
-| `HisparsePreparePlan` on AICPU | Core block tables, state rows, physical host tags and page history | Copy-SFA tables, active query ends, a temporary token-to-slot map, empty slot IDs and row metadata |
-| `HisparseFusedQuantLightningIndexerHit` on AI Core | INT8 or FP8 indexer inputs, active rows, temporary map, empty IDs and row metadata | Per-route TopK IDs, destination slots and Miss counts, a per-request unique copy plan and score keys |
+| `HisparsePreparePlan` on AICPU | Core block tables, state rows, physical host tags and page history | Copy-SFA tables, active query ends, a token-to-slot map, empty slot IDs and row metadata |
+| `HisparseFusedQuantLightningIndexerHit` on AI Core | INT8 or FP8 indexer inputs, active rows, slot map, empty IDs and row metadata | Per-route TopK IDs, destination slots and Miss counts, a per-request unique copy plan and score keys |
 | `HisparseFindEvict` on AICPU | Copy plan, scores, page translation and current physical tags | Updated physical tags for the next visit to this group |
 
 - The native `device_global_indices` holds one physical host row per hot slot. Invalid entries are `-1`.
-  Preparation enumerates free IDs each time. No free list or per-token inverse survives a step.
-- The temporary int16 map uses `-2` for a Miss, `-1` for resident and nonnegative values for hot slots.
+  Preparation enumerates free IDs each time.
+  On A3, the first three target groups and the MTP selector keep private slot maps and snapshots of the last prepared tags.
+  Prepare checks the batch position and page mapping before applying changes. It rebuilds an affected row on layout changes.
+  A row is also rebuilt when at least a quarter of the sampled tags have changed. Sampling only chooses the update method.
+  The remaining groups and A5 use shared scratch and rebuild every row.
+- The int16 map uses `-2` for a Miss, `-1` for resident and nonnegative values for hot slots.
   One six-column int32 row stores the state row, hot capacity, empty count, query count, sequence length and offloaded token count.
 - LIH looks up the final 2048 IDs per query, sorts the Miss prefix by token ID and merges it across queries.
   The union consumes the empty IDs in order. Only overflow builds a temporary bitmap to exclude all current hits and already assigned slots.
@@ -44,7 +48,7 @@ A higher target leaves less space for cached hits.
 
 ## Check both devices
 
-The public operators and tensor shapes are identical on both devices.
+Both devices use the same operator signatures. The A3 groups that keep a private map append the previous batch index and one physical tag per slot to each row of the hot page history.
 The indexer accepts **1 to 64 local query heads** per TP rank, head dimension 128 and one to fourteen queries per request (MTP0–13, including mixed batches).
 These are indexer heads. Copy-SFA has its own attention head constraints.
 A3 takes INT8 queries and keys with FP16 scales. A5 takes FP8 E4M3FN with FP32 scales.
@@ -69,6 +73,23 @@ bash benchmarks/hisparse_demand/run.sh check --case 0 5 12
 The matrix checks native TopK membership with rounding tolerance at the cutoff, sorted Miss prefixes,
 unique per-request copy plans, hit protection during overflow and the resulting free slot count.
 Graph cases replay partial, idle and full batches without reallocating buffers.
+
+## Compare PreparePlan on an idle A3
+
+Build for ascend910_93 as above. Run the following from the repository root.
+
+```bash
+vendor=$PWD/build/demand/opp/vendors/custom_transformer
+export ASCEND_CUSTOM_OPP_PATH="$vendor"
+export LD_LIBRARY_PATH="$vendor/op_api/lib:$LD_LIBRARY_PATH"
+python -u benchmarks/hisparse_demand/bench_prepare_delta.py --rounds 5 --repeats 101
+```
+
+The test alternates two synthetic snapshots of the physical tags, skipping eight warmup iterations.
+Each result reports the batch size, the number of requests with offloaded pages, the sequence length,
+the query count, the number of replaced tokens per offloaded request, both median replay times in microseconds
+and the percentage saved. Replacing a token can change more than one slot. These counts are inputs to the test.
+Snapshot copies and correctness checks run outside the timed intervals.
 
 ## Reproduce on an idle A5
 

@@ -38,7 +38,12 @@ void prepare(const Tensor& starts, const Tensor& requests, const Tensor& lengths
   check(lengths, device, {b});
   check(states, device, {p});
   for (auto& span : {src, res, hot_ids}) check(span, device, {span.numel()});
-  check(last_hot, device, {p + 1, hot.size(1)});
+  int64_t history_width = hot.size(1);
+#ifndef VLLM_HISPARSE_QLIH_ARCH35
+  // A3 cached groups append the old batch index and one Host tag per slot.
+  if (last_hot.dim() == 2 && last_hot.size(1) != history_width) history_width += 1 + tags.size(1);
+#endif
+  check(last_hot, device, {p + 1, history_width});
   check(last_pages, device, {p + 1});
   check(last_seq, device, {p + 1});
   check(tables, device, {3, p, width});

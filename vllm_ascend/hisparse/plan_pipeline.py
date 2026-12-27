@@ -22,6 +22,10 @@ if TYPE_CHECKING:
     from vllm_ascend.hisparse.qlih_fe import EvictionStream
 
 
+# These selectors have little work ahead of their wait on A3.
+_CACHED_TARGET_GROUPS = 3
+
+
 class AicpuPlanStream:
     """Worker-local producer. Only the next group's plan may be outstanding.
 
@@ -64,11 +68,12 @@ class AicpuPlanStream:
                 planner = "hisparse_prepare_plan" if demand else "hisparse_prepare_plan_v1"
                 if not hasattr(ops._load_native(), planner):
                     raise RuntimeError(f"Missing {planner}. Rebuild vllm-ascend with custom kernels.")
-                ops.bind_block_tables(
-                    cache.block_table.shape[1],
-                    host_block_table(cache).shape[1],
-                    cache.runtime.hot_block_table.shape[1],
-                )
+                resident = cache.block_table.shape[1]
+                source = host_block_table(cache).shape[1]
+                hot = cache.runtime.hot_block_table.shape[1]
+                ops.bind_block_tables(resident, source, hot)
+                if demand and (is_draft or len(self.groups) <= _CACHED_TARGET_GROUPS):
+                    ops.qlih_fe.reserve_projection(max(resident, source, hot), hot)
             members.append(name)
         if not self.groups or any(
             len(names) != len(target[names[0]].hisparse_cache.index_group_caches) for names in self.groups

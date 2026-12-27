@@ -673,6 +673,7 @@ class AscendHiSparseFusedOps:
             source, resident, hot = self._prepare_torch(cache, leader, attn_metadata, layer_name)
         else:
             extra = ()
+            history = self._last_hot_pages_for(runtime.hot_block_table.shape[1])
             tables = self._block_tables
             if demand:
                 assert self.qlih_fe is not None
@@ -680,6 +681,8 @@ class AscendHiSparseFusedOps:
                     cache.block_table.shape[1], host_table.shape[1], runtime.hot_block_table.shape[1]
                 )
                 extra = self.qlih_fe.plan_buffers(num_decodes, tables.shape[2] * block)
+                if self.qlih_fe.slot_history is not None:
+                    history = self.qlih_fe.slot_history
             if tables is None or cache is not leader or (pipeline is not None and (num_prefill or num_prefills)):
                 raise RuntimeError(f"HiSparse AICPU requires a bound decode leader (layer={layer_name})")
             common = (
@@ -690,7 +693,7 @@ class AscendHiSparseFusedOps:
                 host_table,
                 cache.block_table,
                 runtime.hot_block_table,
-                self._last_hot_pages_for(runtime.hot_block_table.shape[1]),
+                history,
                 self._last_offload_pages,
                 self._last_seq,
                 tables,

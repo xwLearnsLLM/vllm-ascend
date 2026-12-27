@@ -63,8 +63,17 @@ public:
             out[3]->NumElements() != 3 * capacity * width) {
             return KERNEL_STATUS_PARAM_INVALID;
         }
+        int64_t historyWidth = hot.width;
+#ifdef VLLM_HISPARSE_PREPARE_A3
+        const bool cached = in[7]->NumElements() != (capacity + 1) * hot.width;
+        if (cached) {
+            const int64_t depth = ctx.Output(6) ? ctx.Output(6)->NumElements() / capacity : 0;
+            if (depth < 1 || depth > hisparse_slots::kMaxSlots) return KERNEL_STATUS_PARAM_INVALID;
+            historyWidth += 1 + depth;
+        }
+#endif
         for (uint32_t i = 0; i < kHistories; ++i) {
-            const int64_t count = (capacity + 1) * (i == 0 ? hot.width : 1);
+            const int64_t count = (capacity + 1) * (i == 0 ? historyWidth : 1);
             if (out[i]->GetData() != in[7 + i]->GetData() || out[i]->NumElements() != count ||
                 in[7 + i]->NumElements() != count) {
                 return KERNEL_STATUS_PARAM_INVALID;
@@ -87,8 +96,11 @@ public:
             pages <= 0 || pages > INT32_MAX / block || tags->NumElements() != capacity * depth ||
             inverse->NumElements() != rows * pages || slots->NumElements() != rows * pitch ||
             empty->NumElements() != rows * ((depth + 127) / 128 * 128) || meta->NumElements() != rows * 6) return KERNEL_STATUS_PARAM_INVALID;
-        const hisparse_slots::Demand d{int(depth), int(pitch), int(pages), data(tags), data(inverse),
+        hisparse_slots::Demand d{int(depth), int(pitch), int(pages), data(tags), data(inverse),
             static_cast<int16_t *>(slots->GetData()), data(empty), data(meta)};
+#ifdef VLLM_HISPARSE_PREPARE_A3
+        d.cached = cached;
+#endif
         if (!hisparse_slots::Prepare(batch, d)) return KERNEL_STATUS_PARAM_INVALID;
         std::atomic<bool> ok{true};
         auto shard = [&](int64_t begin, int64_t end) {
