@@ -97,7 +97,7 @@ public:
             sources, slots_, resident_, hot_, work, tables, out);
     }
 #endif
-    template<uint32_t maxRows>
+    template<uint32_t maxRows, bool convertRope>
     __aicore__ inline uint32_t LoadRows(LocalTensor<int8_t> raw, GlobalTensor<int32_t> &sources,
         uint64_t rowBase, uint32_t first, uint32_t rows)
     {
@@ -146,10 +146,14 @@ public:
             for (uint32_t i = 0; i < loaded; ++i) {
                 if (destinations[i] >= 0) DataCopyPad(hbm_[destinations[i]], raw[i * ALIGNED_KV_ROW_BYTES], copy);
             }
-            // Dequantization may overwrite the raw BF16 RoPE for an FP16 query.
-            constexpr event_t done = static_cast<event_t>(6);
-            SetFlag<HardEvent::MTE3_V>(done);
-            WaitFlag<HardEvent::MTE3_V>(done);
+            // BF16 dequantization and Hot writeback only read the raw slot.
+            // The outer MTE3_MTE2 event guards slot reuse. Only FP16 queries
+            // overwrite RoPE in-place and need the vector pipe to wait here.
+            if constexpr (convertRope) {
+                constexpr event_t done = static_cast<event_t>(6);
+                SetFlag<HardEvent::MTE3_V>(done);
+                WaitFlag<HardEvent::MTE3_V>(done);
+            }
         }
         return loaded;
     }

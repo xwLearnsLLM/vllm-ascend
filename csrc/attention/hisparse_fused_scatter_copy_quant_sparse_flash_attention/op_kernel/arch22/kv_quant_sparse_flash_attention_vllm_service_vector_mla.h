@@ -1193,8 +1193,8 @@ __aicore__ inline void QSFAVectorService<QSFAT>::MergeKvOptimized(const RunInfo&
         const uint32_t rows = Min<int64_t>(rawSlotRows_, qsfaS2GmLimit - pos);
         const uint32_t slot = RawKvSlot(qsfaMergeMte3Idx);
         WaitFlag<HardEvent::MTE3_MTE2>(slot);
-        qsfaMte2Size += gather.template LoadRows<DEFAULT_KV_SLOT_ROWS>(kvMergUb_[slot * mte2SlotElems_], topkGm_,
-            topkGmBaseOffset, sourceTile + pos, rows);
+        qsfaMte2Size += gather.template LoadRows<DEFAULT_KV_SLOT_ROWS, IsSameType<K_ROPE_T, half>::value>(
+            kvMergUb_[slot * mte2SlotElems_], topkGm_, topkGmBaseOffset, sourceTile + pos, rows);
         CopyOutMrgeResultOptimized(qsfaMte2Size, qsfaMte3Size, qsfaS2GmStartOffset, qsfaMergeMte3Idx,
                                    kvVecRunInfo);
         qsfaMte3Size = qsfaMte2Size;
