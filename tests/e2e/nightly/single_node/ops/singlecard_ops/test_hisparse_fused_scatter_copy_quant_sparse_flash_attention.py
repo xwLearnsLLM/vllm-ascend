@@ -154,6 +154,7 @@ def make_case(
     cache=4096,
     union=100,
     per_query=None,
+    captured=None,
     page=128,
     null_value=0,
     first_fill=None,
@@ -175,7 +176,9 @@ def make_case(
     if source_len % page or cache % page or cache < TOPK or cache > COPY:
         raise ValueError("source/cache must be page aligned; 2048<=C<=32768")
     unions = [union] * batch if isinstance(union, int) else list(union)
-    if len(unions) != batch or any(u < 0 or u > cache or (per_query is None and u > TOPK) for u in unions):
+    if len(unions) != batch or any(
+        u < 0 or u > cache or (per_query is None and captured is None and u > TOPK) for u in unions
+    ):
         raise ValueError("union must fit the Hot cache and be <= 2048 for fully shared misses")
     if per_query is not None:
         for count in unions:
@@ -238,7 +241,12 @@ def make_case(
             resident_len + cache + torch.randperm(source_len - resident_len - cache - max(routes), generator=g)[:union]
         )
         miss_slots = torch.randperm(cache, generator=g)[:union]
-        if per_query is not None:
+        if captured is not None:
+            miss_ids, selected = captured[b]
+            eligible = torch.ones(source_len, dtype=torch.bool)
+            eligible[miss_ids] = False
+            cached = eligible.nonzero().flatten()[:cache]
+        elif per_query is not None:
             selected = partition_miss_slots(union, per_query, g)
         else:
             selected = [torch.randperm(union, generator=g) for _ in range(r)]
