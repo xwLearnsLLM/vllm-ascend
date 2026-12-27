@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
 import torch
+from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import logger
 from vllm.model_executor.models.utils import extract_layer_index
 
@@ -98,7 +99,7 @@ class AicpuPlanStream:
     def _events(self) -> list[tuple[Any, Any]]:
         return [(torch.npu.Event(), torch.npu.Event()) for _ in self.groups]
 
-    def _submit(self) -> None:
+    def _submit(self, *, at_entry: bool = False) -> None:
         assert self._ctx is not None
         layers = self.groups[self._group]
         name = layers[0]
@@ -127,9 +128,11 @@ class AicpuPlanStream:
                 or (not self.is_draft and not compatible_group_inputs(handle, cache, item, meta))
             ):
                 raise RuntimeError(f"Incompatible HiSparse AICPU group member at {member}")
-        # The draft has a single leader. Its own input preparation has already
-        # run on the current stream, so the fork must stay inside this graph.
-        if self.is_draft and (cache.dummy_batch or cache.runtime._swap_step != 0 or ops.mtp is None):
+        # At graph entry these two flags still describe the preceding pass.
+        # layer() validates both after the leader resets them.
+        if self.is_draft and (
+            ops.mtp is None or (not at_entry and (cache.dummy_batch or cache.runtime._swap_step != 0))
+        ):
             raise RuntimeError(f"HiSparse AICPU requires the first bound MTP pass at {name}")
         inputs_ready, ready = self._current_events[self._group]
         inputs_ready.record(torch.npu.current_stream())
@@ -138,6 +141,40 @@ class AicpuPlanStream:
             self.stream.wait_event(inputs_ready)
             self._plan = ops.plan_for_batch(cache, cache, meta, layer_name=name, pipeline=self)
             ready.record(self.stream)
+
+    def _begin(self, ctx: ForwardContext, *, at_entry: bool = False) -> None:
+        self._ctx = ctx
+        if torch.npu.is_current_stream_capturing():
+            # Retain independent event handles for each captured bucket.
+            self._current_events = self._events()
+            self._capture_events.append(self._current_events)
+        else:
+            self._current_events = self._eager_events
+        self._submit(at_entry=at_entry)
+
+    def prime(self, ctx: ForwardContext) -> None:
+        """Start the first A3 V2 plan inside the target or first draft graph."""
+        name = self.groups[0][0]
+        impl = self.target[name]
+        group = impl.hisparse_cache.runtime.cache_ops.fused.qlih_fe
+        if getattr(group, "demand", False) is not True or group.worker.index_dtype != torch.int8:
+            return
+        if ctx.cudagraph_runtime_mode != CUDAGraphMode.FULL or ctx.ubatch_slices or impl.skip_topk:
+            return
+        metadata = ctx.attn_metadata
+        meta = metadata.get(name) if isinstance(metadata, dict) else None
+        if (
+            meta is None
+            or meta.num_prefills
+            or not meta.num_decode_tokens
+            or meta.num_decode_tokens != meta.num_actual_tokens
+            or meta.pcp_partitioned
+            or meta.pcp_has_global_prefill
+        ):
+            return
+        if self.active:
+            raise RuntimeError("HiSparse plan already active at model entry")
+        self._begin(ctx, at_entry=True)
 
     @contextmanager
     def layer(
@@ -152,14 +189,7 @@ class AicpuPlanStream:
             if self._ctx is None:
                 if name != self.groups[0][0]:
                     raise RuntimeError(f"HiSparse AICPU forward started out of order at {name}")
-                self._ctx = ctx
-                if torch.npu.is_current_stream_capturing():
-                    # Keep separate graph-local event handles across captures.
-                    self._current_events = self._events()
-                    self._capture_events.append(self._current_events)
-                else:
-                    self._current_events = self._eager_events
-                self._submit()
+                self._begin(ctx)
             group, layer = self._group, self._layer
             names = self.groups[group]
             plan = self._plan

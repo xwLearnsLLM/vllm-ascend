@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
+from vllm.config.compilation import CUDAGraphMode
 
 from tests.ut.hisparse.test_fused_ops_plan import (
     _draft_copy,
@@ -255,6 +256,13 @@ class TestPlanPipeline(unittest.TestCase):
             ops._native.hisparse_find_evict_v1 = Mock(side_effect=AssertionError("old FE"))
         worker = bind_qlih_fe(self.layers, reserve=317, score_routes=14, null_page=-1)
         self.pipe = AicpuPlanPipeline(dict(reversed(self.layers.items())), set())
+        self.ctx.ubatch_slices = None
+        self.ctx.cudagraph_runtime_mode = CUDAGraphMode.PIECEWISE
+        self.pipe.prime(self.ctx)
+        self.assertFalse(plans)
+        self.ctx.cudagraph_runtime_mode = CUDAGraphMode.FULL
+        self.pipe.prime(self.ctx)
+        self.assertEqual(len(plans), int(dtype == torch.int8))
         for name, layer in self.layers.items():
             impl = layer.impl
             cache = impl.hisparse_cache
@@ -263,6 +271,7 @@ class TestPlanPipeline(unittest.TestCase):
                 if not impl.skip_topk:
                     heads = 8 if not hits else 64
                     self._select_qlih(ops, cache, plan, dtype, heads)
+                self.assertEqual(len(plans), len(hits))
                 self.assertEqual(plan.copy_is_first_fill.tolist(), [0])
                 ops.copy_sfa(plan, cache, torch.zeros(4, 8, 512), torch.zeros(4, 8, 64), 0.125)
         self.pipe.finish(failed=False)
@@ -432,6 +441,36 @@ class TestPlanPipeline(unittest.TestCase):
         self.assertIsNone(worker.pending)
         self.assertEqual(self.log, ["fork", ("prepare", [256]), "join", "fork", "join"])
         self.assertEqual(self.leaders[0]._last_offload_pages.tolist(), [-1] * 9)
+
+    def test_a3_draft_prime_waits_for_the_leader_to_reset_previous_pass_flags(self):
+        self.qlih_profile.return_value = get_hardware_profile(AscendDeviceType.A3)
+        last = torch.tensor([1, 6], dtype=torch.int32)
+        ops, cache = _draft_ops(last)
+        cache.runtime.cache_ops.fused = ops
+        cache.runtime.kv_dtype = torch.int8
+        cache.runtime.index_group = SimpleNamespace(
+            device_global_indices=torch.full((8, 16 * 128), -1, dtype=torch.int32)
+        )
+        for op in ("hisparse_prepare_plan", "hisparse_fused_quant_lightning_indexer_hit", "hisparse_find_evict"):
+            setattr(ops._native, op, Mock())
+        name = "model.layers.78.self_attn.attn"
+        impl = SimpleNamespace(hisparse_cache=cache, index_group_index=0, skip_topk=False, _mtp_last_token_indices=last)
+        self.layers[name] = SimpleNamespace(impl=impl)
+        bind_qlih_fe({name: self.layers[name]}, reserve=317)
+        draft = AicpuPlanPipeline(self.layers, {name}).draft
+        self.assertIsNotNone(draft)
+        meta = _make_metadata([4, 4], [256, 512])
+        ctx = SimpleNamespace(attn_metadata={name: meta}, cudagraph_runtime_mode=CUDAGraphMode.FULL, ubatch_slices=None)
+        cache.runtime._swap_step = 2
+        draft.prime(ctx)
+        self.assertTrue(draft.active)
+        cache.runtime._swap_step = 0
+        with draft.layer(ctx, name, cache, meta) as plan:
+            self.assertEqual(plan.shared_rows.start, 0)
+            draft.wait_for_lim(plan)
+            draft.after_copy(plan, cache)
+        self.assertFalse(draft.active)
+        ops._native.hisparse_prepare_plan.assert_called_once()
 
     def test_draft_forks_once_per_graph_and_reuses_step_zero_tables(self):
         last = torch.tensor([1, 6], dtype=torch.int32)
