@@ -25,6 +25,9 @@ __aicore__ inline void MergeSortedRows(const Merge &plan, LocalTensor<int32_t> &
         params.elementLengths[r] = (r + 1 < kRoutes ? starts[r + 1] : padded) - base;
         if (plan.lengths[r]) Sub(ub[base], bias, ub[2 * kUnion + base], plan.lengths[r]);
     }
+    // ArithProgression below seeds the first eight offsets with scalar
+    // stores over the raw prefix. Finish reading those IDs before reuse.
+    SetWaitFlag<HardEvent::V_S>(HardEvent::V_S);
     PipeBarrier<PIPE_V>();
     Sort32(tmp, pairs, payload.ReinterpretCast<uint32_t>(), padded / 32);
     PipeBarrier<PIPE_V>();
