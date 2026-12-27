@@ -6,10 +6,43 @@ namespace qlih22 {
 using namespace AscendC;
 using LIMtpC8ServiceVec::SetWaitFlag;
 
+// Each prefix is already sorted. Pack its keys and aligned rank offsets
+// with Sort32, then merge the four unequal lists in a single instruction.
+__aicore__ inline void MergeSortedRows(const Merge &plan, LocalTensor<int32_t> &ub,
+    const int *starts, int padded, int keyBase)
+{
+    auto pairs = ub.ReinterpretCast<float>();
+    auto tmp = ub[kUnion].ReinterpretCast<float>();
+    auto payload = ub[padded];
+    auto bias = ub[kUnion];
+    Duplicate(ub, 0, padded);
+    Duplicate(bias, keyBase, padded);
+    ArithProgression<int32_t>(payload, 0, 1, padded);
+    PipeBarrier<PIPE_V>();
+    MrgSort4Info params;
+    for (int r = 0; r < kRoutes; ++r) {
+        const int base = starts[r];
+        params.elementLengths[r] = (r + 1 < kRoutes ? starts[r + 1] : padded) - base;
+        if (plan.lengths[r]) Sub(ub[base], bias, ub[2 * kUnion + base], plan.lengths[r]);
+    }
+    PipeBarrier<PIPE_V>();
+    Sort32(tmp, pairs, payload.ReinterpretCast<uint32_t>(), padded / 32);
+    PipeBarrier<PIPE_V>();
+    MrgSortSrcList<float> list;
+    list.src1 = tmp;
+    list.src2 = tmp[2 * starts[1]];
+    list.src3 = tmp[2 * starts[2]];
+    list.src4 = tmp[2 * starts[3]];
+    params.validBit = 0b1111;
+    params.ifExhaustedSuspension = false;
+    params.repeatTimes = 1;
+    MrgSort<float>(pairs, list, params);
+}
+
 // Like LIM, a small wide steady union fits both SortAll buffers and
 // the occurrence-to-slot map in UB. Larger totals retain MergeWide.
 template<bool Packed = false>
-__aicore__ inline int CompactSteady(Merge &plan, LocalTensor<int32_t> &ub, int total, int a, int *starts)
+__aicore__ inline int CompactSteady(Merge &plan, LocalTensor<int32_t> &ub, int total, int a, int *starts, int mergeLength = 0)
 {
     static_assert(2 * qlih::COMPACT_MISSES <= kUnion);
     static_assert(qlih::COMPACT_MISSES + 7 * kWideRoutes <= kUnion);
@@ -18,7 +51,9 @@ __aicore__ inline int CompactSteady(Merge &plan, LocalTensor<int32_t> &ub, int t
     // Compact in ascending route order. The write cursor cannot pass
     // the current read position. Positive fp32 keys sort IDs ascending.
     constexpr int keyBase = 0x40000000;  // bits of 2.0f
-    if constexpr (Packed) {
+    if (mergeLength) {
+        MergeSortedRows(plan, ub, starts, mergeLength, keyBase);
+    } else if constexpr (Packed) {
         // Encode only the aligned row region. Never interpret DMA fill as
         // an ID: explicitly clear each gap in the final Sort32 key array.
         const int last = plan.routes - 1;
@@ -103,9 +138,11 @@ __aicore__ inline int CompactSteady(Merge &plan, LocalTensor<int32_t> &ub, int t
         }
     }
     auto pairs = ub.ReinterpretCast<float>();
-    auto tmp = ub[kUnion].ReinterpretCast<float>();
-    SetWaitFlag<HardEvent::S_V>(HardEvent::S_V);
-    LIMtpC8ServiceVec::SortAll(pairs, tmp, bucket);
+    if (!mergeLength) {
+        auto tmp = ub[kUnion].ReinterpretCast<float>();
+        SetWaitFlag<HardEvent::S_V>(HardEvent::S_V);
+        LIMtpC8ServiceVec::SortAll(pairs, tmp, bucket);
+    }
     // Mark run heads like CompactWide. The sorted keys are positive,
     // normal float bit patterns, so adjacent equality is exact.
     // Reuse ids/dest until the scalar scatter starts. The head mask

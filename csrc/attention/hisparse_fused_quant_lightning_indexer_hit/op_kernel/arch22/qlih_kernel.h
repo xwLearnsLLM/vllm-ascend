@@ -522,13 +522,18 @@ struct Selector {
             sum += len;
             if (usePackedRows) {
                 starts[r] = padded;
-                padded += (len + kWordAlign - 1) & -kWordAlign;
+                // Sort32 packs a nonempty multiple of 32 pairs per input list.
+                if (q == qlih22::kRoutes) {
+                    padded += len ? (len + 31) & ~31 : 32;
+                } else {
+                    padded += (len + kWordAlign - 1) & -kWordAlign;
+                }
             } else {
                 Read(ub[r * kTop], src[(begin + r) * kTop], len);
             }
         }
         if (!sum) return 0;
-        const bool compact = usePackedRows && sum <= qlih::COMPACT_MISSES;
+        const bool compact = usePackedRows && (q == qlih22::kRoutes ? padded : sum) <= qlih::COMPACT_MISSES;
         if (usePackedRows && !compact) {
             if (wide) {
                 const int count = AllocatePartitions(plan, b, begin, free, sum);
@@ -545,7 +550,9 @@ struct Selector {
             for (int r = 0; r < q; ++r)
                 Read(ub[2 * kUnion + starts[r]], src[(begin + r) * kTop], plan.lengths[r]);
             SetWaitFlag<HardEvent::MTE2_V>(HardEvent::MTE2_V);
-            n = qlih22::CompactSteady<true>(plan, ub, sum, meta.GetValue(b * contract::META_WIDTH + contract::SEQ_LENGTH), starts);
+            n = qlih22::CompactSteady<true>(plan, ub, sum,
+                meta.GetValue(b * contract::META_WIDTH + contract::SEQ_LENGTH), starts,
+                q == qlih22::kRoutes ? padded : 0);
             if (n < 0) return -1;
             SetWaitFlag<HardEvent::V_MTE2>(HardEvent::V_MTE2);
             Read(ub[3 * kUnion], empty[uint64_t(b) * depth], free < n ? free : n);
