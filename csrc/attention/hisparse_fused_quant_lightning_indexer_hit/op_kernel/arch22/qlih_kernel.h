@@ -249,10 +249,11 @@ struct Selector {
         int word = 0;
         uint32_t available = 0;
 
-        __aicore__ inline int Take(const qlih22::Merge &plan)
+        __aicore__ inline int Take(const qlih22::Merge &plan, int limit = kPlan)
         {
+            const int capacity = plan.capacity < limit ? plan.capacity : limit;
             while (!available) {
-                const int remaining = plan.capacity - word * 32;
+                const int remaining = capacity - word * 32;
                 if (remaining <= 0) return -1;
                 available = ~plan.used[word++];
                 if (remaining < 32) available &= (1U << remaining) - 1U;
@@ -278,7 +279,7 @@ struct Selector {
         }
         FreeSlots cursor;
         while (used < n) {
-            const int slot = cursor.Take(plan);
+            const int slot = cursor.Take(plan, Dense ? kUnion : kPlan);
             if (slot < 0) return false;
             plan.dest[used++] = slot;
         }
@@ -557,7 +558,12 @@ struct Selector {
             n = plan.MergePrefixes(meta.GetValue(b * contract::META_WIDTH + contract::SEQ_LENGTH));
         }
         if (n < 0 || n > capacity) return -1;
-        if (n > free && !(wide ? Spill<false>(plan, begin, free, n) : Spill<true>(plan, begin, free, n))) return -1;
+        // Compact wide rows can reuse the same scratch. If all early
+        // candidates are taken, repeat over the full bitmap. Only writes
+        // beyond the reserved prefix are provisional until Spill succeeds.
+        if (n > free && !Spill<true>(plan, begin, free, n)) {
+            if (!wide || !Spill<false>(plan, begin, free, n)) return -1;
+        }
         SetWaitFlag<HardEvent::S_MTE3>(HardEvent::S_MTE3);
         SetWaitFlag<HardEvent::MTE2_MTE3>(HardEvent::MTE2_MTE3);
         Write(copySrc[uint64_t(b) * kPlan], ub[2 * kUnion], n);
