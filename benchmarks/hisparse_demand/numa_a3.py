@@ -93,10 +93,11 @@ def worker(rank, barrier, assignment, output):
             graph.replay()
             assert torch.equal(hot.cpu().view_as(host), host.index_select(0, order))
 
-        def sample(n):
+        def sample(n, *, concurrent=True):
             graph = graphs[n][0]
             torch.npu.synchronize()
-            barrier.wait()
+            if concurrent:
+                barrier.wait()
             for _ in range(5):
                 graph.replay()
             for start, end in events:
@@ -108,11 +109,16 @@ def worker(rank, barrier, assignment, output):
             assert min(times) > 0
             return times
 
+        # Contention can obscure locality. Measure each link in isolation
+        # before applying the balanced assignment under full concurrency.
         matrix = [[] for _ in range(NODES)]
-        for turn in range(3):
-            for offset in range(NODES):
-                n = (rank + offset * 3 + turn * 5) % NODES
-                matrix[n].append(median(sample(n)))
+        for die in range(DIES):
+            barrier.wait()
+            if rank == die:
+                for turn in range(3):
+                    for offset in range(NODES):
+                        n = (rank + offset * 3 + turn * 5) % NODES
+                        matrix[n].append(median(sample(n, concurrent=False)))
         (output / f"matrix{rank}.json").write_text(json.dumps(matrix))
         barrier.wait()
         if rank == 0:
