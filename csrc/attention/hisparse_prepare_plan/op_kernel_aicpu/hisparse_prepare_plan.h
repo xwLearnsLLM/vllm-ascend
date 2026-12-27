@@ -120,6 +120,21 @@ inline bool SamePages(const Batch &b, const Demand &d, int pages, int length,
     return true;
 }
 
+// Once roughly a quarter of the tags change, two scattered edits per
+// replacement cost more than a fresh map. Sample short contiguous spans;
+// this choice affects only cost, both paths derive the same ordered slots.
+inline bool SparseChanges(const int32_t *tags, const int32_t *previous, int capacity)
+{
+    constexpr int spans = 8, span = 32;
+    if (capacity < spans * span) return true;
+    int changes = 0;
+    for (int i = 0; i < spans; ++i) {
+        const int start = i * capacity / spans;
+        for (int j = start; j < start + span; ++j) changes += tags[j] != previous[j];
+    }
+    return changes < spans * span / 4;
+}
+
 // Compare physical tags before decoding them: the page map has already been
 // checked. Keep the ordered free list at the front and changed live slots at
 // the back. Each slot contributes to at most one list. Erase before installing
@@ -244,7 +259,8 @@ inline bool PrepareRow(const Batch &b, const Demand &d, int64_t i)
     if (meta[1]) std::fill_n(tags, d.depth, -1);
     auto *history = d.History(b, row) + b.hot.width;
     const int previousLength = d.cached ? meta[2] : 0;
-    if (previousLength > 0 && SamePages(b, d, pages, length, resident, source, inverse)) {
+    if (previousLength > 0 && SparseChanges(tags, history + 1, capacity) &&
+        SamePages(b, d, pages, length, resident, source, inverse)) {
         FillSlots(slot + previousLength, length - previousLength, kResident);
         int n = 0;
         if (!UpdateSlots(capacity, b.block, length, d.hostPages, inverse, tags, history + 1, slot, empty, n))
