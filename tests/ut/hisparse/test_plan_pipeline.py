@@ -80,7 +80,10 @@ class TestPreparePlan(unittest.TestCase):
         include = source.parents[3] / "csrc/attention"
         with tempfile.TemporaryDirectory() as tmp:
             executable = Path(tmp) / "qlih_cpu"
-            subprocess.run([compiler, "-std=c++17", "-I", include, source, "-o", executable], check=True)
+            subprocess.run(
+                [compiler, "-std=c++17", "-DVLLM_HISPARSE_PREPARE_A3", "-I", include, source, "-o", executable],
+                check=True,
+            )
             subprocess.run([executable], check=True)
 
     def test_device_algorithm_matches_torch_through_turnover(self):
@@ -251,6 +254,7 @@ class TestPlanPipeline(unittest.TestCase):
             ops._native.hisparse_fused_quant_lightning_indexer_hit_v1 = Mock(side_effect=AssertionError("old QLIH"))
             ops._native.hisparse_find_evict_v1 = Mock(side_effect=AssertionError("old FE"))
         worker = bind_qlih_fe(self.layers, reserve=317, score_routes=14, null_page=-1)
+        self.pipe = AicpuPlanPipeline(dict(reversed(self.layers.items())), set())
         for name, layer in self.layers.items():
             impl = layer.impl
             cache = impl.hisparse_cache
@@ -279,7 +283,10 @@ class TestPlanPipeline(unittest.TestCase):
             self.assertEqual(fe[-1], 128)
         self.assertEqual([fe[-2] for fe in commits], [4, 1])
         self.assertEqual([hit[2].shape[1] for hit in hits], [8, 64])
-        self.assertEqual(hits[0][9].data_ptr(), hits[1][9].data_ptr())
+        self.assertEqual(hits[0][9].data_ptr() == hits[1][9].data_ptr(), dtype != torch.int8)
+        for plan in plans:
+            extra = 1 + plan[13].shape[1] if dtype == torch.int8 else 0
+            self.assertEqual(plan[7].shape[1], plan[6].shape[1] + extra)
         self.assertEqual(hits[0][12].data_ptr(), hits[1][12].data_ptr())
         self.assertNotEqual(commits[0][7].data_ptr(), commits[1][7].data_ptr())
         self.assertNotEqual(commits[0][8].data_ptr(), commits[1][8].data_ptr())

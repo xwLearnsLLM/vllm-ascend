@@ -15,13 +15,16 @@ A higher target leaves less space for cached hits.
 
 | Operator | Reads | Produces |
 | --- | --- | --- |
-| `HisparsePreparePlan` on AICPU | Core block tables, state rows, physical host tags and page history | Copy-SFA tables, active query ends, a temporary token-to-slot map, empty slot IDs and row metadata |
-| `HisparseFusedQuantLightningIndexerHit` on AI Core | INT8 or FP8 indexer inputs, active rows, temporary map, empty IDs and row metadata | Per-route TopK IDs, destination slots and Miss counts, a per-request unique copy plan and score keys |
+| `HisparsePreparePlan` on AICPU | Core block tables, state rows, physical host tags and page history | Copy-SFA tables, active query ends, a token-to-slot map, empty slot IDs and row metadata |
+| `HisparseFusedQuantLightningIndexerHit` on AI Core | INT8 or FP8 indexer inputs, active rows, slot map, empty IDs and row metadata | Per-route TopK IDs, destination slots and Miss counts, a per-request unique copy plan and score keys |
 | `HisparseFindEvict` on AICPU | Copy plan, scores, page translation and current physical tags | Updated physical tags for the next visit to this group |
 
 - The native `device_global_indices` holds one physical host row per hot slot. Invalid entries are `-1`.
-  Preparation enumerates free IDs each time. No free list or per-token inverse survives a step.
-- The temporary int16 map uses `-2` for a Miss, `-1` for resident and nonnegative values for hot slots.
+  Preparation enumerates free IDs each time.
+  On A3, the first three target groups and the MTP selector keep private slot maps and snapshots of the last prepared tags.
+  Prepare checks the batch position and page mapping before applying changes. It rebuilds an affected row on layout changes.
+  The remaining groups and A5 use shared scratch and rebuild every row.
+- The int16 map uses `-2` for a Miss, `-1` for resident and nonnegative values for hot slots.
   One six-column int32 row stores the state row, hot capacity, empty count, query count, sequence length and offloaded token count.
 - LIH looks up the final 2048 IDs per query, sorts the Miss prefix by token ID and merges it across queries.
   The union consumes the empty IDs in order. Only overflow builds a temporary bitmap to exclude all current hits and already assigned slots.

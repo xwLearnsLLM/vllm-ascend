@@ -48,10 +48,10 @@ static void TestArch22Merge() {
 
 // Two requests in reverse state order, plus graph padding. Host block IDs
 // differ from logical pages. The second request fits in hot in its entirety.
-static void TestDemandSlots() {
+static void TestDemandSlots([[maybe_unused]] bool cached = false) {
   constexpr int rows = 3, pages = 18, pitch = 128 * pages, depth = 128, host = 64;
   int starts[] = {0, 4, 5, 5}, ids[] = {0, 0, 0, 0, 1}, lengths[] = {pitch, pitch, 0}, states[] = {1, 0, -1};
-  int hot[] = {8, 9, 0}, previousHot[4]{}, previousPages[4] = {-1, -1, -1, -1}, previousSeq[4]{};
+  int hot[] = {8, 9, 0}, previousHot[4 * (depth + 2)]{}, previousPages[4] = {-1, -1, -1, -1}, previousSeq[4]{};
   int source[rows * pages]{}, resident[rows * pages]{}, tables[3 * rows * pages]{}, valid = 0, ends[rows]{};
   std::fill_n(resident, rows * pages, 1);
   for (int j = 0; j < pages; ++j) {
@@ -80,6 +80,9 @@ static void TestDemandSlots() {
                           &valid,
                           ends};
   hisparse_slots::Demand d{depth, pitch, host, tags, inverse, slots, empty, meta};
+#ifdef VLLM_HISPARSE_PREPARE_A3
+  d.cached = cached;
+#endif
   auto prepare = [&]() {
     assert(hisparse_slots::Prepare(b, d));
     for (int i = 0; i < rows; ++i) assert(hisparse_slots::PrepareRow(b, d, i));
@@ -129,6 +132,29 @@ static void TestDemandSlots() {
   assert(hisparse::demand::Commit(fe, 0));
   prepare();
   assert(slots[129] == 1 && meta[2] == 2);
+  // Swap two tokens, invalidate another through the native Host tags, then
+  // move it to a lower slot. The old projection must never leak a false hit.
+  std::swap(tags[depth], tags[depth + 1]);
+  tags[depth + 4] = -1;
+  prepare();
+  assert(slots[129] == 0 && slots[0] == 1 && slots[4] == -2);
+  assert(meta[2] == 3 && empty[0] == 2 && empty[1] == 3 && empty[2] == 4);
+  tags[depth + 2] = tags[depth + 5];
+  tags[depth + 5] = -1;
+  prepare();
+  assert(slots[5] == 2 && slots[4] == -2);
+  std::swap(source[0], source[1]);  // Same number of offloaded pages, different map.
+  prepare();
+  assert(slots[1] == 0 && slots[128] == 1 && slots[133] == 2 && slots[5] == -2);
+  std::swap(source[0], source[1]);
+  prepare();
+  lengths[0] -= 3;
+  prepare();
+  assert(meta[2] == depth);
+  slots[pitch - 1] = -9;
+  lengths[0] += 3;
+  prepare();
+  assert(slots[pitch - 1] == -1);
   hot[0]++;
   prepare();
   assert(meta[2] == depth && meta[8] == 0);
@@ -296,6 +322,9 @@ static void TestDemandGeometry() {
 int main() {
   TestDemandGeometry();
   TestDemandSlots();
+#ifdef VLLM_HISPARSE_PREPARE_A3
+  TestDemandSlots(true);
+#endif
   TestMixedEviction();
   TestSampledEviction();
   TestArch22Merge();

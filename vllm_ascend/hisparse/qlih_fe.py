@@ -100,6 +100,8 @@ class QlihFeGroup:
         self.worker = worker
         self.demand = tags is not None
         self.tags = tags
+        self.slot_history: torch.Tensor | None = None
+        self.private_slots: torch.Tensor | None = None
         self.reserve = reserve
         self.group_size = group_size
         self.kv_block_size = kv_block_size
@@ -123,14 +125,34 @@ class QlihFeGroup:
         self.eager_events = (torch.npu.Event(), torch.npu.Event())
         self.capture_events: list[tuple[Any, Any]] = []
 
+    def reserve_projection(self, pages: int, hot_pages: int) -> None:
+        """Keep a disposable A3 projection at fixed addresses across graph buckets."""
+        if not self.demand or self.worker.index_dtype != torch.int8:
+            return
+        assert self.tags is not None
+        rows, depth = self.tags.shape
+        pitch = (pages * self.kv_block_size + 127) // 128 * 128
+        self.private_slots = torch.empty((rows, pitch), dtype=torch.int16, device=self.worker.device)
+        # Each state row holds hot pages, the last batch index and a snapshot of the physical tags.
+        self.slot_history = torch.full(
+            (rows + 1, hot_pages + 1 + depth), -1, dtype=torch.int32, device=self.worker.device
+        )
+
     def plan_buffers(self, batch: int, width: int) -> tuple[torch.Tensor, ...]:
         # Plan runs one group ahead, after the prior selector consumed slots.
         # FE still owns its group's inverse and empty list, never the shared slots.
         width = (width + 127) // 128 * 128
-        buffers = self.worker.slot_buffers
-        if width not in buffers:
-            buffers[width] = torch.empty((self.worker.max_reqs, width), device=self.worker.device, dtype=torch.int16)
-        self.slots = buffers[width][:batch]
+        if self.private_slots is not None:
+            if self.private_slots.shape[1] != width:
+                raise RuntimeError("HiSparse projection width changed after binding")
+            self.slots = self.private_slots[:batch]
+        else:
+            buffers = self.worker.slot_buffers
+            if width not in buffers:
+                buffers[width] = torch.empty(
+                    (self.worker.max_reqs, width), device=self.worker.device, dtype=torch.int16
+                )
+            self.slots = buffers[width][:batch]
         assert self.tags is not None
         return self.tags, self.inverse[:batch], self.slots, self.empty[:batch], self.meta[:batch]
 

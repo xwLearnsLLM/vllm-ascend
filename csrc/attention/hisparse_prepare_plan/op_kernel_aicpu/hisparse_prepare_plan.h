@@ -60,7 +60,8 @@ inline bool CopyRow(int32_t *dst, int64_t width, const Table &input, int64_t row
 }
 
 // The native tags are Host physical rows, never logical token IDs.
-// Only tags survive between steps. All scratch below is in current batch order.
+// Tags are authoritative. A3 can retain a disposable projection in batch order
+// for a few groups. Other groups share slots, so always rebuild those rows.
 struct Demand {
     int depth;
     int pitch;
@@ -70,6 +71,17 @@ struct Demand {
     int16_t *slots;
     int32_t *empty;
     int32_t *meta;  // [state row, capacity, empty count, Q, length, offloaded tokens]
+#ifdef VLLM_HISPARSE_PREPARE_A3
+    bool cached = false;
+#else
+    static constexpr bool cached = false;
+#endif
+
+    // Cached history row: hot page IDs, previous batch index, previous Host tags.
+    int32_t *History(const Batch &b, int row) const
+    {
+        return b.lastHot + row * (b.hot.width + (cached ? depth + 1 : 0));
+    }
 };
 
 constexpr int16_t kResident = -1;
@@ -91,6 +103,59 @@ inline void FillSlots(int16_t *slots, int count, int16_t value)
     }
 #endif
     std::fill_n(slots, count, value);
+}
+
+// Reuse only when the offloaded page count and every physical-to-logical
+// page pair still match. A new resident tail needs no inverse entries.
+inline bool SamePages(const Batch &b, const Demand &d, int pages, int length,
+                      const int32_t *resident, const int32_t *source, const int32_t *inverse)
+{
+    if (pages > b.resident.width) return false;
+    for (int p = 0; p < pages; ++p) {
+        if (resident[p] != b.nullPage) continue;
+        const int id = source[p];
+        if (id <= 0 || id >= d.hostPages || inverse[id] != p * b.block ||
+            (p + 1) * b.block > length) return false;
+    }
+    return true;
+}
+
+// Compare physical tags before decoding them: the page map has already been
+// checked. Keep the ordered free list at the front and changed live slots at
+// the back. Each slot contributes to at most one list. Erase before installing
+// so swaps and a token moving to a lower slot cannot destroy its new mapping.
+inline bool UpdateSlots(int capacity, int block, int length, int hostPages, const int32_t *inverse, int32_t *tags,
+                        int32_t *previous, int16_t *slot, int32_t *empty, int &n)
+{
+    const unsigned shift = __builtin_ctz(static_cast<unsigned>(block));
+    const int mask = block - 1;
+    int tail = capacity;
+    for (int s = 0; s < capacity; ++s) {
+        int tag = tags[s];
+        const int old = previous[s];
+        if (tag != old) {
+            if (old >= 0) {
+                const int page = old >> shift;
+                if (page >= hostPages || inverse[page] < 0 || inverse[page] > length - block) return false;
+                slot[inverse[page] + (old & mask)] = kMiss;
+            }
+            if (tag >= 0 && (tag >> shift) < hostPages && inverse[tag >> shift] >= 0) {
+                if (inverse[tag >> shift] > length - block) return false;
+                empty[--tail] = s;
+            } else {
+                tag = tags[s] = -1;
+            }
+            previous[s] = tag;
+        }
+        if (tag < 0) empty[n++] = s;
+    }
+    for (int k = tail; k < capacity; ++k) {
+        const int s = empty[k], tag = tags[s];
+        auto &entry = slot[inverse[tag >> shift] + (tag & mask)];
+        if (entry != kMiss) return false;
+        entry = static_cast<int16_t>(s);
+    }
+    return true;
 }
 
 // Each active state row has exactly one writer. Skip padded rows even when
@@ -121,6 +186,19 @@ inline bool PrepareRow(const Batch &b, const Demand &d, int64_t i)
     const int capacity = blocks * b.block;
     if (capacity > d.depth || blocks > int64_t(kMaxSlots / b.block)) return false;
     if (meta[1]) std::fill_n(tags, d.depth, -1);
+    auto *history = d.History(b, row) + b.hot.width;
+    const int previousLength = d.cached ? meta[2] : 0;
+    if (previousLength > 0 && SamePages(b, d, pages, length, resident, source, inverse)) {
+        FillSlots(slot + previousLength, length - previousLength, kResident);
+        int n = 0;
+        if (!UpdateSlots(capacity, b.block, length, d.hostPages, inverse, tags, history + 1, slot, empty, n))
+            return false;
+        history[0] = static_cast<int>(i);
+        meta[1] = capacity;
+        meta[2] = n;
+        meta[5] = b.lastPages[row] * b.block;
+        return true;
+    }
     int offloaded = 0;
     if (capacity) {
         std::fill_n(inverse, d.hostPages, -1);
@@ -151,6 +229,10 @@ inline bool PrepareRow(const Batch &b, const Demand &d, int64_t i)
             if (entry != kMiss) return false;
             entry = static_cast<int16_t>(s);
         }
+    }
+    if (d.cached) {
+        std::copy_n(tags, capacity, history + 1);
+        history[0] = static_cast<int>(i);
     }
     meta[1] = capacity;
     meta[2] = n;
@@ -203,11 +285,18 @@ inline bool Prepare(const Batch &b, const Demand &d)
         }
 
         const bool reset = bound && (b.lastPages[row] < 0 ||
-            !std::equal(hot, hot + budget, b.lastHot + row * b.hot.width) || b.lastSeq[row] > b.lengths[i] ||
+            !std::equal(hot, hot + budget, d.History(b, row)) || b.lastSeq[row] > b.lengths[i] ||
             b.lastPages[row] > misses);
         auto *meta = d.meta + i * 6;
         meta[0] = bound ? row : -1;
         meta[1] = reset;  // Scratch until the row worker publishes capacity.
+        if (d.cached && bound) {
+            auto &previousBatch = d.History(b, row)[b.hot.width];
+            // Slots and inverse use batch order. Rebuild on reordering, but
+            // preserve native tags unless the original reset policy fires.
+            meta[2] = !reset && previousBatch == i && b.lastPages[row] == misses ? b.lastSeq[row] : 0;
+            previousBatch = -1;
+        }
         meta[3] = bound ? b.starts[i + 1] - begin : 0;
         meta[4] = bound ? b.lengths[i] : 0;
         if (!bound) meta[2] = meta[5] = 0;
@@ -225,7 +314,7 @@ inline bool Prepare(const Batch &b, const Demand &d)
             b.ends[i] = b.starts[valid];
             continue;
         }
-        std::copy_n(b.tables + 2 * plane + i * b.width, b.hot.width, b.lastHot + entry * b.hot.width);
+        std::copy_n(b.tables + 2 * plane + i * b.width, b.hot.width, d.History(b, entry));
         b.lastPages[entry] = b.ends[i];
         b.lastSeq[entry] = b.lengths[i];
         b.ends[i] = b.starts[std::min<int64_t>(i + 1, valid)];
