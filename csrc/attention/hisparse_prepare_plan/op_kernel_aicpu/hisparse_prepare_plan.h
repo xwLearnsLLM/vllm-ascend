@@ -112,6 +112,10 @@ inline bool SamePages(const Batch &b, const Demand &d, int pages, int length,
 {
     if (pages > b.resident.width) return false;
     for (int p = 0; p < pages; ++p) {
+        if (p + 32 < pages) {
+            const int next = source[p + 32];
+            if (next > 0 && next < d.hostPages) __builtin_prefetch(inverse + next, 0, 1);
+        }
         if (resident[p] != b.nullPage) continue;
         const int id = source[p];
         if (id <= 0 || id >= d.hostPages || inverse[id] != p * b.block ||
@@ -124,12 +128,13 @@ inline bool SamePages(const Batch &b, const Demand &d, int pages, int length,
 // checked. Keep the ordered free list at the front and changed live slots at
 // the back. Each slot contributes to at most one list. Erase before installing
 // so swaps and a token moving to a lower slot cannot destroy its new mapping.
-inline bool UpdateSlots(int capacity, int block, int length, int hostPages, const int32_t *inverse, int32_t *tags,
-                        int32_t *previous, int16_t *slot, int32_t *empty, int &n)
+inline bool UpdateSlots(int capacity, int block, int length, int hostPages,
+                        const int32_t *__restrict__ inverse, int32_t *__restrict__ tags,
+                        int32_t *__restrict__ previous, int16_t *__restrict__ slot, int32_t *__restrict__ empty, int &n)
 {
     const unsigned shift = __builtin_ctz(static_cast<unsigned>(block));
     const int mask = block - 1;
-    int tail = capacity;
+    int tail = capacity, free = 0;
     for (int s = 0; s < capacity; ++s) {
         int tag = tags[s];
         const int old = previous[s];
@@ -141,15 +146,18 @@ inline bool UpdateSlots(int capacity, int block, int length, int hostPages, cons
             }
             if (tag >= 0 && (tag >> shift) < hostPages && inverse[tag >> shift] >= 0) {
                 if (inverse[tag >> shift] > length - block) return false;
+                const int token = inverse[tag >> shift] + (tag & mask);
+                __builtin_prefetch(slot + token, 1, 3);
                 empty[--tail] = s;
             } else {
                 tag = tags[s] = -1;
             }
             previous[s] = tag;
         }
-        if (tag < 0) empty[n++] = s;
+        if (tag < 0) empty[free++] = s;
     }
-    for (int k = tail; k < capacity; ++k) {
+    n = free;
+    for (int k = capacity - 1; k >= tail; --k) {
         const int s = empty[k], tag = tags[s];
         auto &entry = slot[inverse[tag >> shift] + (tag & mask)];
         if (entry != kMiss) return false;
