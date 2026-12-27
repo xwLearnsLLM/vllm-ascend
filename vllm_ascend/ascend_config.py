@@ -988,6 +988,8 @@ class AscendConfig:
     scheduler_config: SchedulerConfig = dataclasses.field(default_factory=lambda: SchedulerConfig())
     sparse_kv_offload_config: Any = dataclasses.field(kw_only=True)
     kvpp_config: KVPPConfig = dataclasses.field(default_factory=KVPPConfig, kw_only=True)
+    enable_hisparse_fused: bool = False
+    hisparse_empty_slots: int = Field(default=1536, ge=0, le=32768, strict=True)
     expert_offload_config: ExpertOffloadConfig = dataclasses.field(default_factory=ExpertOffloadConfig)
 
     # ---- derived fields: sentinel default, after-validator overwrites ----
@@ -1052,6 +1054,28 @@ class AscendConfig:
         self.ascend_log_path = self.ascend_log_path or _DEFAULT_ASCEND_LOG_PATH
         return self
 
+    def _configure_hisparse(self, vc: VllmConfig) -> None:
+        if not self.enable_hisparse_fused:
+            return
+        transfer = vc.kv_transfer_config
+        if (
+            vc.attention_config.hisparse_config is None
+            or transfer is None
+            or transfer.kv_connector != "HiSparseConnector"
+            or transfer.kv_role != "kv_both"
+            or vc.parallel_config.prefill_context_parallel_size != 1
+            or vc.parallel_config.pipeline_parallel_size != 1
+            or vc.parallel_config.decode_context_parallel_size != 1
+        ):
+            raise ValueError("enable_hisparse_fused requires colocated HiSparseConnector, PCP=DCP=PP=1")
+        dtype = get_current_hardware_profile().hisparse_qlih_dtype
+        if dtype is None:
+            raise ValueError("enable_hisparse_fused requires A3 or A5")
+        if vc.cache_config.cache_dtype != dtype or vc.attention_config.indexer_kv_dtype != dtype:
+            raise ValueError(f"Fused HiSparse requires --kv-cache-dtype {dtype} and indexer_kv_dtype={dtype}")
+        if vc.speculative_config is not None and (vc.speculative_config.num_speculative_tokens or 0) > 13:
+            raise ValueError("HiSparse QLIH supports at most 13 speculative tokens")
+
     # ---- derivations + cross-config downgrades/mutex ----
     # This is not a Pydantic after-validator. init_ascend_config calls it
     # explicitly to preserve validation order across dependent configuration updates.
@@ -1059,6 +1083,7 @@ class AscendConfig:
         from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 
         vc = vllm_config
+        self._configure_hisparse(vc)
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         shared_config = self.shared_engram
         offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None
@@ -2525,6 +2550,22 @@ def clear_ascend_config():
     from vllm_ascend.utils import clear_enable_sp
 
     clear_enable_sp()
+
+
+def is_hisparse_fused_enabled() -> bool:
+    """Use the worker's validated choice, including when building the draft model."""
+    if _ASCEND_CONFIG is not None:
+        return _ASCEND_CONFIG.enable_hisparse_fused
+
+    # Source specs can be queried before the platform publishes the singleton.
+    from vllm.config import get_current_vllm_config_or_none
+
+    config = get_current_vllm_config_or_none()
+    if config is None:
+        return False
+    return validate_additional_config_bool(
+        (config.additional_config or {}).get("enable_hisparse_fused", False), "additional_config.enable_hisparse_fused"
+    )
 
 
 def get_ascend_config():

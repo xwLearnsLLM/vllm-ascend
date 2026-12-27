@@ -4,7 +4,7 @@
 
 import math
 from dataclasses import dataclass
-from typing import cast
+from typing import Any, cast
 
 import torch
 from torch.overrides import TorchFunctionMode
@@ -23,6 +23,7 @@ from vllm.v1.hisparse.runtime import HiSparsePrefillStagingPlan
 from vllm.v1.hisparse.runtime import build_hisparse_prefill_staging_plan as build_core_prefill_plan
 from vllm.v1.worker.workspace import current_workspace_manager
 
+from vllm_ascend.ascend_config import is_hisparse_fused_enabled
 from vllm_ascend.attention.context_parallel.common_cp import get_cp_max_num_reqs
 from vllm_ascend.attention.sfa_v1 import (
     AscendSFAImpl,
@@ -162,6 +163,16 @@ class AscendHiSparseMetadata(AscendSFAMetadata):
     prefill_valid_token_mask: torch.Tensor | None = None
     hisparse_for_capture: bool = False
     c8_overlap: bool = False
+    # Query rows of the longest decode request; 0 when there is none or the
+    # scheduler's CPU query boundaries are unavailable.
+    max_decode_query_len: int = 0
+
+
+def _max_decode_query_len(common_attn_metadata, num_decodes: int) -> int:
+    boundaries = getattr(common_attn_metadata, "query_start_loc_cpu", None)
+    if num_decodes <= 0 or boundaries is None:
+        return 0
+    return int(torch.diff(boundaries[: num_decodes + 1].to(torch.int64)).max())
 
 
 class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
@@ -186,11 +197,18 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
             vllm_config.scheduler_config.max_num_batched_tokens,
             vllm_config.compilation_config.max_cudagraph_capture_size or 0,
         )
+        # Only the fused decode planner reads the longest decode request; the
+        # default path leaves the field at 0 and skips the read.
+        self._fused_decode_rows = is_hisparse_fused_enabled()
 
     def _build(self, common_attn_metadata, draft_index=None):
         metadata = cast(AscendHiSparseMetadata, super()._build(common_attn_metadata, draft_index))
         metadata.num_reqs = common_attn_metadata.num_reqs
-        metadata.c8_overlap = metadata.num_decode_tokens > 0
+        metadata.c8_overlap = metadata.num_decode_tokens > 0 and not self._fused_decode_rows
+        # From the scheduler's CPU query boundaries: no device read.
+        metadata.max_decode_query_len = (
+            _max_decode_query_len(common_attn_metadata, metadata.num_decodes) if self._fused_decode_rows else 0
+        )
         if draft_index not in self._request_row_buffers:
             self._request_row_buffers[draft_index] = torch.empty(
                 self._row_capacity, device=self.device, dtype=torch.int32
@@ -225,11 +243,31 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
             if seq_lens_cpu is None:
                 raise RuntimeError("HiSparse prefill requires scheduler sequence-length bounds on CPU")
             prefill_lens = seq_lens_cpu[metadata.num_decodes :]
-            capacity = int(((prefill_lens + metadata.block_size - 1) // metadata.block_size).sum())
+            # Only the first num_prefills rows are real requests; trailing rows
+            # can carry negative sentinels or padding. One dirty row used to
+            # drag the floor-div sum negative (torch.arange then rejects the
+            # bound, ERR01003) and silently zero the staging capacity for the
+            # whole batch. Keep only the valid rows, clamp them per row, and
+            # log the anomaly once instead of crashing the rank.
+            valid_lens = prefill_lens[: metadata.num_prefills]
+            if bool((valid_lens < 0).any()):
+                logger.error_once(
+                    "[hisparse] negative prefill seq_lens num_decodes=%s num_prefills=%s seq_lens_cpu=%s",
+                    metadata.num_decodes,
+                    metadata.num_prefills,
+                    tuple(seq_lens_cpu[:80].tolist()),
+                )
+                valid_lens = valid_lens.clamp_min(0)
+            capacity = int(((valid_lens + metadata.block_size - 1) // metadata.block_size).sum())
+            # The remap derives every row's offset from these lengths: one
+            # negative row would shift the offsets of all rows after it, so no
+            # offset would reach the valid requests. It gets the same clamped
+            # lengths the capacity was sized with.
+            staged_lens = metadata.seq_lens[metadata.num_decodes :].clamp_min(0)
             metadata.prefill = AscendHiSparsePrefillMetadata(
                 build_hisparse_prefill_staging_plan(
                     metadata.block_table[metadata.num_decodes :],
-                    metadata.seq_lens[metadata.num_decodes :],
+                    staged_lens,
                     metadata.block_size,
                     capacity,
                     metadata.num_decodes,
@@ -300,8 +338,12 @@ class AscendHiSparseImpl(AscendSFAImpl):
         if self.topk % 128:
             raise ValueError("Ascend HiSparse SFA requires top-k to be divisible by 128")
         self.ascend_hisparse_cache_handle = None
+        self._fused_enabled = is_hisparse_fused_enabled()
+        if self._fused_enabled and (not self.enable_sparse_sfa_c8 or self.topk != 2048 or self.qk_rope_head_dim != 64):
+            raise ValueError("Fused HiSparse requires C8, RoPE64 and top-k 2048")
         eligible = (
-            self.enable_sparse_sfa_c8
+            not self._fused_enabled
+            and self.enable_sparse_sfa_c8
             and self.qk_rope_head_dim == 64
             and self.vllm_config.parallel_config.prefill_context_parallel_size == 1
             and self.topk <= 2048
@@ -315,11 +357,79 @@ class AscendHiSparseImpl(AscendSFAImpl):
             or getattr(self.hisparse_cache.runtime.index_group.leader, "_ascend_c8_cache", None) is not None
         ):
             self.ascend_hisparse_cache_handle = AscendHiSparseCacheHandle(self.hisparse_cache)
+        self._mtp_last_token_indices: torch.Tensor | None = None
+        self._fused_plan: Any | None = None
+        self._fused_ops_current: Any | None = None
         max_rows = max(
             self.vllm_config.scheduler_config.max_num_batched_tokens,
             self.vllm_config.compilation_config.max_cudagraph_capture_size or 0,
         )
         self._kv_staging_capacity = (max_rows + 127) // 128 * 128
+
+    def bind_mtp_topk(self, last_token_indices: torch.Tensor) -> None:
+        """Use Core's draft TopK compaction rows across KV rebinds and graph replay."""
+        if not self.has_indexer or self.topk_indices_buffer is None:
+            raise RuntimeError("HiSparse MTP requires a draft indexer and a shared TopK buffer")
+        self.use_index_cache = True
+        self._mtp_last_token_indices = last_token_indices
+
+    def _fused_ops(self):
+        """This index group's Ascend fused-op state, or ``None`` when disabled."""
+        if not self._fused_enabled:
+            return None
+        if self.hisparse_cache.runtime.cache_ops is None:
+            # Memory profiling may run before the KV caches are bound.
+            return None
+        ops = getattr(self.hisparse_cache.runtime.cache_ops, "fused", None)
+        if ops is None:
+            raise RuntimeError("Ascend HiSparse fused ops are missing from the bound cache operations")
+        ops.configure_payload(
+            num_heads=self.num_heads,
+            kv_lora_rank=self.kv_lora_rank,
+            qk_rope_head_dim=self.qk_rope_head_dim,
+            dtype=self.vllm_config.model_config.dtype,
+        )
+        cache = self.hisparse_cache
+        host_table = get_host_block_table(cache)
+        if cache.block_table is not None and host_table is not None:
+            # Fixed table geometry once bound; allocate before graph capture.
+            ops.bind_block_tables(
+                cache.block_table.shape[1],
+                host_table.shape[1],
+                cache.runtime.hot_block_table.shape[1],
+            )
+            # The Copy-SFA kernel argument must be an already-opened, stable
+            # tensor by capture time: the IPC open races across ranks and its
+            # retry backoff cannot run inside a capture.
+            ops.prepare_host_view(cache)
+        return ops
+
+    def _fused_leader(self):
+        return next(cache for cache in self.hisparse_cache.index_group_caches if cache.runtime.is_group_leader)
+
+    def _prepare_indexer_metadata(self, indexer_metadata, attn_metadata) -> None:
+        # Shared metadata must not carry the previous leader into a follower or draft forward.
+        indexer_metadata.topk_selector = None
+        if self._fused_plan is not None and not self.skip_topk and self.hisparse_cache.runtime.is_group_leader:
+            indexer_metadata.topk_selector = self._lim_select
+
+    def _lim_select(self, query, weights, indexer, indexer_metadata, query_scale=None):
+        fused, plan = self._fused_ops_current, self._fused_plan
+        assert fused is not None and plan is not None, (
+            f"stale LIM selector on layer {getattr(self, 'layer_name', '?')}: "
+            f"fused={'bound' if fused is not None else 'None'} "
+            f"plan={'set' if plan is not None else 'None (cleared by a finished forward?)'}"
+        )
+        self.index_group.set_logical_topk_ready(self.index_group_index)
+        return fused.lim_select(
+            plan,
+            self.hisparse_cache,
+            query,
+            weights,
+            indexer,
+            indexer_metadata,
+            query_scale,
+        )
 
     def _fused_preprocess_type(self):
         # Reuse SFA's supported quantization/weight preparation. The HiSparse
@@ -511,8 +621,59 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 self.ascend_hisparse_cache_handle.refresh_c8_overlap(attn_metadata)
             # Core has refreshed every member's prefetch flags. Replace the previous
             # selection even for dummy, mixed and non-captured batches.
-            self.index_group._ascend_resolve_and_wait = select_batch_resolver(self.hisparse_cache, attn_metadata)
-        return super().forward(layer_name, hidden_states, kv_cache, attn_metadata, output)
+            if not self._fused_enabled:
+                self.index_group._ascend_resolve_and_wait = select_batch_resolver(self.hisparse_cache, attn_metadata)
+        if not self._fused_enabled:
+            return super().forward(layer_name, hidden_states, kv_cache, attn_metadata, output)
+        fused = self._fused_ops()
+        self._fused_ops_current = fused
+        try:
+            pipeline = getattr(self, "_plan_pipeline", None)
+            if pipeline is not None and attn_metadata is not None:
+                ctx = get_forward_context()
+                if (
+                    ctx.cudagraph_runtime_mode != CUDAGraphMode.PIECEWISE
+                    and not ctx.ubatch_slices
+                    and not (self.hisparse_cache.draft_layer and self.skip_topk)
+                    and not attn_metadata.num_prefills
+                    and attn_metadata.num_decode_tokens > 0
+                    and attn_metadata.num_decode_tokens == attn_metadata.num_actual_tokens
+                ):
+                    with pipeline.layer(ctx, layer_name, self.hisparse_cache, attn_metadata) as plan:
+                        self._fused_plan = plan
+                        return super().forward(layer_name, hidden_states, kv_cache, attn_metadata, output)
+                if pipeline.active:
+                    raise RuntimeError(f"Cannot change HiSparse planning paths inside a forward at {layer_name}")
+            if fused is not None:
+                self._fused_plan = fused.plan_for_forward(
+                    self.hisparse_cache,
+                    self._fused_leader(),
+                    attn_metadata,
+                    layer_name=layer_name,
+                    reuse_topk=self.hisparse_cache.draft_layer and self.skip_topk,
+                )
+            return super().forward(layer_name, hidden_states, kv_cache, attn_metadata, output)
+        finally:
+            plan = self._fused_plan
+            self._fused_plan = None
+            self._fused_ops_current = None
+            # Mixed batches may cross graph boundaries.
+            if plan is not None and plan.pipeline is None and plan.eviction is not None:
+                plan.eviction.join()
+
+    def _execute_fused(self, fused_plan, ql_nope, q_pe, logical):
+        """Copy-SFA on the decode rows of a fused forward; ``[T,N,512]``."""
+        fused = self._fused_ops_current
+        assert fused is not None
+        num_decode = fused_plan.num_decode_tokens
+        return fused.copy_sfa(
+            fused_plan,
+            self.hisparse_cache,
+            ql_nope[:num_decode],
+            q_pe[:num_decode] if q_pe is not None else None,
+            self.scale,
+            logical_topk=logical if fused_plan.reuse_topk else None,
+        )
 
     def exec_kv(self, kv_no_split, cos, sin, kv_cache, slots, attn_metadata, *, defer_wait=False):
         if not needs_pcp_kv_gather(attn_metadata, self.is_pcp_decode_sharded):
@@ -887,8 +1048,21 @@ class AscendHiSparseImpl(AscendSFAImpl):
             overlap = None
         if overlap is None or metadata.num_prefills:
             self.index_group.set_logical_topk_ready(self.index_group_index)
+        fused_plan = self._fused_plan
+        if self._fused_enabled and self.hisparse_cache.draft_layer and not self.skip_topk:
+            # Step 0 can be all prefill. Save before Core compacts logical
+            # sources. Cold copies use only the suffix outside LIM's requests.
+            fused = self._fused_ops_current
+            if fused is None:
+                raise RuntimeError("HiSparse MTP requires bound fused cache operations")
+            fused.prepare_mtp_reuse(self.hisparse_cache, metadata, logical, fused_plan)
         outputs = []
-        if num_decode:
+        if num_decode and fused_plan is not None:
+            # LIM already replaced the decode rows' TopK in _lim_select.
+            outputs.append(self._execute_fused(fused_plan, ql_nope, q_pe, logical))
+        elif num_decode:
+            if self._fused_enabled:
+                raise RuntimeError("HiSparse fused decode requires a bound LIM plan")
             request_ids = metadata.req_id_per_token[:num_decode]
             valid_rows = metadata.query_start_loc[-1:]
             decode_query = ql_nope[:num_decode]

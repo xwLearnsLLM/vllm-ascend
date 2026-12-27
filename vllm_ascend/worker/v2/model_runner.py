@@ -709,6 +709,24 @@ class NPUModelRunner(GPUModelRunner):
         self.model_state.kvpp_runtime = self.kvpp
 
         if self.vllm_config.attention_config.hisparse_config is not None:
+            self._lim_enabled = self.ascend_config.enable_hisparse_fused
+            self._eviction_stream = None
+            if self._lim_enabled:
+                from vllm_ascend.hisparse.plan_pipeline import AicpuPlanPipeline
+                from vllm_ascend.hisparse.qlih_fe import bind_qlih_fe
+
+                if getattr(self.speculator, "share_mtp_topk_indices", False):
+                    self._bind_lim_mtp_rows(draft_layer_names)
+                self._eviction_stream = bind_qlih_fe(
+                    self.compilation_config.static_forward_context,
+                    self.ascend_config.hisparse_empty_slots,
+                    max_query_rows=max(4, 1 + (getattr(self.speculative_config, "num_speculative_tokens", 0) or 0)),
+                )
+                self.model_state.hisparse_plan_pipeline = AicpuPlanPipeline(
+                    self.compilation_config.static_forward_context, draft_layer_names
+                )
+                if self.speculator is not None:
+                    self.speculator.hisparse_draft_pipeline = self.model_state.hisparse_plan_pipeline.draft
             self.kv_connector = adapt_pcp_hisparse_connector(self)
             self.kv_connector = overlap_target_host_mirror(self)
 
@@ -873,6 +891,8 @@ class NPUModelRunner(GPUModelRunner):
         if dump_forward and not dummy_run:
             self._start_dump_data(scheduled_tokens=scheduler_output.num_scheduled_tokens)
 
+        if dummy_run and (eviction := getattr(self, "_eviction_stream", None)) is not None:
+            eviction.prepare_dummy()
         self.model_state.kvpp_is_dummy_run = dummy_run or is_profile
         collective_draft = requires_collective_draft_step(self.vllm_config)
         skip_dp_metadata_sync = _should_skip_dp_metadata_sync(self.vllm_config, collective_draft)
@@ -915,8 +935,13 @@ class NPUModelRunner(GPUModelRunner):
                 if dummy_buffers is not None:
                     dummy_buffers.dummy_batch_shape = previous_dummy_shape
                 finish_execution = getattr(self.model_state, "finish_execution", None)
-                if finish_execution is not None:
-                    finish_execution(failed=forward_failed)
+                try:
+                    pipeline = getattr(self.model_state, "hisparse_plan_pipeline", None)
+                    if pipeline is not None:
+                        pipeline.finish(failed=forward_failed)
+                finally:
+                    if finish_execution is not None:
+                        finish_execution(failed=forward_failed)
         if not dummy_run and not is_profile:
             self._maybe_send_draft_kv(scheduler_output)
         self.model_state.kvpp_is_dummy_run = False
@@ -1008,7 +1033,36 @@ class NPUModelRunner(GPUModelRunner):
             finally:
                 self.max_num_tokens = global_tokens
 
+    def _bind_lim_mtp_rows(self, draft_layer_names: set[str]) -> None:
+        """Share the speculator's persistent last-token indices with its HiSparse layer."""
+        layers = self.compilation_config.static_forward_context
+        drafts = []
+        for name in draft_layer_names:
+            impl = getattr(layers[name], "impl", None)
+            if getattr(impl, "hisparse_cache", None) is not None:
+                drafts.append(impl)
+        if len(drafts) != 1:
+            raise RuntimeError(f"HiSparse fused MTP TopK reuse requires one draft attention layer, got {len(drafts)}")
+        drafts[0].bind_mtp_topk(self.speculator.last_token_indices)
+
+    def _invalidate_new_lim_rows(self, scheduler_output: SchedulerOutput) -> None:
+        # Core has removed finished/preempted requests and assigned the new
+        # owners. Invalidate on admission so even same-step reuse is covered.
+        resumed = getattr(scheduler_output.scheduled_cached_reqs, "resumed_req_ids", None)
+        if not scheduler_output.scheduled_new_reqs and not resumed:
+            return
+        owners = {req.req_id for req in scheduler_output.scheduled_new_reqs}
+        owners.update(resumed or ())
+        mapping = self.req_states.req_id_to_index
+        rows = [mapping[req_id] for req_id in owners if req_id in mapping]
+        if not rows:
+            return
+        indices = async_copy_to_gpu(np.asarray(rows, dtype=np.int64), device=self.device)
+        self._eviction_stream.invalidate(indices)
+
     def update_requests(self, scheduler_output: SchedulerOutput) -> None:
+        if getattr(self, "_lim_enabled", False):
+            self._invalidate_new_lim_rows(scheduler_output)
         if not scheduler_output.kv_cache_block_copies:
             return super().update_requests(scheduler_output)
         with defer_grouped_kv_cache_copies(
