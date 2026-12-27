@@ -260,6 +260,7 @@ class ModelWithContext(nn.Module):
                 return self.original_model(*args, **kwargs)
             failed = True
             try:
+                self.plan_pipeline.prime(forward_context)
                 result = self.original_model(*args, **kwargs)
                 failed = False
                 return result
@@ -293,7 +294,8 @@ class ModelWithContext(nn.Module):
 def model_capture_wrapper(speculator, is_draft_model_prefill):
     """Context manager to override speculator's model for speculator capturing."""
     try:
-        speculator.model = ModelWithContext(speculator.model, True, is_draft_model_prefill)
+        pipeline = getattr(speculator, "hisparse_draft_pipeline", None) if is_draft_model_prefill else None
+        speculator.model = ModelWithContext(speculator.model, True, is_draft_model_prefill, plan_pipeline=pipeline)
         yield
     finally:
         speculator.model = speculator.model.get_original_model()
