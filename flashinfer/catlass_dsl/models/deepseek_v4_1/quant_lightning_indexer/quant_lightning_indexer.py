@@ -67,7 +67,7 @@ def run_operator(q, kv_cache, weights, metadata, *, topk=512, return_value=False
     q_data, q_sf, view = validate_operator_args(q, kv_cache, weights, metadata, topk=topk, return_value=return_value)
     from .kernels import load_stages
 
-    select_logits, launch_fused_internal = load_stages()
+    select_logits, launch_fused_internal, select_dual_logits = load_stages()
     page_kv = view.page_kv
     block_table = view.block_table
     visible = view.visible
@@ -97,20 +97,17 @@ def run_operator(q, kv_cache, weights, metadata, *, topk=512, return_value=False
                 bounds.shape[0] - 1,
                 page_kv,
             )
-        select_logits(
-            block_scores,
-            block_counts,
-            topk=layout.CANDIDATE_CAPACITY,
-            return_value=False,
-            out_indices=candidates_out,
-        )
-        select_logits(
+        select_dual_logits(
             logits,
             visible,
-            topk=topk,
+            block_scores,
+            block_counts,
+            topk_tok=topk,
+            topk_blk=layout.CANDIDATE_CAPACITY,
             return_value=return_value,
             out_indices=indices_out,
             out_values=values_out,
+            out_candidates=candidates_out,
         )
         return indices_out, values_out, candidates_out, view.compact_lens
 
@@ -131,11 +128,13 @@ def run_operator(q, kv_cache, weights, metadata, *, topk=512, return_value=False
         bounds.shape[0] - 1,
         page_kv,
     )
-    candidates, _ = select_logits(
+    indices_out, values_out, candidates = select_dual_logits(
+        logits,
+        visible,
         block_scores,
         block_counts,
-        topk=layout.CANDIDATE_CAPACITY,
-        return_value=False,
+        topk_tok=topk,
+        topk_blk=layout.CANDIDATE_CAPACITY,
+        return_value=return_value,
     )
-    indices_out, values_out = select_logits(logits, visible, topk=topk, return_value=return_value)
     return indices_out, values_out, candidates, view.compact_lens

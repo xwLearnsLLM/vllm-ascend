@@ -176,7 +176,7 @@ def bind_metadata_kernel(artifact, argument_count):
     return launch_scalar
 
 
-_Stages = namedtuple("_Stages", ("select_logits", "launch_dense_internal"))
+_Stages = namedtuple("_Stages", ("select_logits", "launch_dense_internal", "select_dual_logits"))
 
 _STAGES_LOCK = Lock()
 _STAGES = None
@@ -188,10 +188,10 @@ def load_stages():
     if _STAGES is None:
         with _STAGES_LOCK:
             if _STAGES is None:
-                from ._select import select_logits
+                from ._select import select_dual_logits, select_logits
                 from ._score import _launch_dense_fused
 
-                _STAGES = _Stages(select_logits, _launch_dense_fused)
+                _STAGES = _Stages(select_logits, _launch_dense_fused, select_dual_logits)
     return _STAGES
 
 
