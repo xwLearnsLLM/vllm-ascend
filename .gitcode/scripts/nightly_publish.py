@@ -93,7 +93,6 @@ def make_plan(client, commit, base):
     if any(exists(client, STAGING, STAGE + wheel(plan, t)) for t in TARGETS):
         plan["version"] += "." + commit[:7]
     validate(plan)
-    plan["cann"] = snapshot()
     print("Version batch", plan["version"], commit)
     Path("plan.json").write_text(json.dumps(plan, sort_keys=True), encoding="utf-8")
 
@@ -131,8 +130,7 @@ def fetch(client, head):
     if plan["day"] != day:
         raise ValueError("Missing today's Version batch")
     subprocess.run([git_path(), "merge-base", "--is-ancestor", plan["commit"], head], check=True)
-    if snapshot() != plan["cann"]:
-        raise RuntimeError("CANN latest changed after Version. Rerun Version to use a consistent snapshot.")
+    plan["cann"] = snapshot(SMOKE)
     print("Using Version commit", plan["commit"], "Nightly checkout", head)
     output = Path("wheelset")
     output.mkdir()

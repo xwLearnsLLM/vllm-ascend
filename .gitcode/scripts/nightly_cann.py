@@ -1,4 +1,4 @@
-"""Pin one 9.3.0 daily snapshot for the build matrix and both UT runners."""
+"""Pin one 9.3.0 daily snapshot for both UT runners."""
 
 import argparse
 import json
@@ -17,11 +17,14 @@ def url(arch, package):
     return f"{BASE}/{arch}-linux/Ascend-cann-{package}_9.3.0_linux-{arch}.run"
 
 
-def snapshot():
+def snapshot(targets):
     files = {}
-    for arch in ARCHES:
-        for package in ["toolkit", *(chip + "-ops" for chip in CHIPS.values())]:
+    for target in targets:
+        family, arch = target.split("-", 1)
+        for package in ("toolkit", CHIPS[family] + "-ops"):
             key = url(arch, package)
+            if key in files:
+                continue
             with urlopen(Request(key, method="HEAD"), timeout=60) as response:
                 size, etag = int(response.headers["Content-Length"]), response.headers["ETag"]
             if not etag or size <= 0:

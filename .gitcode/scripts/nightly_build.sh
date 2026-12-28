@@ -14,8 +14,6 @@ plan = json.load(open("plan.json"))
 assert plan["commit"] == os.environ["EXPECTED_SHA"]
 print("version=" + plan["version"])
 PY
-python -B .gitcode/scripts/nightly_cann.py download /opt/fi-cann --family "$family"
-python -B .gitcode/scripts/nightly_cann.py install /opt/fi-cann
 export TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYTHONFAULTHANDLER=1
 python -m pip install --no-cache-dir setuptools==80.10.2 wheel==0.45.1 packaging==26.3
 suffix="cp312-cp312-manylinux_2_28_$(uname -m).whl"
@@ -27,9 +25,7 @@ pins = {name: version(name) for name in ("torch", "torch-npu")}
 print("Version build", pins)
 assert pins == {"torch": "2.13.0+cpu", "torch-npu": "2.13.0"}, pins
 PY
-source /opt/fi-cann/sdk/cann/set_env.sh
-test "$(realpath "$ASCEND_HOME_PATH")" = "$(realpath /opt/fi-cann/sdk/cann)"
-echo "Nightly build $SOC $ASCEND_HOME_PATH"
+echo "Version build $SOC $ASCEND_HOME_PATH"
 source .gitcode/scripts/setup_cann_env.sh
 # Both pinned Torch CPU wheels use the C++11 ABI.
 FLASHINFER_CPU_BUILD_CXX11_ABI=1 python -B -m flashinfer.aot.wheels --soc "$SOC" --output-dir build/raw

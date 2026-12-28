@@ -20,7 +20,7 @@ stages:
     select: selected_by_default
     jobs:
       Fetch_version:
-        name: Require today's complete master batch
+        name: Fetch_version
         if: ${{ atomgit.ref_name == 'master' }}
         runs-on: [ self-hosted, version, x86, "cpu=16" ]
         container:
@@ -35,7 +35,7 @@ stages:
               fetch-depth: 0
           - name: install OBS SDK
             run: python -m pip install --no-cache-dir esdk-obs-python==3.26.6 certifi
-          - name: verify Version commit, CANN and wheel checksums
+          - name: verify Version wheels and pin CANN for UT
             env:
               CI_ARTIFACTS_STAGING_AK: ${{ secrets.CI_ARTIFACTS_STAGING_AK }}
               CI_ARTIFACTS_STAGING_SK: ${{ secrets.CI_ARTIFACTS_STAGING_SK }}

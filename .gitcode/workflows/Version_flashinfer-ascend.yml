@@ -35,7 +35,7 @@ stages:
               fetch-depth: 1
           - name: install OBS SDK
             run: python -m pip install --no-cache-dir esdk-obs-python==3.26.6 certifi
-          - name: select wheel version and CANN snapshot
+          - name: select wheel version
             env:
               CI_ARTIFACTS_STAGING_AK: ${{ secrets.CI_ARTIFACTS_STAGING_AK }}
               CI_ARTIFACTS_STAGING_SK: ${{ secrets.CI_ARTIFACTS_STAGING_SK }}
@@ -58,7 +58,7 @@ stages:
         with:
           runs_on_pool: "version"
           runs_on_arch: "arm"
-          docker_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.3.0-beta.2-910b-ubuntu22.04-py3.12
+          docker_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.2.2-910b-ubuntu22.04-py3.12
           soc: "Ascend910B"
           wheel_path: dist/flashinfer_ascend_a2-*_aarch64.whl
 
@@ -78,7 +78,7 @@ stages:
         with:
           runs_on_pool: "version"
           runs_on_arch: "arm"
-          docker_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.3.0-beta.2-950-ubuntu22.04-py3.12
+          docker_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.2.2-950-ubuntu22.04-py3.12
           soc: "Ascend950"
           wheel_path: dist/flashinfer_ascend_a5-*_aarch64.whl
 
@@ -88,7 +88,7 @@ stages:
         with:
           runs_on_pool: "version"
           runs_on_arch: "x86"
-          docker_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.3.0-beta.2-910b-ubuntu22.04-py3.12
+          docker_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.2.2-910b-ubuntu22.04-py3.12
           soc: "Ascend910B"
           wheel_path: dist/flashinfer_ascend_a2-*_x86_64.whl
 
@@ -108,7 +108,7 @@ stages:
         with:
           runs_on_pool: "version"
           runs_on_arch: "x86"
-          docker_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.3.0-beta.2-950-ubuntu22.04-py3.12
+          docker_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.2.2-950-ubuntu22.04-py3.12
           soc: "Ascend950"
           wheel_path: dist/flashinfer_ascend_a5-*_x86_64.whl
 
