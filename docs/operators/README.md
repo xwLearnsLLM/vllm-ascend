@@ -120,6 +120,10 @@
 | [`mixed_quant_sparse_flash_mla`](models/glm_v5/mixed_quant_sparse_flash_mla.md) | A5、A2、A3 | 双路分页稀疏 MLA（QSMLA）：A5 为 FP8 `catlass_dsl`，A2/A3 为有符号 INT8 `ascendc`，支持变长 Query、128-token 滑窗与稀疏 KV 共享 softmax |
 | [`sparse_flash_attention_grad`](models/glm_v5/sparse_flash_attention_grad.md) | A5 | BSND 稀疏注意力反向，计算 Q、K、V 和可选的 RoPE 梯度 |
 | [`sparse_flash_mla_grad`](models/glm_v5/sparse_flash_mla_grad.md) | A5 | BSND 双路 MLA 反向，结合 128-token 滑窗与因果稀疏注意力 |
+| [`hisparse_pre_qlih`](models/glm_v5/hisparse_pre_qlih.md) | A3、A5 | PreQLIH（AICPU）汇总三张块表，从物理标签恢复槽位映射，枚举空槽并生成请求元数据 |
+| [`hisparse_post_qlih`](models/glm_v5/hisparse_post_qlih.md) | A3、A5 | PostQLIH（AICPU）按复制计划提交物理标签，并按 QLIH 聚合分数为下一步腾出热槽 |
+| [`hisparse_fused_quant_lightning_indexer_hit`](models/glm_v5/hisparse_fused_quant_lightning_indexer_hit.md) | A3、A5 | QLIH（AI Core）按因果可见范围计算 TopK，区分常驻、命中和缺失项，生成跨路去重的复制计划 |
+| [`hisparse_fused_scatter_copy_quant_sparse_flash_attention`](models/glm_v5/hisparse_fused_scatter_copy_quant_sparse_flash_attention.md) | A3、A5 | HiSparse 融合回填与稀疏注意力算子（AI Core）：按请求回填 HBM 热缓存并计算稀疏 MLA 注意力，支持分离 Query 与 RoPE 输入，返回 `[T,H,512]` |
 
 ### Qwen
 

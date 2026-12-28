@@ -1,0 +1,15 @@
+{
+    "HisparsePostQLIH": {
+        "opInfo": {
+            "computeCost": "100",
+            "engine": "DNN_VM_AICPU",
+            "flagAsync": "False",
+            "flagPartial": "False",
+            "functionName": "RunCpuKernel",
+            "kernelSo": "libflashinfer_hisparse_post_qlih_aicpu.so",
+            "opKernelLib": "CUSTAICPUKernel",
+            "userDefined": "True",
+            "workspaceSize": "0"
+        }
+    }
+}
