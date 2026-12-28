@@ -29,6 +29,7 @@ struct Batch {
 
 // Bound tag decoding and score prefetch to one tile per worker.
 constexpr int kScoreTile = 128;
+constexpr int kQ1PrefetchRows = 32;
 struct Scan {
     int cap = 0, need = 0, sample = 0, start = 0, length = 0;
     int32_t *tags = nullptr;
@@ -77,7 +78,7 @@ inline bool Prepare(const Batch &b, int i, Scan &scan)
 }
 
 // Each shard compacts into its own part of the dead empty-slot workspace.
-inline int ScoreRange(const Batch &b, int i, const Scan &scan, int begin, int end)
+inline int ScoreRange(const Batch &b, int i, const Scan &scan, int begin, int end, bool prefetchQ1 = false)
 {
     const auto &[cap, need, sample, start, length, tags] = scan;
     const auto *score = b.scores + int64_t(i) * b.pitch;
@@ -85,6 +86,26 @@ inline int ScoreRange(const Batch &b, int i, const Scan &scan, int begin, int en
     const unsigned shift = __builtin_ctz(static_cast<unsigned>(b.kvBlockSize));
     const int mask = b.kvBlockSize - 1;
     auto *keys = b.scratch + int64_t(i) * b.depth + begin;
+    // Only large rotating samples share the tiled Q2+ reader. Keep direct
+    // Q1 loads when the sample covers the entire slot range.
+    if (b.meta[int64_t(i) * contract::META_WIDTH + contract::QUERY_COUNT] == 1 &&
+        (!prefetchQ1 || sample >= cap)) {
+        int n = 0;
+        for (int j = begin; j < end && n < sample; ++j) {
+            const int slot = start + j < cap ? start + j : start + j - cap;
+            const int tag = tags[slot];
+            if (tag < 0) continue;
+            const int page = tag >> shift;
+            if (page >= b.pages) return -1;
+            const int base = inverse[page];
+            if (base < 0 || base >= length) return -1;
+            const int token = base + (tag & mask);
+            if (token >= length) return -1;
+            keys[n++] = (uint32_t(score[token]) << kKeyShift) | uint32_t(slot);
+        }
+        return n;
+    }
+
     // Reuse each tile as a tag queue, then overwrite it with logical IDs.
     // Limit the lookahead to the requested number of *live* slots, even
     // when a rotating sample crosses zero or contains many holes.
@@ -135,25 +156,50 @@ inline bool Finish(const Batch &b, int i, const Scan &scan, int n)
     return true;
 }
 
-inline bool Commit(const Batch &b, int i)
+inline bool Commit(const Batch &b, int i, bool prefetchQ1 = false)
 {
     Scan scan;
     if (!Prepare(b, i, scan)) return false;
-    return !scan.need || Finish(b, i, scan, ScoreRange(b, i, scan, 0, scan.cap));
+    return !scan.need || Finish(b, i, scan, ScoreRange(b, i, scan, 0, scan.cap, prefetchQ1));
+}
+
+inline bool PrefetchSampledQ1(const Batch &b)
+{
+    if (b.groupSize >= kFullScanGroupSize || b.rows < kQ1PrefetchRows) return false;
+    // Count bound requests once per batch so graph padding cannot trigger prefetch.
+    int active = 0;
+    for (int i = 0; i < b.rows; ++i) {
+        if (b.meta[int64_t(i) * contract::META_WIDTH + contract::POOL_ROW] >= 0 &&
+            ++active == kQ1PrefetchRows) return true;
+    }
+    return false;
 }
 
 constexpr int kMaxShards = 8;
 constexpr int kMinShardSlots = 4096;
 constexpr int kMaxSplitRows = 32;
 
+inline bool AllSingleQuery(const Batch &b)
+{
+    for (int i = 0; i < b.rows; ++i) {
+        const auto *s = b.meta + int64_t(i) * contract::META_WIDTH;
+        if (s[contract::POOL_ROW] >= 0 && s[contract::QUERY_COUNT] != 1) return false;
+    }
+    return true;
+}
+
 // ParallelFor is synchronous. Never nest it, and select victims globally
 // only after all shards have finished reading the committed tags.
 template <typename Parallel>
 inline bool Run(const Batch &b, Parallel parallel)
 {
+    // Q1 can scan and select in one task per request. Padding still passes
+    // through Commit for count validation. Mixed batches retain slot sharding.
     if (b.groupSize < kFullScanGroupSize || b.rows > kMaxSplitRows ||
-        b.depth < 2 * kMinShardSlots)
-        return parallel(b.rows, [&](int i) { return Commit(b, i); });
+        b.depth < 2 * kMinShardSlots || AllSingleQuery(b)) {
+        const bool prefetchQ1 = PrefetchSampledQ1(b);
+        return parallel(b.rows, [&](int i) { return Commit(b, i, prefetchQ1); });
+    }
 
     Scan scans[kMaxSplitRows]{};
     int sizes[kMaxSplitRows][kMaxShards]{};
