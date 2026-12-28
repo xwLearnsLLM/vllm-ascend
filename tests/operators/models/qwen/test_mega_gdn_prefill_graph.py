@@ -128,7 +128,8 @@ def test_graph_capability_declared_capture_safe():
         ),
     ],
 )
-def test_npu_graph_capture_and_dynamic_inplace_replay(cfg):
+@pytest.mark.requires_soc("Ascend910B", "Ascend910C")
+def test_npu_graph_capture_and_dynamic_inplace_replay(aot_runtime, cfg):
     import torch_npu  # noqa: F401
 
     c = _make_case(**cfg)
@@ -178,7 +179,8 @@ def test_npu_graph_capture_and_dynamic_inplace_replay(cfg):
     assert torch.equal(c["ssm_cache"], ref_sc)
 
 
-def test_npu_graph_rejects_cpu_metadata():
+@pytest.mark.requires_soc("Ascend910B", "Ascend910C")
+def test_npu_graph_rejects_cpu_metadata(aot_runtime):
     import torch_npu  # noqa: F401
 
     c = _make_case(cpu_meta=True)
@@ -191,7 +193,8 @@ def test_npu_graph_rejects_cpu_metadata():
 
 
 @pytest.mark.parametrize("backend", ["eager", "inductor", "npugraph_ex"])
-def test_torch_compile_fullgraph_zero_breaks(backend):
+@pytest.mark.requires_soc("Ascend910B", "Ascend910C")
+def test_torch_compile_fullgraph_zero_breaks(aot_runtime, backend):
     import torch_npu  # noqa: F401
 
     def fn(x, qw, qs, bw, bs, cw, al, dt, gn, ow, os_, cc, sc, si, hi, qsl):
@@ -233,9 +236,18 @@ def test_torch_compile_fullgraph_zero_breaks(backend):
 
     c["conv_cache"].copy_(cc_orig)
     c["ssm_cache"].copy_(sc_orig)
-    compiled = torch.compile(fn, backend=backend, fullgraph=True)
-    y_comp = compiled(*[c[k] for k in TENSORS])
-    torch.npu.synchronize()
+    # npugraph_ex checkpoints its memory pool immediately after capture.
+    # Queued ACLNN submissions can still hold events on those blocks.
+    queue = torch.npu.get_task_queue_enable() if backend == "npugraph_ex" else None
+    try:
+        if queue:
+            torch.npu.set_task_queue_enable(0)
+        compiled = torch.compile(fn, backend=backend, fullgraph=True)
+        y_comp = compiled(*[c[k] for k in TENSORS])
+        torch.npu.synchronize()
+    finally:
+        if queue:
+            torch.npu.set_task_queue_enable(queue)
     assert torch.equal(y_comp, y_eager)
     assert torch.equal(c["conv_cache"], cc_ref)
     assert torch.equal(c["ssm_cache"], sc_ref)
@@ -270,7 +282,8 @@ def test_torch_compile_fullgraph_zero_breaks(backend):
         ),
     ],
 )
-def test_npu_graph_padded_tokens_and_empty_requests(cfg, n_cap, t_real, pad_starts, pad_slots, pad_init):
+@pytest.mark.requires_soc("Ascend910B", "Ascend910C")
+def test_npu_graph_padded_tokens_and_empty_requests(aot_runtime, cfg, n_cap, t_real, pad_starts, pad_slots, pad_init):
     import torch_npu  # noqa: F401
 
     t_cap = cfg["T"]
@@ -340,7 +353,8 @@ def test_npu_graph_padded_tokens_and_empty_requests(cfg, n_cap, t_real, pad_star
     assert torch.equal(c["ssm_cache"], sc_orig)
 
 
-def test_prevalidated_device_metadata_zero_per_layer_transfer(monkeypatch):
+@pytest.mark.requires_soc("Ascend910B", "Ascend910C")
+def test_prevalidated_device_metadata_zero_per_layer_transfer(aot_runtime, monkeypatch):
     import torch_npu  # noqa: F401
 
     c = _make_case(

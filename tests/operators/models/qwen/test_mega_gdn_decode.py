@@ -185,7 +185,7 @@ def _assert_caches(actual, expected):
         dict(geometry=(2560, 16, 48), lengths=(65,), pages=(1,), window=65, checkpoint_fp32=True),
     ],
 )
-def test_device_state_aliases(configuration):
+def test_device_state_aliases(aot_runtime, configuration):
     import torch_npu
 
     assert torch.npu.is_available(), "The mega_gdn_decode device test requires an Ascend910B or Ascend910C"
@@ -225,7 +225,7 @@ def test_device_state_aliases(configuration):
         dict(geometry=(2048, 16, 32), lengths=(67,), pages=(11,), window=67, checkpoint_fp32=True),
     ],
 )
-def test_paged_device_aliases(configuration):
+def test_paged_device_aliases(aot_runtime, configuration):
     import torch_npu
 
     cpu, options = cpu_inputs(**configuration)
@@ -244,7 +244,7 @@ def test_paged_device_aliases(configuration):
 @pytest.mark.real_compile
 @pytest.mark.requires_soc("Ascend910B", "Ascend910C")
 @pytest.mark.parametrize("layout", [(True, False, False), (False, True, True), (True, True, True)])
-def test_paged_different_strides(layout):
+def test_paged_different_strides(aot_runtime, layout):
     import torch_npu
 
     cpu, options = cpu_inputs(lengths=(1, 3), pages=(19, 2), checkpoint_fp32=True, window=4)
@@ -270,7 +270,7 @@ def test_paged_different_strides(layout):
 
 @pytest.mark.real_compile
 @pytest.mark.requires_soc("Ascend910B", "Ascend910C")
-def test_paged_overlap_and_alignment_rejected():
+def test_paged_overlap_and_alignment_rejected(aot_runtime):
     import torch_npu
 
     cpu, options = cpu_inputs()
@@ -305,7 +305,7 @@ def test_paged_overlap_and_alignment_rejected():
         dict(geometry=(2048, 16, 32), lengths=(17,), pages=(1,), window=17, modes=(False, False, False)),
     ],
 )
-def test_stable_softplus_large_negative(configuration):
+def test_stable_softplus_large_negative(aot_runtime, configuration):
     import torch_npu
 
     cpu, options = cpu_inputs(**configuration)
@@ -325,7 +325,7 @@ def test_stable_softplus_large_negative(configuration):
 @pytest.mark.real_compile
 @pytest.mark.requires_soc("Ascend910B", "Ascend910C")
 @pytest.mark.parametrize("length,window", [(4, 4), (17, 17)])
-def test_tiny_gated_eps_stays_finite(length, window):
+def test_tiny_gated_eps_stays_finite(aot_runtime, length, window):
     import torch_npu
 
     cpu, options = cpu_inputs(geometry=(2048, 16, 32), lengths=(length,), pages=(1,), window=window)
@@ -341,7 +341,7 @@ def test_tiny_gated_eps_stays_finite(length, window):
 
 @pytest.mark.real_compile
 @pytest.mark.requires_soc("Ascend910B", "Ascend910C")
-def test_aclnn_host_rejects_malformed_inputs():
+def test_aclnn_host_rejects_malformed_inputs(aot_runtime):
     import ctypes
     import os
     from pathlib import Path
@@ -353,17 +353,19 @@ def test_aclnn_host_rejects_malformed_inputs():
     _ = mega_gdn_decode(*args, backend="ascendc")
     torch.npu.synchronize()
 
-    opapi_path = None
-    for root in os.environ.get("ASCEND_CUSTOM_OPP_PATH", "").split(":"):
-        cand = Path(root) / "op_api" / "lib" / "libcust_opapi.so"
-        if cand.is_file():
-            opapi_path = cand
-            break
-    if opapi_path is None:
-        pytest.skip("libcust_opapi.so not found in ASCEND_CUSTOM_OPP_PATH")
+    # Each bundled operator has its own library with the same basename.
+    for root in os.environ.get("ASCEND_CUSTOM_OPP_PATH", "").split(os.pathsep):
+        if not root:
+            continue
+        candidate = Path(root) / "op_api/lib/libcust_opapi.so"
+        if candidate.is_file():
+            opapi = ctypes.CDLL(str(candidate))
+            if hasattr(opapi, "aclnnMegaGdnDecodeGetWorkspaceSize"):
+                break
+    else:
+        pytest.fail("No registered libcust_opapi.so exports aclnnMegaGdnDecodeGetWorkspaceSize")
 
     acl = ctypes.CDLL("libopapi.so")
-    opapi = ctypes.CDLL(str(opapi_path))
     acl.aclCreateTensor.argtypes = [
         ctypes.POINTER(ctypes.c_int64),
         ctypes.c_uint64,
@@ -446,7 +448,7 @@ def test_aclnn_host_rejects_malformed_inputs():
 @pytest.mark.real_compile
 @pytest.mark.requires_soc("Ascend910B", "Ascend910C")
 @pytest.mark.parametrize("fp32", [False, True])
-def test_paged_graph_reuses_slots(fp32):
+def test_paged_graph_reuses_slots(aot_runtime, fp32):
     import torch_npu
 
     cpu, options = cpu_inputs(

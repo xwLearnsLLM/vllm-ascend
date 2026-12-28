@@ -69,6 +69,7 @@ def test_reference_refill_skips_invalid_source_and_destination_rows():
     assert torch.equal(refilled, before)
 
 
+@pytest.mark.requires_soc("Ascend950")
 def test_invalid_source_does_not_pollute_hot(npu_runtime):
     """Kernel refill must skip a live column whose Host source is invalid."""
     import torch

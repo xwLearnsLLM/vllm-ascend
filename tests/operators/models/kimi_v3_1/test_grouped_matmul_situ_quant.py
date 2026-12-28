@@ -57,7 +57,7 @@ def test_model_call_auto_dispatch(npu_runtime, e, m, transposed, fmt):
 @pytest.mark.requires_soc("Ascend950")
 @pytest.mark.real_compile
 @pytest.mark.parametrize("group_list_type", [0, 1])
-def test_out_stream_and_invalid_routing(npu_runtime, group_list_type):
+def test_out_stream_and_invalid_routing(npu_runtime, group_list_type, monkeypatch):
     import flashinfer
     from flashinfer.operators.models.kimi_v3_1.grouped_matmul_situ_quant.cases import sample
 
@@ -71,6 +71,7 @@ def test_out_stream_and_invalid_routing(npu_runtime, group_list_type):
         for tensor, reference in zip(out, expected):
             assert torch.equal(tensor.cpu().view(torch.uint8), reference.view(torch.uint8))
         # Keep the final endpoint or total valid while introducing a negative count.
+        monkeypatch.setenv("FLASHINFER_NPU_VALIDATE_VALUES", "1")
         invalid = [2, 1] + [14] * 12 if group_list_type == 0 else [15, -1] + [0] * 12
         bad_args = (*args[:4], torch.tensor(invalid, device=args[0].device, dtype=torch.int64))
         with pytest.raises(ValueError, match="partition"):

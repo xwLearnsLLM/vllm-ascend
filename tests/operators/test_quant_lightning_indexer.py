@@ -15,18 +15,7 @@ from flashinfer.operators.attention.quant_lightning_indexer.cases import (
 )
 
 
-def _has_ascend950():
-    try:
-        import torch_npu  # noqa: F401
-    except (ImportError, OSError):
-        return False
-    if not torch.npu.is_available():
-        return False
-    name = torch.npu.get_device_name(0)
-    return "950" in name or "Ascend950" in name
-
-
-NPU950 = pytest.mark.skipif(not _has_ascend950(), reason="requires Ascend950 NPU")
+NPU950 = pytest.mark.requires_soc("Ascend950")
 
 
 def _compute_visible_lens(args, kwargs):

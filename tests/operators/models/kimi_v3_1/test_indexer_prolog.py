@@ -46,6 +46,7 @@ def test_torch_op_registration_and_requirement_names():
         assert name in schema, name
 
 
+@pytest.mark.requires_soc("Ascend950")
 def test_deterministic_outputs_and_cache(npu_runtime):
     torch, torch_npu = npu_runtime
     args_a, options_a, _ = cases.sample(torch, torch_npu, tokens=32)
@@ -61,6 +62,7 @@ def test_deterministic_outputs_and_cache(npu_runtime):
     assert torch.equal(args_a[10].cpu(), args_b[10].cpu())
 
 
+@pytest.mark.requires_soc("Ascend950")
 def test_cache_is_scattered_in_place(npu_runtime):
     torch, torch_npu = npu_runtime
     args, options, _ = cases.sample(torch, torch_npu, tokens=32)

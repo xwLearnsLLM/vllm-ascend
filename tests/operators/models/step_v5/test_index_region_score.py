@@ -13,6 +13,7 @@ def test_numerical_acceptance(npu_runtime, aot_runtime, configuration):
     check_public_case(npu_runtime, OP, configuration)
 
 
+@pytest.mark.requires_soc("Ascend950")
 @pytest.mark.parametrize(
     "history,top_k",
     [(2, 1), (32, 64), (1024, 512), (8192, 512), (16384, 1024), (32768, 512), (50000, 1024), (65536, 4096)],

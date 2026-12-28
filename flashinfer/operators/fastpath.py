@@ -4,6 +4,7 @@ import inspect
 import os
 import sys
 import threading
+from enum import IntEnum
 
 from .. import config
 from ..runtime.schema import GraphCapability
@@ -78,6 +79,7 @@ class _Plan:
     __slots__ = (
         "op",
         "names",
+        "positional_count",
         "index",
         "defaults",
         "required",
@@ -101,6 +103,7 @@ class _Plan:
         self.op = operator.op
         self.has_value_check = operator.validate_values is not None
         self.names = tuple(name for _, name, _, _ in declarations)
+        self.positional_count = sum(not keyword_only for _, _, _, keyword_only in declarations)
         self.index = {name: i for i, name in enumerate(self.names)}
         self.defaults = tuple(default for _, _, default, _ in declarations)
         self.required = tuple(default is inspect.Parameter.empty for _, _, default, _ in declarations)
@@ -118,8 +121,7 @@ class _Plan:
         self.format_free = None
 
     def bind(self, args, kwargs):
-        names = self.names
-        if len(args) > len(names):
+        if len(args) > self.positional_count:
             raise _Ineligible("too many positional arguments")
         values = list(args) + list(self.defaults[len(args) :])
         out = None
@@ -149,6 +151,9 @@ class _Plan:
         for position, missing in enumerate(self.required):
             if missing and values[position] is inspect.Parameter.empty:
                 raise _Ineligible("required argument missing")
+            # Match the integer conversion performed by torch.ops before ACLNN validation.
+            if isinstance(values[position], IntEnum):
+                values[position] = int(values[position])
         return values, out
 
 
@@ -720,7 +725,7 @@ def _build_hot(plan, torch, torch_npu, context, query, format_free):
     names = plan.names
     defaults = plan.defaults
     positions = tuple(enumerate(plan.tensor_flags))
-    argument_count = len(names)
+    positional_count = plan.positional_count
     needs_capture_probe = plan.needs_capture_probe
     missing = inspect.Parameter.empty
     framework_defaults = _FRAMEWORK_DEFAULTS
@@ -736,13 +741,13 @@ def _build_hot(plan, torch, torch_npu, context, query, format_free):
         validate = definition(plan.op).validate_values
 
     def hot(args, kwargs):
+        if compiling is not None and compiling():
+            return MISS
         if get_registry() is not built_registry or built_registry._revision != built_revision or not env_matches():
             return _SLOW
-        if compiling is not None and compiling():
-            return _SLOW
         given = len(args)
-        if given > argument_count:
-            return _SLOW
+        if given > positional_count:
+            return MISS
         values = list(args) + list(defaults[given:])
         out = None
         if kwargs:
@@ -894,6 +899,9 @@ def fast_call(op, args, kwargs):
         _get_registry = get_global_registry
         _current_hardware = current_hardware
         _is_compiling = getattr(torch.compiler, "is_compiling", None)
+    # Dynamo cannot trace the scoped registry's ContextVar.get().
+    if _is_compiling is not None and _is_compiling():
+        return MISS
     registry = _get_registry()
     context = _context_token(registry)
     if plan.context != context:
@@ -910,9 +918,6 @@ def fast_call(op, args, kwargs):
         _counters[2] += 1
         _note(plan.ineligible_reason)
         return MISS
-    if _is_compiling is not None and _is_compiling():
-        return MISS
-
     try:
         hardware = _current_hardware()
         sole = (context, hardware.soc_model)

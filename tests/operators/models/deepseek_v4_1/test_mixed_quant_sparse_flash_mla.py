@@ -148,6 +148,7 @@ def _require_npu():
         pytest.skip("torch_npu not available")
 
 
+@pytest.mark.requires_soc("Ascend950")
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize(
     "with_cmp,ori_win_right,return_lse",
@@ -205,6 +206,7 @@ def test_npu_numerical_acceptance(with_cmp, ori_win_right, return_lse, dtype):
         assert torch.allclose(lse.cpu(), ref_lse, atol=0.15, rtol=0.05)
 
 
+@pytest.mark.requires_soc("Ascend950")
 def test_graph_capture_replay_matches_eager():
     _require_npu()
     args = _build_inputs("npu", with_cmp=True, seed=99)
@@ -270,6 +272,7 @@ def test_noncontiguous_pa_bbnd_axis0_contract_and_rejections():
         OPERATOR.infer(bad_inner, {})
 
 
+@pytest.mark.requires_soc("Ascend950")
 @pytest.mark.parametrize("with_cmp", [False, True])
 def test_npu_noncontiguous_pa_bbnd_axis0(with_cmp):
     _require_npu()

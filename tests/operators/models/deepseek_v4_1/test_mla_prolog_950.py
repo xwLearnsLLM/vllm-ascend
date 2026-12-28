@@ -171,6 +171,7 @@ def test_norm_eps_is_applied(npu_runtime, tokens):
     assert torch.equal(actual_cache, updated.view(torch.uint8).view(-1, cases.KV_CACHE_ROW_BYTES))
 
 
+@pytest.mark.requires_soc("Ascend950")
 def test_kv_cache_update_skip(npu_runtime):
     torch, torch_npu = npu_runtime
     args, options, expected, expected_cache = cases.sample_with_cache(torch, torch_npu, tokens=32)

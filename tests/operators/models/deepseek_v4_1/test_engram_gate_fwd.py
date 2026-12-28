@@ -143,6 +143,7 @@ def test_runner_compilation_cache_separates_attributes(monkeypatch):
     assert all(args[-1] == "NOTALLOC_KEEP" for args in compiled[3:])
 
 
+@pytest.mark.requires_soc("Ascend950")
 @pytest.mark.parametrize(("tokens", "masked"), ((6, False), (96, False), (384, True)))
 def test_inplace_matches_out_of_place(npu_runtime, tokens, masked):
     torch, _ = npu_runtime

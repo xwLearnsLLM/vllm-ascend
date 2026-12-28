@@ -31,7 +31,7 @@ def npu_runtime(device_runtime):
         torch.npu.set_option({"ALLOW_INTERNAL_FORMAT": previous.decode("ascii")})
 
 
-def _prepare_local_aot(root):
+def _prepare_local_aot(root, target=None):
     from flashinfer.aclnn.build import build_adapter
     from flashinfer.aot.build import build_production_packages
     from flashinfer.runtime import Backend, current_hardware, get_global_registry
@@ -40,7 +40,7 @@ def _prepare_local_aot(root):
     adapter = os.environ.get("FLASHINFER_OPERATOR_TEST_ADAPTER")
     if release is None:
         release = root / "release"
-        target = current_hardware().soc_model
+        target = target or current_hardware().soc_model
         kernel_ids = tuple(
             d.kernel_id
             for d in get_global_registry().descriptors()
@@ -77,10 +77,12 @@ def pytest_runtestloop(session):
     temporary = TemporaryDirectory(prefix="flashinfer-operator-tests-")
     session.config.add_cleanup(temporary.cleanup)
     root = Path(temporary.name)
-    release = _prepare_local_aot(root)
+    soc = session.config.getoption("--soc")
+    if soc in (None, "auto", "all"):
+        soc = current_hardware().soc_model
+    release = _prepare_local_aot(root, soc)
     session.config._flashinfer_operator_release = release
     index = AotPackageIndex(roots=release["FLASHINFER_AOT_PATHS"].split(os.pathsep))
-    soc = current_hardware().soc_model
     vendors = []
     for impl in implementations(backend="ascendc"):
         if impl.native.target_soc != soc:

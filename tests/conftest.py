@@ -58,10 +58,13 @@ def pytest_collection_modifyitems(config, items):
     config._flashinfer_soc_scope = (target, len(incompatible))
 
 
-def pytest_collection_finish(session):
+def pytest_runtestloop(session):
+    # CANN snapshots custom vendors on device initialization. The operators
+    # tryfirst hook publishes the selected AOT packages before this hook runs.
     target = session.config.getoption("--soc")
     if target in (None, "auto", "all") or session.config.getoption("collectonly"):
         return
+    _select_device()
     from flashinfer.runtime import current_hardware
 
     actual = current_hardware().soc_model
@@ -79,6 +82,11 @@ def pytest_terminal_summary(terminalreporter, config):
 
 
 def pytest_sessionstart(session):
+    if session.config.getoption("--soc") in (None, "auto", "all") and not session.config.getoption("collectonly"):
+        _select_device()
+
+
+def _select_device():
     """Opt in to a free test device without hiding any visible devices."""
     value = os.environ.get("FLASHINFER_TEST_NPU_DEVICE")
     if value is not None:

@@ -10,6 +10,7 @@ from tests.operators.conftest import public_cases
 
 OP = "attention.mla_prolog_opt"
 BACKEND = "catlass_dsl"
+pytestmark = pytest.mark.requires_soc("Ascend950")
 
 
 def _check_cache(torch, output, golden, indices):

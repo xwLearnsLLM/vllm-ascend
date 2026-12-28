@@ -44,7 +44,7 @@ def test_model_namespace_exposure():
 
     assert hasattr(flashinfer.deepseek_v4_1, "mega_mhc")
     assert not hasattr(flashinfer, "mega_mhc")
-    assert not hasattr(flashinfer.deepseek, "mega_mhc")
+    assert not hasattr(getattr(flashinfer, "deepseek", None), "mega_mhc")
 
 
 def _signature():
@@ -993,6 +993,7 @@ def test_fp4_host_out(monkeypatch, fp8_layout, fp4_layout):
         (96, 5120, True, False, "row", "row"),
     ],
 )
+@pytest.mark.requires_soc("Ascend950")
 def test_fp4_device(npu_runtime, monkeypatch, tokens, hidden, bf16, fp8, layout8, layout4):
     from flashinfer.deepseek_v4_1 import mega_mhc
 
@@ -1036,6 +1037,7 @@ def test_fp4_signed_zero():
 
 @pytest.mark.parametrize("dynamic", [False, True])
 @pytest.mark.parametrize("with_out", [False, True])
+@pytest.mark.requires_soc("Ascend950")
 def test_fp4_compile(npu_runtime, monkeypatch, dynamic, with_out):
     from flashinfer.deepseek_v4_1 import mega_mhc
     from flashinfer.operators.models.deepseek_v4_1.mega_mhc.operator import sf_storage_shape

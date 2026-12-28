@@ -32,17 +32,13 @@ for _module, _env, _default in (
 from test_quant_lightning_indexer_edges_npu import SENTINEL, build_case, context_patterns, run_operator, time_us  # noqa: E402
 from test_quant_lightning_indexer_edges_npu import logits as qli_logits  # noqa: E402
 
-try:
-    import deep_gemm
-    import deep_select
-except ImportError as exc:  # pragma: no cover
-    raise SystemExit(f"DeepInfer QLI chain unavailable: {exc}")
-
 BLOCK_SIZE = 8
 CANDIDATES = 2048
 
 
 def deepinfer_logits(q_data, q_sf, weights, kv_cache, table, indices, context_lens, kvlen):
+    import deep_gemm
+
     context = context_lens.clamp(min=0).contiguous().view(-1, 1)
     block_table = table.repeat_interleave(6, 0).contiguous()
     schedule = deep_gemm.get_paged_mqa_logits_metadata(context, q_data.shape[2], indices)
@@ -81,6 +77,8 @@ def deepinfer_block_priorities(logits, context_lens):
 
 def deepinfer_selection(logits, context_lens, topk=512):
     """Token TopK and candidate blocks the way ``MQA._topk_decode`` calls them."""
+    import deep_select
+
     values, token_indices = deep_select.topk(
         logits,
         topk,
@@ -149,6 +147,13 @@ def main():
     parser.add_argument("--kvlen", type=int, default=65536)
     parser.add_argument("--timing", action="store_true")
     args = parser.parse_args()
+    # Only this manual comparison requires DeepInfer. Pytest also imports this file.
+    try:
+        import deep_gemm
+        import deep_select
+    except ImportError as exc:
+        raise SystemExit(f"DeepInfer QLI chain unavailable: {exc}") from exc
+
     device = torch.device("npu:0")
     torch.npu.set_device(0)
     batch, kvlen = args.batch, args.kvlen
