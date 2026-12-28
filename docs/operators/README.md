@@ -74,6 +74,7 @@
 | 算子 | SoC | 说明 |
 | --- | --- | --- |
 | [`indexer_prolog`](models/kimi_v3_1/indexer_prolog.md) | A5 | Kimi V3.1 decode 的 indexer prologue 融合，T=1..256，权重输出支持 BF16/FP32 |
+| [`kv_quant_sparse_flash_attention`](models/kimi_v3_1/kv_quant_sparse_flash_attention.md) | A5 | Kimi LTP/DCP 统一分页量化稀疏注意力，CATLASS DSL 实现 |
 | [`grouped_matmul_situ_quant`](models/kimi_v3_1/grouped_matmul_situ_quant.md) | A5 | 用于 Kimi V3.1 MoE 推理，融合分组矩阵乘、反量化、SiTU 激活和 MXFP8 动态量化 |
 
 ### Step V5
