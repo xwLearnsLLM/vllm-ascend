@@ -7,7 +7,7 @@ from flashinfer.operators.models.glm_v5.mixed_qsfa_gather.operator import (
     KV_QUANTIZATION,
     OPERATOR,
 )
-from flashinfer.runtime import CapabilityCase, KernelConstraints
+from flashinfer.runtime import CapabilityCase, GraphCapability, KernelConstraints
 
 from .runner import Runner
 
@@ -21,6 +21,7 @@ IMPLEMENTATION = CatlassDslImplementation(
     operator=OPERATOR,
     kernel_id=KERNEL_ID,
     target_soc="Ascend950",
+    graph_capability=GraphCapability.CAPTURE_SAFE,
     source=PythonKernel(language="catlass_dsl"),
     runner_factory=Runner,
     constraints=KernelConstraints(dtype_signatures=DTYPE_SIGNATURES),
