@@ -760,6 +760,51 @@ def _scan_block(
     tla.set_flag(free)
 
 
+# For a full 16K row, _page_range permutes eight complete 2048-score pages.
+# Stable filtering leaves one ascending run per nonempty page, even for cutoff ties.
+# Reuse 96 bytes of sort scratch for the half-open runs and their destination shifts.
+@tla.jit
+def _reorder_pages(source, sorted_idx, data, out_data_sorted, cache, sort_tmp, return_value):
+    starts = _view(sort_tmp, 0, 8, tla.Int32)
+    stops = _view(sort_tmp, 32, 8, tla.Int32)
+    shifts = _view(sort_tmp, 64, 8, tla.Int32)
+    with tla.vec.func(mode="simt", thread_block_dim=512):
+        tid, _, _ = tla.arch.thread_idx()
+        if tid < 8:
+            starts[tid] = tla.Int32(0)
+            stops[tid] = tla.Int32(0)
+        pos = source[tid].to(tla.Int32)
+        page = pos >> 11
+        prev = source[tla.where(tid == 0, 0, tid - 1)].to(tla.Int32) >> 11
+        following = source[tla.where(tid == 511, 511, tid + 1)].to(tla.Int32) >> 11
+        tla.arch.sync_threads()
+        if tid == 0 or prev != page:
+            starts[page] = tid
+        if tid == 511 or following != page:
+            stops[page] = tid + 1
+        tla.arch.sync_threads()
+        # Empty pages contribute zero. The whole first warp participates in the scan.
+        if tid < 32:
+            begin = tla.Int32(0)
+            count = tla.Int32(0)
+            if tid < 8:
+                begin = starts[tid].to(tla.Int32)
+                count = stops[tid].to(tla.Int32) - begin
+            prefix = count
+            for step in tla.range_constexpr(3):
+                delta = 1 << step
+                prior = tla.arch.shuffle_sync_up(prefix, delta)
+                prefix = prefix + tla.where(tid >= delta, prior, 0)
+            if tid < 8:
+                shifts[tid] = prefix - count - begin
+        tla.arch.sync_threads()
+        # Move indices and optional BF16 payloads together, preserving the order within a run.
+        dest = tid + shifts[page].to(tla.Int32)
+        sorted_idx[dest] = cache[pos >> 3].to(tla.Int32) * 8 + (pos & 7)
+        if tla.const_expr(return_value):
+            out_data_sorted[dest] = data[tid].to(tla.Int16)
+
+
 # Undo the scan permutation, optionally restore candidate IDs, then write indices and aligned values.
 @tla.jit
 def _writeback(
@@ -796,6 +841,11 @@ def _writeback(
     out_data_sorted = _window(tla.recast_ptr(high_id.ptr, dtype=tla.Int16), k)
 
     did_sort = tla.Int32(0)
+    # Only the fused K512/S8/C2048 path has a page-aligned 16K maximum.
+    # Shorter rows can split a page during warmup and require the general sort.
+    use_pages = tla.Int32(0)
+    if tla.const_expr(restore and sorted_index and k == 512):
+        use_pages = tla.Int32(1) if valid == 8 * _PAGE else tla.Int32(0)
     if valid > k:
         tla.set_flag(page_map_ready)
         tla.wait_flag(page_map_ready)
@@ -804,13 +854,14 @@ def _writeback(
         # Rows covered by warmup alone were scanned in order and need no index sort.
         if tla.const_expr(sorted_index and k > 1):
             if pages > warm:
-                tla.pipe_barrier(tla.pipes.ALL)
-                _ds_sort_indices(source.ptr, sorted_idx.ptr, perm.ptr, sort_tmp, tla.Int32(k))
-                tla.pipe_barrier(tla.pipes.ALL)
                 did_sort = tla.Int32(1)
-                if tla.const_expr(return_value):
-                    with tla.vec.func(mode="simd"):
-                        _ds_get_sorted_value_vf(data.ptr, out_data_sorted.ptr, perm.ptr, tla.Int32(k))
+                if use_pages == 0:
+                    tla.pipe_barrier(tla.pipes.ALL)
+                    _ds_sort_indices(source.ptr, sorted_idx.ptr, perm.ptr, sort_tmp, tla.Int32(k))
+                    tla.pipe_barrier(tla.pipes.ALL)
+                    if tla.const_expr(return_value):
+                        with tla.vec.func(mode="simd"):
+                            _ds_get_sorted_value_vf(data.ptr, out_data_sorted.ptr, perm.ptr, tla.Int32(k))
 
     if tla.const_expr(restore):
         # The stage buffers are idle after sort. Reuse their tail for 2048 block IDs.
@@ -820,16 +871,19 @@ def _writeback(
         tla.copy(cache, _window(index_map.ptr + row * 2048, 2048))
         tla.set_flag(loaded)
         tla.wait_flag(loaded)
-        with tla.vec.func(mode="simt", thread_block_dim=256):
-            tid, _, _ = tla.arch.thread_idx()
-            # Skip padding. The low three bits encode the token within a candidate block.
-            for i in tla.range(tid, min(valid, k), 256):
-                if did_sort != 0:
-                    pos = sorted_idx[i].to(tla.Int32)
-                    sorted_idx[i] = cache[pos >> 3].to(tla.Int32) * 8 + (pos & 7)
-                else:
-                    local = source[i].to(tla.Int32)
-                    source[i] = cache[local >> 3].to(tla.Int32) * 8 + (local & 7)
+        if use_pages != 0:
+            _reorder_pages(source, sorted_idx, data, out_data_sorted, cache, sort_tmp, return_value)
+        else:
+            with tla.vec.func(mode="simt", thread_block_dim=256):
+                tid, _, _ = tla.arch.thread_idx()
+                # Skip padding. The low three bits encode the token within a candidate block.
+                for i in tla.range(tid, min(valid, k), 256):
+                    if did_sort != 0:
+                        pos = sorted_idx[i].to(tla.Int32)
+                        sorted_idx[i] = cache[pos >> 3].to(tla.Int32) * 8 + (pos & 7)
+                    else:
+                        local = source[i].to(tla.Int32)
+                        source[i] = cache[local >> 3].to(tla.Int32) * 8 + (local & 7)
         tla.pipe_barrier(tla.pipes.ALL)
     tla.set_flag(output_ready)
     tla.wait_flag(output_ready)
@@ -1188,14 +1242,15 @@ def _launch_select(logits, visible_lengths, *, topk, return_value, sorted_index,
     rows, width = logits.shape
     device = logits.device
     restore = candidate_blocks is not None
-    indices = torch.empty((rows, topk), device=device, dtype=torch.int32)
-    values = torch.empty((rows, topk), device=device, dtype=torch.bfloat16) if return_value else None
+    indices = logits.new_empty((rows, topk), dtype=torch.int32)
+    values = logits.new_empty((rows, topk)) if return_value else None
     if rows:
         with metadata_device(device):
-            launch = dict(block_num=rows, stream=metadata_stream(device))
             # The five-pointer ABI uses ignored placeholders for disabled value and restore paths.
             value_arg = values if return_value else logits
             map_arg = candidate_blocks if restore else indices
             artifact = _artifact(device, _rows_extent(rows), width, topk, return_value, sorted_index, restore)
-            artifact(logits, visible_lengths, indices, value_arg, map_arg, **launch)
+            artifact(
+                logits, visible_lengths, indices, value_arg, map_arg, block_num=rows, stream=metadata_stream(device)
+            )
     return indices, values

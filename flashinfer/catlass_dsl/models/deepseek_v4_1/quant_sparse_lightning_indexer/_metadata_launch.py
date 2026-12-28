@@ -11,13 +11,70 @@
 
 from contextlib import nullcontext
 from ctypes import addressof, c_uint64, sizeof
+from dataclasses import replace
+from functools import lru_cache
+import hashlib
+import importlib.util
+from pathlib import Path
+from threading import Lock
 
 import torch
+
+from flashinfer.catlass_dsl._launcher import _LauncherBuild
 
 try:
     from torch_npu._C import _npu_getCurrentRawStream
 except ImportError:
     _npu_getCurrentRawStream = None
+
+
+class QsliLauncherBuild(_LauncherBuild):
+    """Build the optional QSLI binding independently from the queued launcher."""
+
+    backend_id = "catlass_dsl_qsli"
+    path = (
+        "csrc/catlass_dsl/models/deepseek_v4_1/quant_sparse_lightning_indexer/"
+        "quant_sparse_lightning_indexer_launcher.cpp"
+    )
+    module = "_flashinfer_catlass_dsl_qsli"
+    kernel_id = "catlass_dsl/qsli_host"
+
+    def __init__(self):
+        from flashinfer._resources import data_root, source_root
+
+        super().__init__()
+        root = source_root() or (data_root() / "build")
+        self.source = (root / self.path).read_bytes()
+
+    def declare(self):
+        # Inherit toolchain and ABI fingerprints, and identify the private source.
+        base = super().declare()
+        driver = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+        return replace(
+            base,
+            source=replace(base.source, locator=self.path),
+            input_fingerprints=base.input_fingerprints + (("qsli_driver", driver),),
+            kernel_id=self.kernel_id,
+            output_path=self.module + ".so",
+            entry_points=("PyInit_" + self.module,),
+        )
+
+
+_binding_lock = Lock()
+
+
+@lru_cache(maxsize=1)
+def load_qsli_launcher():
+    from flashinfer.jit.build import _build_record
+    from flashinfer.jit.cache import DiskJitBuildStore
+
+    builder = QsliLauncherBuild()
+    store = DiskJitBuildStore()
+    record = _build_record(builder.declare(), backend=builder, store=store)
+    spec = importlib.util.spec_from_file_location(builder.module, store.artifact_path(record))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def metadata_device(device):
@@ -111,4 +168,5 @@ def bind_metadata_kernel(artifact, argument_count, *, trailing_i32=False):
         if status:
             check_acl_errors(status, "acl.rt.launch_kernel_with_host_args")
 
+    launch.qsli_handle = function_handle
     return launch

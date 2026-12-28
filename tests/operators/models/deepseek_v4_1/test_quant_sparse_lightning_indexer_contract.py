@@ -45,7 +45,7 @@ def test_public_namespace_and_runner():
     )
     assert parameters["topk"].default == 512
     descriptor = IMPLEMENTATION.bind()
-    assert descriptor.kernel_id == "catlass_dsl/deepseek_v4_1/qsli/Ascend950"
+    assert descriptor.kernel_id == "catlass_dsl/deepseek_v4_1/quant_sparse_lightning_indexer/Ascend950"
     assert descriptor.op == operator.op
     assert inspect.signature(quant_sparse_lightning_indexer_metadata).parameters["compact_lens"].default is None
 

@@ -22,7 +22,7 @@ def _runner(_descriptor):
 # per call because a blanket contiguity requirement would reject padded caches.
 IMPLEMENTATION = CatlassDslImplementation(
     operator=OPERATOR,
-    kernel_id="catlass_dsl/deepseek_v4_1/qsli/Ascend950",
+    kernel_id="catlass_dsl/deepseek_v4_1/quant_sparse_lightning_indexer/Ascend950",
     target_soc="Ascend950",
     support=Support(
         soc_models=("Ascend950",),

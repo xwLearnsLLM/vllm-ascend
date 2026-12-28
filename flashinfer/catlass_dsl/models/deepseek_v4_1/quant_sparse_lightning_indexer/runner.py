@@ -67,6 +67,39 @@ def _num_ai_cores(device):
     return int(torch.npu.get_device_properties(device).cube_core_num)
 
 
+model_profile = None
+
+
+@lru_cache(maxsize=1)
+def _native():
+    """The optional native host binding uses the same CATLASS kernel handles."""
+    from ._metadata_launch import _binding_lock, load_qsli_launcher
+
+    global model_profile
+    try:
+        with _binding_lock:
+            module = load_qsli_launcher()
+            model_profile = module.profile
+            return module
+    except (ImportError, OSError, RuntimeError) as exc:
+        # A machine with only the DSL toolchain can still run the Python launcher.
+        import logging
+
+        logging.getLogger(__name__).debug("QSLI native launcher unavailable: %s", exc)
+        return None
+
+
+@lru_cache(maxsize=128)
+def _model_geometry(rows, cores):
+    return _QsliConfig(rows, 2048, 8, 128, cores, torch.int8, 16384)
+
+
+def _model_config(cfg):
+    return (
+        cfg.rows <= 384 and cfg.capacity == 2048 and cfg.block == 8 and cfg.page_kv == 128 and cfg.cores in (28, 32, 36)
+    )
+
+
 def quant_sparse_lightning_indexer_metadata(
     context_lens,
     block_table,
@@ -109,6 +142,33 @@ def quant_sparse_lightning_indexer_metadata(
             "and align to page_kv/sparse_block_kv"
         )
     device = sparse_kv_block_indices.device
+    # Warm fused plan. The native binding rechecks all input shapes,
+    # dtypes and devices before it allocates or enqueues anything.
+    if (
+        capacity == 2048
+        and sparse_block_kv == 8
+        and page_kv == 128
+        and rows <= 384
+        and device.type == "npu"
+        and compact_lens is not None
+        and type(sparse_kv_block_indices) is torch.Tensor
+        and type(context_lens) is torch.Tensor
+        and type(indices) is torch.Tensor
+        and type(block_table) is torch.Tensor
+        and type(compact_lens) is torch.Tensor
+        and not torch.utils._python_dispatch.is_in_torch_dispatch_mode()
+    ):
+        _require_jit()
+        cores = _num_ai_cores(device)
+        if cores in (28, 32, 36) and _native() is not None:
+            planner, ring, _ = _backend()
+            prepared = planner.prepare_model(
+                _native(), context_lens, block_table, indices, sparse_kv_block_indices, compact_lens, rows, cores
+            )
+            if prepared is not None:
+                plan, words = prepared
+                snapshot = ring.ReferenceSparseKV(plan.physical_starts, plan.aiv_ranges, plan.split_kv, words, 8)
+                return _metadata(_model_geometry(rows, cores), sparse_kv_block_indices, compact_lens, plan, snapshot)
     if not isinstance(block_table, torch.Tensor) or block_table.ndim != 2 or block_table.stride(1) != 1:
         raise ValueError("block_table must be a row-major matrix with unit inner stride")
     if block_table.shape[0] != rows or block_table.stride(0) >= 2**32:
@@ -178,6 +238,10 @@ def quant_sparse_lightning_indexer_metadata(
     snapshot = ring.allocate_reference_sparse_kv(
         plan.physical_starts, plan.aiv_ranges, plan.split_kv, block=sparse_block_kv
     )
+    return _metadata(cfg, sparse_kv_block_indices, compact_lens, plan, snapshot)
+
+
+def _metadata(cfg, sparse_kv_block_indices, compact_lens, plan, snapshot):
     # Expose snapshot storage as opaque bytes without copying the packed KV.
     metadata = snapshot.words.view(torch.uint8)
     metadata._qsli_config = cfg
@@ -231,6 +295,21 @@ def quant_sparse_lightning_indexer(
     if not isinstance(q, tuple) or len(q) != 2:
         raise TypeError("q must be a tuple (q_data, q_sf)")
     q_data, q_sf = q
+    if (
+        topk == 512
+        and not return_value
+        and not return_logits
+        and model_profile is not None
+        and type(q_data) is torch.Tensor
+        and type(q_sf) is torch.Tensor
+        and type(kv_cache) is torch.Tensor
+        and type(weights) is torch.Tensor
+        and torch.npu.current_device() == metadata.device.index
+        and not torch.utils._python_dispatch.is_in_torch_dispatch_mode()
+    ):
+        result = run_model(state, q, kv_cache, weights, metadata)
+        if result is not None:
+            return result
     if q_data.ndim != 4 or q_data.shape[1] != 1:
         raise ValueError("q_data must be [num_q_tokens, 1, num_heads, qk_data_bytes]")
     rows, _, heads, qk_bytes = q_data.shape
@@ -306,6 +385,60 @@ def quant_sparse_lightning_indexer(
             for _, chunk in chunks:
                 chunk._paged_sparse_mqa_state = (chunk._qsli_config, False)
         metadata._paged_sparse_mqa_state = (cfg, False)
+    return result
+
+
+def run_model(state, query, kv, weights, meta):
+    """Submit a checked model layout. A miss returns before either kernel runs."""
+    cfg, first = state
+    # Chunked metadata has its own plan per slice. Only a single-slice
+    # snapshot can be submitted with one pair of compiled launchers.
+    attrs = vars(meta)
+    if not _model_config(cfg) or cfg is not attrs["_qsli_config"] or "_qsli_chunks" in attrs:
+        return None
+    snap = attrs["_qsli_snapshot"]
+    if snap.block != cfg.block:
+        return None
+    desc = None if first else attrs.get("_qsli_reuse")
+    if desc is not None and desc[0] is cfg and desc[1] == meta.device:
+        _, _, score, top, records, physical = desc
+    else:
+        planner, ring, select = _backend()
+        device = meta.device
+        score = ring.model_launcher(device, cfg.rows, first)
+        if not hasattr(score, "qsli_handle"):
+            return None
+        top = select._artifact(device, select._rows_extent(cfg.rows), 16384, 512, False, True, True)
+        if not hasattr(top, "qsli_handle"):
+            return None
+        _, _, records, physical = planner._plan_sizes(cfg.rows, cfg.capacity, cfg.block, cfg.cores, True)
+        # Bind the REUSE specialization when available, without triggering a
+        # compile on FIRST. The descriptor owns no tensors or stream addresses.
+        reuse = ring.model_launcher(device, cfg.rows, False) if first else score
+        if hasattr(reuse, "qsli_handle"):
+            meta._qsli_reuse = (cfg, device, reuse, top, records, physical)
+    result = _native().decode(
+        score.qsli_handle,
+        top.qsli_handle,
+        cfg.rows,
+        cfg.cores,
+        first,
+        records,
+        physical,
+        query[0],
+        query[1],
+        kv,
+        weights,
+        attrs["_qsli_candidates"],
+        attrs["_qsli_compact_lens"],
+        attrs["_qsli_plan"].mapping,
+        snap.physical_starts,
+        snap.aiv_ranges,
+        snap.split_kv,
+        snap.words,
+    )
+    if result is not None and first:
+        meta._paged_sparse_mqa_state = (cfg, False)
     return result
 
 

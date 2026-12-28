@@ -739,25 +739,34 @@ extern "C" [aicore] __attribute__((always_inline)) void qsli_convert_raw_half(
     Duplicate(zero, static_cast<int32_t>(0), all32);
     int32_t row = begin;
     const int32_t full_end = tokens < end ? tokens : end;
-    for (; row + 16 <= full_end; row += 16) {
-        RegTensor<int32_t> s0a, s1a, s0b, s1b;
-        LoadAlign<int32_t, DataCopyMode::DATA_BLOCK_COPY>(s0a, raw + row * 16, 2, all32);
-        LoadAlign<int32_t, DataCopyMode::DATA_BLOCK_COPY>(s1a, raw + row * 16 + 8, 2, all32);
-        LoadAlign<int32_t, DataCopyMode::DATA_BLOCK_COPY>(s0b, raw + (row + 8) * 16, 2, all32);
-        LoadAlign<int32_t, DataCopyMode::DATA_BLOCK_COPY>(s1b, raw + (row + 8) * 16 + 8, 2, all32);
-        StoreAlign(scratch + row * 8, s0a, all32);
-        StoreAlign(scratch + (512 + row) * 8, s1a, all32);
-        StoreAlign(scratch + (row + 8) * 8, s0b, all32);
-        StoreAlign(scratch + (512 + row + 8) * 8, s1b, all32);
-    }
-    // A split contains whole blocks of 8 or 16 tokens. At most one stripe remains.
-    if (row < full_end) {
-        RegTensor<int32_t> stripe0, stripe1;
-        LoadAlign<int32_t, DataCopyMode::DATA_BLOCK_COPY>(stripe0, raw + row * 16, 2, all32);
-        LoadAlign<int32_t, DataCopyMode::DATA_BLOCK_COPY>(stripe1, raw + row * 16 + 8, 2, all32);
+    // Each token contains two consecutive eight-word stripes. Read four
+    // tokens per register and interleave their stripes word by word:
+    // lane 16*t + 2*w + s reads word 16*t + 8*s + w. DeInterleave then
+    // separates both registers into two contiguous eight-token stripes.
+    RegTensor<int32_t> lane32;
+    RegTensor<uint32_t> token_base, word_in_stripe, stripe_base, stripe_index, mask32;
+    Arange(lane32, static_cast<int32_t>(0));
+    auto& lanes = reinterpret_cast<RegTensor<uint32_t>&>(lane32);
+    Duplicate(mask32, static_cast<uint32_t>(48), all32);
+    And(token_base, lanes, mask32, all32);
+    Duplicate(mask32, static_cast<uint32_t>(14), all32);
+    And(word_in_stripe, lanes, mask32, all32);
+    ShiftRights(word_in_stripe, word_in_stripe, static_cast<int16_t>(1), all32);
+    Duplicate(mask32, static_cast<uint32_t>(1), all32);
+    And(stripe_base, lanes, mask32, all32);
+    ShiftLefts(stripe_base, stripe_base, static_cast<int16_t>(3), all32);
+    Add(stripe_index, token_base, word_in_stripe, all32);
+    Add(stripe_index, stripe_index, stripe_base, all32);
+    // Splits contain whole blocks of 8 or 16 tokens.
+    for (; row + 8 <= full_end; row += 8) {
+        RegTensor<int32_t> a, b, packed0, packed1, stripe0, stripe1;
+        LoadAlign(a, raw + row * 16);
+        LoadAlign(b, raw + row * 16 + 64);
+        Gather(packed0, a, stripe_index);
+        Gather(packed1, b, stripe_index);
+        DeInterleave(stripe0, stripe1, packed0, packed1);
         StoreAlign(scratch + row * 8, stripe0, all32);
         StoreAlign(scratch + (512 + row) * 8, stripe1, all32);
-        row += 8;
     }
     for (; row < end; row += 8) {
         StoreAlign(scratch + row * 8, zero, all32);
@@ -1464,15 +1473,17 @@ def _native_ring(
         if tla.const_expr(not first):
             for slot in tla.range_constexpr(2):
                 tla.set_flag(qfree[slot])
-            _prefetch_query(q, qs, records, r0, r1, count0, count, 0, 0, l1q, l1s, qready, qfree, heads, heads_pad)
         for fill in tla.range_constexpr(_RING):
             if tla.const_expr(first):
                 tla.cross_core_set_flag(refill[fill], tla.pipes.MTE1, aiv_id=(fill ^ 1) & 1)
             else:
                 tla.set_flag(refill[fill])
         if tla.const_expr(not first):
+            # Prime the compact KV slots before issuing the first query.
+            # Independent ready flags gate both consumers on MTE1.
             for ahead in tla.range(min(count, _LOOKAHEAD)):
                 _read_reuse(compact, l1, records, _record(r0, r1, count0, ahead), ahead, block, refill, ready)
+            _prefetch_query(q, qs, records, r0, r1, count0, count, 0, 0, l1q, l1s, qready, qfree, heads, heads_pad)
         # Score stages advance per active query pair. The L0C bank alternates on every issued matrix product.
         score0, score1, cbank = tla.Int32(0), tla.Int32(0), tla.Int32(0)
         query_stage = tla.Int32(0)
@@ -1787,9 +1798,11 @@ def _native_ring(
                 bank_weights = weights + epi_stage * wbank
                 current_map = map_ub + epi_stage * map_bank
                 maps = records[di + 4 + owner].to(tla.Int32)
-                if tla.const_expr(gather_mode == 2):
-                    # Constant width and mask keep the SIMD arguments in registers
-                    # after a SIMT gather, avoiding a vector-to-scalar spill fence.
+                # Constant width and mask avoid a spill fence after SIMT
+                # gathering and reduce the REUSE epilogue startup cost.
+                if tla.const_expr(
+                    gather_mode == 2 or (not first and heads == 32 and block == 8 and logits_width == 16384)
+                ):
                     for chunks in tla.range_constexpr(1, 5):
                         if n == chunks * 128:
                             for active in tla.range_constexpr(1, 4):
@@ -1932,6 +1945,26 @@ def allocate_reference_sparse_kv(physical_starts, aiv_ranges, split_kv, *, block
 _ARTIFACTS = {}
 
 
+def _ring_constants(first, block, pa_layout, page_tokens, heads, logits_width, rows):
+    # Mode 0 interleaves data and scale DMA. Mode 1 issues two passes.
+    # Mode 2 uses SIMT for scales, falling back to two passes on 4B-only alignment.
+    gather_mode = 0
+    if first and pa_layout == 2 and block == 8:
+        # With contiguous stripe loads, SIMT scale gather pays off from
+        # three six-query requests. Keep DMA for the smallest batches.
+        if rows >= 18 and (heads, page_tokens, logits_width) == (32, 128, 16384):
+            gather_mode = 2
+        elif rows >= 180:
+            gather_mode = 1
+    return (first, block, pa_layout, page_tokens, heads, logits_width, gather_mode)
+
+
+def model_launcher(device, rows, first):
+    """Only use the native path after normal compilation has verified the ABI."""
+    constants = _ring_constants(first, 8, 2 if first else 0, 128 if first else 0, 32, 16384, rows)
+    return _ARTIFACTS.get((device, _rows_extent(rows), constants))
+
+
 def reference_sparse_logits(q, qs, weights, mapping, snapshot, *, raw_k=None, raw_scale=None, full_coverage=False):
     """Run FIRST with raw_k, or REUSE with no raw KV; return BF16 [Q, C*block].
 
@@ -2054,20 +2087,12 @@ def reference_sparse_logits(q, qs, weights, mapping, snapshot, *, raw_k=None, ra
     elif raw_scale is not None:
         raise ValueError("REUSE does not accept raw scales")
     out = (
-        torch.empty((rows, logits_width), dtype=torch.bfloat16, device=device)
+        weights.new_empty((rows, logits_width))
         if full_coverage
         else torch.full((rows, logits_width), float("-inf"), dtype=torch.bfloat16, device=device)
     )
     vectors = (weights, raw, rs, physical, ranges, records, mapping.view(torch.int16), snapshot.words, out)
-    # Mode 0 interleaves data and scale DMA. Mode 1 issues two passes.
-    # Mode 2 uses SIMT for scales, falling back to two passes on 4B-only alignment.
-    gather_mode = 0
-    if first and pa_layout == 2 and block == 8:
-        if rows >= 150 and (heads, page_tokens, logits_width) == (32, 128, 16384):
-            gather_mode = 2
-        elif rows >= 180:
-            gather_mode = 1
-    constants = (first, block, pa_layout, page_tokens, heads, logits_width, gather_mode)
+    constants = _ring_constants(first, block, pa_layout, page_tokens, heads, logits_width, rows)
     extent = _rows_extent(rows)
     # All operand dtypes are fixed by the checks above and mapping is passed as int16.
     key = (device, extent, constants)

@@ -11,6 +11,7 @@
 """Paged sparse schedule for DeepSeek V4.1 MXFP4 candidate blocks."""
 
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any
 
 import catlass.tla as tla
@@ -281,6 +282,7 @@ def _physical_start(
 ):
     per_page = page_kv // block_kv
     page_shift = 4 if per_page == 16 else (3 if per_page == 8 else 2)
+    # A staged single-row table uses a zero row pitch.
     page = table[query * logical_pages + (key >> page_shift)].to(tla.Int32)
     return page * page_kv + (key & (per_page - 1)) * block_kv
 
@@ -389,6 +391,24 @@ using Buf = __ubuf__ volatile U*;
 // key consumes the entire tie so adjacent partitions never repeat a key.
 template<int N>
 __simt_callee__ __aicore__ inline U cut(Buf x, U* pos, const U* end, U rank, U count) {
+    if constexpr (N == 2) {
+        // Merge-path partition. Prefer row 0 on equality, then include
+        // the matching row 1 key if the rank bisects an equal pair.
+        U a = end[0] - pos[0], b = end[1] - pos[1];
+        U lo = rank > b ? rank - b : 0, hi = rank < a ? rank : a;
+        while (lo < hi) {
+            U mid = (lo + hi) >> 1;
+            if (x[pos[0] + mid] <= x[2048 + pos[1] + rank - mid - 1]) lo = mid + 1;
+            else hi = mid;
+        }
+        pos[0] += lo;
+        pos[1] += rank - lo;
+        if (lo && pos[1] < end[1] && x[pos[0] - 1] == x[2048 + pos[1]]) {
+            ++pos[1];
+            ++rank;
+        }
+        return rank;
+    }
     int left = rank;
     U live = 0;
     #pragma unroll
@@ -398,6 +418,31 @@ __simt_callee__ __aicore__ inline U cut(Buf x, U* pos, const U* end, U rank, U c
         U skip = rank > rest ? rank - rest : 0;
         pos[q] += skip;
         left -= skip;
+    }
+    // Probe a common rank in each sorted row. At most N * step keys
+    // precede the minimum probe, so every strictly smaller key is safe.
+    // Leave a 64-key margin for skew. A failed probe falls through
+    // to the exact partition loop without skipping that row.
+    constexpr U margin = 64;
+    if (left >= N * (margin + 1)) {
+        U step = static_cast<U>(left) / N;
+        U low = ~0u;
+        #pragma unroll
+        for (int q=0; q<N; ++q) {
+            if (end[q] - pos[q] > step) {
+                U probe = x[q*2048 + pos[q] + step];
+                low = probe < low ? probe : low;
+            }
+        }
+        #pragma unroll
+        for (int q=0; q<N; ++q) {
+            U n = end[q] - pos[q];
+            U skip = n < step - margin ? n : step - margin;
+            if (skip && x[q*2048 + pos[q] + skip - 1] < low) {
+                pos[q] += skip;
+                left -= skip;
+            }
+        }
     }
     while (left > 0) {
         U step = static_cast<U>(left) >> ((live > 1) + (live > 2));
@@ -470,7 +515,7 @@ __simt_vf__ __launch_bounds__(256) inline void merge(Buf x, Buf rec, Buf hist, B
     if (same) return;
     U count = state[11]-state[6], col = t ^ (t>>5);
     #pragma unroll
-    for (int b=0; b<16; ++b) hist[b*256+col]=0;
+    for (int b=0; b<(1<<N); ++b) hist[b*256+col]=0;
     U pos[4]={}, ends[4]={};
     #pragma unroll
     for (int q=0; q<N; ++q) {pos[q]=state[2+q]; ends[q]=state[7+q];}
@@ -501,8 +546,10 @@ __simt_vf__ __launch_bounds__(256) inline void merge(Buf x, Buf rec, Buf hist, B
     sizes[t]=n;
     asc_syncthreads();
     U lane=t&31, warp=t>>5;
+    // The following VF reads all 16 counts even for a two-row union.
+    if (N == 2 && t >= 4 && t < 16) layout[t] = 0;
     #pragma unroll
-    for (U bucket=warp;bucket<16;bucket+=8) {
+    for (U bucket=warp;bucket<(1<<N);bucket+=8) {
         U val[8], sum=0;
         #pragma unroll
         for (U j=0;j<8;j++) {
@@ -1009,16 +1056,20 @@ def _emit_intervals(
                     block_kv,
                     num_aivs,
                 )
-            # On a full two-warp grid, one warp scans two segments per lane.
-            # The fused row and capacity bounds keep the total within int32.
-            if tla.const_expr(cores == WARP):
+            # Scan two segments per lane. On 28 cores the last four lanes
+            # contribute zero but still participate in every warp shuffle.
+            if tla.const_expr(cores == 28 or cores == WARP):
                 tla.arch.sync_threads()
                 if tid < WARP:
-                    left = range_costs[tid * 2].to(tla.Int32)
-                    right = range_costs[tid * 2 + 1].to(tla.Int32)
+                    left = tla.Int32(0)
+                    right = tla.Int32(0)
+                    if tid < cores:
+                        left = range_costs[tid * 2].to(tla.Int32)
+                        right = range_costs[tid * 2 + 1].to(tla.Int32)
                     inclusive = _warp_prefix(left + right, tid)
-                    range_costs[tid * 2] = (inclusive - right).to(tla.Int64)
-                    range_costs[tid * 2 + 1] = inclusive.to(tla.Int64)
+                    if tid < cores:
+                        range_costs[tid * 2] = (inclusive - right).to(tla.Int64)
+                        range_costs[tid * 2 + 1] = inclusive.to(tla.Int64)
             if tla.const_expr(cores == EXTENDED_PLAN_CORES):
                 # All 72 segment costs must be visible before warp 0 reads them.
                 # Its first 24 lanes scan triples. Padded lanes join every shuffle.
@@ -1040,7 +1091,7 @@ def _emit_intervals(
         tla.pipe_barrier(tla.pipes.ALL)
     core = aiv // 2
     total_cost = tla.Int64(0)
-    use_prefix = fused and (cores == WARP or cores == EXTENDED_PLAN_CORES)
+    use_prefix = fused and (cores == 28 or cores == WARP or cores == EXTENDED_PLAN_CORES)
     if tla.const_expr(use_prefix):
         total_cost = range_costs[num_aivs - 1].to(tla.Int64)
     else:
@@ -1063,6 +1114,8 @@ def _emit_intervals(
                     initial_prefix = range_costs[7].to(tla.Int64)
             for bit in tla.range_constexpr(6):
                 stride = WARP >> bit
+                # For 28 cores the probes reach 32, 48, then at most 56.
+                # Segment 56 holds the total, strictly above cost_begin.
                 edge = range_costs[pos + stride - 1].to(tla.Int64)
                 if edge <= cost_begin:
                     pos = pos + stride
@@ -1085,12 +1138,11 @@ def _emit_intervals(
     prefix = initial_prefix
     probe = next_query
     estimated = tla.Int64(0)
-    for estimate_index in tla.range(next_query, rows, 1):
-        if estimate_index == probe and prefix < cost_end:
-            probe_cost = stats[probe * 4 + 1].to(tla.Int64)
-            estimated = estimated + _selected(stats, probe, prefix, probe_cost, cost_begin, cost_end)
-            prefix = prefix + probe_cost
-            probe = probe + stats[probe * 4].to(tla.Int32)
+    while probe < rows and prefix < cost_end:
+        probe_cost = stats[probe * 4 + 1].to(tla.Int64)
+        estimated = estimated + _selected(stats, probe, prefix, probe_cost, cost_begin, cost_end)
+        prefix = prefix + probe_cost
+        probe = probe + stats[probe * 4].to(tla.Int32)
     first, stop = next_query, probe
     prefix, seen = initial_prefix, tla.Int64(0)
     with tla.vec.func(mode="simt", thread_block_dim=32):
@@ -1137,6 +1189,26 @@ def _emit_intervals(
                         ),
                     )
                     tla.copy(ub_sp, gm_sp)
+                    # Stage the 4 KiB page table with the candidate rows. Both
+                    # transfers share the ready/free events for this QBlock.
+                    if tla.const_expr(capacity == 2048 and logical_pages == 1024):
+                        table_offset = heads_offset + num_aivs * 4 if fused else stats_offset
+                        table_offset = (table_offset + 31) // 32 * 32
+                        table_layout = tla.make_layout(
+                            tla.make_shape(1, logical_pages),
+                            tla.make_stride(logical_pages, 1),
+                            layoutTag=tla.arch.RowMajor,
+                        )
+                        table_ptr = tla.recast_ptr(arena + table_offset, dtype=tla.Int32)
+                        tla.copy(
+                            tla.make_tensor(table_ptr, table_layout),
+                            tla.make_tensor(table.ptr + query * logical_pages, table_layout),
+                        )
+                        local_table = tla.make_tensor(
+                            table_ptr, tla.make_layout(tla.make_shape(logical_pages), tla.make_stride(1))
+                        )
+                    else:
+                        local_table = table
                     tla.set_flag(sp_ready)
                     tla.wait_flag(sp_ready)
                     if tla.const_expr(capacity == 2048):
@@ -1220,7 +1292,7 @@ def _emit_intervals(
                             )
                             _bucket_interval(
                                 inputs,
-                                table,
+                                local_table,
                                 physical,
                                 mapping,
                                 records,
@@ -1235,7 +1307,7 @@ def _emit_intervals(
                                 end - begin,
                                 tid,
                                 capacity,
-                                logical_pages,
+                                0 if capacity == 2048 and logical_pages == 1024 else logical_pages,
                                 block_kv,
                                 page_kv,
                             )
@@ -1301,6 +1373,8 @@ def _build_aiv_intervals(
         static_bytes = (record_words + start_words + input_words + hist_words) * 4 + 480
         if tla.const_expr(fused):
             static_bytes += ((384 * 16 + 31) // 32) * 32 + ((cores * 16 + 31) // 32) * 32 + cores * 8
+        if tla.const_expr(capacity == 2048 and logical_pages == 1024):
+            static_bytes = (static_bytes + 31) // 32 * 32 + logical_pages * 4
         arena = tla.allocate(static_bytes, tla.UInt8, tla.AddressSpace.ub, 32)
         _emit_intervals(
             contexts,
@@ -1328,6 +1402,30 @@ def _build_aiv_intervals(
 
 
 _CACHE = {}
+
+
+@lru_cache(maxsize=128)
+def _plan_sizes(rows, capacity, sparse_block_kv, num_ai_cores, is_fp4):
+    num_aivs = 2 * num_ai_cores
+    blocks_per_split = (512 if is_fp4 else 256) // sparse_block_kv
+    max_splits = (BLOCK_Q * capacity + blocks_per_split - 1) // blocks_per_split + BUCKETS - 1
+    records = num_aivs * ((rows + num_aivs - 1) // num_aivs) * max_splits + num_ai_cores * BUCKETS
+    physical_words = rows * (capacity + PHYSICAL_SLACK) + num_ai_cores * BUCKETS * (PAGE_TOKENS // sparse_block_kv)
+    return blocks_per_split, max_splits, records, physical_words
+
+
+def prepare_model(native, contexts, table, requests, candidates, lengths, rows, cores):
+    """Reuse only a validated, already compiled one-launch planner."""
+    blocks, splits, records, physical = _plan_sizes(rows, 2048, 8, cores, True)
+    artifacts = _CACHE.get((candidates.device, (2048, 1024, 8, 128, cores, blocks, splits, True)))
+    if not artifacts or not hasattr(artifacts[1], "qsli_handle"):
+        return None
+    result = native.prepare(
+        artifacts[1].qsli_handle, cores, records, physical, contexts, requests, candidates, table, lengths
+    )
+    if result is not None:
+        return ReferenceSparseMetadata(*result[:6]), result[6]
+    return None
 
 
 def _allocate_reference_sparse_metadata(
@@ -1387,13 +1485,14 @@ def _allocate_reference_sparse_metadata(
     fused = rows <= 384 and (num_aivs <= FUSED_PLAN_THREADS or num_ai_cores == EXTENDED_PLAN_CORES)
     if fused:
         planner_bytes += 384 * 16 + ((num_aivs * 8 + 31) // 32) * 32 + num_aivs * 4
+    if capacity == 2048 and block_table.shape[1] == 1024:
+        planner_bytes = (planner_bytes + 31) // 32 * 32 + 4096
     if planner_bytes > 219136:
         raise ValueError("num_max_sparse_blocks=%d exceeds the planner kernel UB budget" % capacity)
     row_capacity = capacity
-    blocks_per_split = (512 if is_fp4 else 256) // sparse_block_kv
-    max_splits = (BLOCK_Q * capacity + blocks_per_split - 1) // blocks_per_split + BUCKETS - 1
-    records = num_aivs * ((rows + num_aivs - 1) // num_aivs) * max_splits + num_ai_cores * BUCKETS
-    physical_words = rows * (capacity + PHYSICAL_SLACK) + num_ai_cores * BUCKETS * (PAGE_TOKENS // sparse_block_kv)
+    blocks_per_split, max_splits, records, physical_words = _plan_sizes(
+        rows, capacity, sparse_block_kv, num_ai_cores, is_fp4
+    )
     if (
         max(
             rows * row_capacity,

@@ -50,17 +50,15 @@ def golden(q, sq, k, sk, weights, table, candidates, block, topk):
     return indices, values, scores
 
 
-def sample(torch_module, torch_npu, *, heads, page, block, capacity, topk):
-    """Build NPU operands, output flags and an independent CPU reference for one case."""
-    from flashinfer.deepseek_v4_1 import quant_sparse_lightning_indexer_metadata
-
+def decode_inputs(torch_module, *, heads, page, block, capacity, topk, spacing=2):
+    """Return packed inputs, planner arguments and a CPU reference before planning."""
     generator = torch_module.Generator().manual_seed(811)
     rows = 6
     width = capacity * block
-    pages = 2 * width // page
+    pages = spacing * width // page
     table = torch.randperm(pages, generator=generator, dtype=torch.int32).repeat(rows, 1)
-    # Odd logical blocks leave gaps so compact positions differ from restored indices.
-    candidates = torch.arange(1, 2 * capacity, 2, dtype=torch.int32).repeat(rows, 1)
+    # Spread candidates over the full page table, including the last logical block.
+    candidates = torch.arange(spacing - 1, spacing * capacity, spacing, dtype=torch.int32).repeat(rows, 1)
     q = torch.randint(256, (rows, heads, 64), dtype=torch.uint8, generator=generator)
     sq = torch.randint(125, 129, (rows, heads, 4), dtype=torch.uint8, generator=generator)
     k = torch.randint(256, (pages, page, 64), dtype=torch.uint8, generator=generator)
@@ -78,10 +76,19 @@ def sample(torch_module, torch_npu, *, heads, page, block, capacity, topk):
     query = (q.view(torch.int8).unsqueeze(1).npu(), sq.view(torch.int16).unsqueeze(1).npu())
     # Each page holds all packed keys followed by the scale bytes for that page.
     cache = torch.cat([k.flatten(1), sk.flatten(1)], dim=1).view(pages, page, 1, 68).npu()
-    lengths = torch.full((rows,), 2 * width, dtype=torch.int32, device=cache.device)
-    metadata = quant_sparse_lightning_indexer_metadata(
-        lengths, table.npu(), torch.zeros_like(lengths), page, candidates.npu(), torch.int8, block
+    lengths = torch.full((rows,), spacing * width, dtype=torch.int32, device=cache.device)
+    planner_args = (lengths, table.npu(), torch.zeros_like(lengths), page, candidates.npu(), torch.int8, block)
+    return (query, cache, weights.npu()), planner_args, expected
+
+
+def sample(torch_module, torch_npu, *, heads, page, block, capacity, topk):
+    """Build NPU operands, output flags and an independent CPU reference for one case."""
+    from flashinfer.deepseek_v4_1 import quant_sparse_lightning_indexer_metadata
+
+    inputs, planner_args, expected = decode_inputs(
+        torch_module, heads=heads, page=page, block=block, capacity=capacity, topk=topk
     )
-    args = query, cache, weights.npu(), metadata
+    metadata = quant_sparse_lightning_indexer_metadata(*planner_args)
+    args = (*inputs, metadata)
     options = dict(topk=topk, return_value=True, return_logits=True)
     return args, options, expected
