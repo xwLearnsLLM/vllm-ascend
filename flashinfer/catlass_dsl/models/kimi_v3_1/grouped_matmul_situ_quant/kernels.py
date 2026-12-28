@@ -202,6 +202,8 @@ def _project(
     c0: tla.Constexpr[int],
     buffers,
     events,
+    worker,
+    workers,
     tile_rows: tla.Constexpr[int],
     resident_k_tiles: tla.Constexpr[int],
     cached_k_tiles: tla.Constexpr[int],
@@ -257,25 +259,24 @@ def _project(
     vector_rows = ((tile_rows + 31) // 32) * 16
     y = tla.recast_ptr(scratch + copies * vector_rows * 256, dtype=tla.Int32)
     sy = y + vector_rows * 32
-    # With 336 tiles on 32 cores, each pair owns 21 tiles. Both cores process
-    # ten full tiles and disjoint 64-column halves of the middle tile.
-    # For 16 and 32 rows, start at the split tile. For 48 rows, alternate
-    # the traversal between pairs. Larger blocks end at the split tile.
-    # With 672 tiles each core independently processes 21 full tiles.
-    tile_start = tla.arch.block_idx() * total_tiles // 32
-    tile_count = (total_tiles + 31) // 32
-    side = tla.arch.block_idx() % 2
-    shared = tla.arch.block_idx() // 2 * 21 + 10
-    stride = 1 - 2 * side
-    head = tile_start + (tile_count - 1) * side
-    first_pairs = 2 if tla.const_expr(tile_rows <= 32) else (1 if tla.const_expr(tile_rows <= 48) else 0)
-    if tla.arch.block_idx() // 2 % 2 < first_pairs:
-        stride = 2 * side - 1
-        head = shared
-    if total_tiles != 336:
-        shared = -1
-        stride = 1
-        head = tile_start
+    # Adjacent integer boundaries cover every tile once, including uneven grids.
+    tile_start = worker * total_tiles // workers
+    tile_count = (worker + 1) * total_tiles // workers - tile_start
+    side = worker % 2
+    shared = tla.as_numeric(-1)
+    stride = tla.as_numeric(1)
+    head = tile_start
+    # For an exact half-tile remainder, neighbors split their middle tile
+    # into disjoint 64-column halves. Keep the original traversal order.
+    if (total_tiles % workers) * 2 == workers:
+        tile_count = total_tiles // workers + 1
+        shared = tile_start + (tile_count - 1) * (1 - side)
+        stride = 1 - 2 * side
+        head = tile_start + (tile_count - 1) * side
+        first_pairs = 2 if tla.const_expr(tile_rows <= 32) else (1 if tla.const_expr(tile_rows <= 48) else 0)
+        if worker // 2 % 2 < first_pairs:
+            stride = 2 * side - 1
+            head = shared
     # Schedule SiTU slices between unpack steps. Release each projection only after the final slice.
     epilogue_start = (
         11
@@ -999,7 +1000,8 @@ def _project(
                     local_slices = 1
                 if step >= epilogue_start and slice_step < local_slices:
                     part = slice_step
-                    tile = head + stride * ((step - epilogue_start) // 7)
+                    turn = (step - epilogue_start) // 7
+                    tile = head + stride * turn
                     if part == 0:
                         tla.cross_core_wait_flag(result, tla.pipes.VECTOR)
                     base_row = first_row
@@ -1056,9 +1058,7 @@ def _project(
                         ub_y_f8 = tla.make_tensor(tla.recast_ptr(y + row_offset * 32, dtype=out_dtype), row_y)
                         ub_sy_half = tla.make_tensor(sy + row_offset * 8, row_s)
                         ub_act_half = tla.make_tensor(
-                            scratch
-                            + ((tile - tile_start) % copies) * vector_rows * 256
-                            + (input_offset + row_offset) * 256,
+                            scratch + (turn % copies) * vector_rows * 256 + (input_offset + row_offset) * 256,
                             row_c,
                         )
                         if tile == shared:
@@ -1245,13 +1245,18 @@ def grouped_matmul_situ_quant(
     # Select by mean expert load. Each core loops over waves for any larger local group.
     rows = x.origin_shape[0] // 3584
     experts = groups.origin_shape[0]
-    if rows <= 16 * experts:
-        _project(x, xs, w, ws, output, ys, groups, cumulative, c0, buffers, events, 16, 28, 28)
-    elif rows <= 32 * experts:
-        _project(x, xs, w, ws, output, ys, groups, cumulative, c0, buffers, events, 32, 28, 12)
-    elif rows <= 48 * experts:
-        _project(x, xs, w, ws, output, ys, groups, cumulative, c0, buffers, events, 48, 28, 8)
-    elif rows <= 80 * experts:
-        _project(x, xs, w, ws, output, ys, groups, cumulative, c0, buffers, events, 80, 12, 2)
-    else:
-        _project(x, xs, w, ws, output, ys, groups, cumulative, c0, buffers, events, 160, 4, 1)
+    # _project tracks the first and last expert only. Limit each span to
+    # one expert's tile count so it can intersect at most two experts.
+    blocks = tla.arch.block_num()
+    workers = max(blocks, experts)
+    for worker in tla.range(tla.arch.block_idx(), workers, blocks):
+        if rows <= 16 * experts:
+            _project(x, xs, w, ws, output, ys, groups, cumulative, c0, buffers, events, worker, workers, 16, 28, 28)
+        elif rows <= 32 * experts:
+            _project(x, xs, w, ws, output, ys, groups, cumulative, c0, buffers, events, worker, workers, 32, 28, 12)
+        elif rows <= 48 * experts:
+            _project(x, xs, w, ws, output, ys, groups, cumulative, c0, buffers, events, worker, workers, 48, 28, 8)
+        elif rows <= 80 * experts:
+            _project(x, xs, w, ws, output, ys, groups, cumulative, c0, buffers, events, worker, workers, 80, 12, 2)
+        else:
+            _project(x, xs, w, ws, output, ys, groups, cumulative, c0, buffers, events, worker, workers, 160, 4, 1)

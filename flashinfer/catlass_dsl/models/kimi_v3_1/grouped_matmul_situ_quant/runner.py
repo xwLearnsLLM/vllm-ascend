@@ -53,7 +53,11 @@ class GroupedMatmulSituQuantRunner:
                             grouped_matmul_situ_quant, *args, group_list_type == 0, c0, options="--npu-arch 3510"
                         )
                         launch = self._compiled[key] = PreparedLaunch(compiled)
-            launch(args, tensors, block_num=32)
+            cores = int(torch.npu.get_device_properties(x.device).cube_core_num)
+            if cores < 1:
+                raise RuntimeError("No Cube cores available for grouped_matmul_situ_quant")
+            # Each expert has 24 independent 128-column tiles, even in the smallest schedule.
+            launch(args, tensors, block_num=min(cores, group_list.numel() * 24))
 
 
 run = GroupedMatmulSituQuantRunner()

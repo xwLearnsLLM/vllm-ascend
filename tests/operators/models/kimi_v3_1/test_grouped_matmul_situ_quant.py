@@ -81,6 +81,39 @@ def test_out_stream_and_invalid_routing(npu_runtime, group_list_type, monkeypatc
             flashinfer.kimi_v3_1.grouped_matmul_situ_quant(*bad_args, **options, backend=BACKEND)
 
 
+@pytest.mark.requires_soc("Ascend950")
+@pytest.mark.real_compile
+@pytest.mark.parametrize(("e", "m", "limit"), [(14, 225, 31), (28, 1, 8), (14, 2241, 17)])
+def test_runtime_cube_count(npu_runtime, monkeypatch, e, m, limit):
+    import flashinfer
+    from flashinfer.catlass_dsl._launcher import PreparedLaunch
+    from flashinfer.operators.models.kimi_v3_1.grouped_matmul_situ_quant.cases import sample
+
+    torch, torch_npu = npu_runtime
+    args, options, expected = sample(torch, torch_npu, m=m, e=e, group_list_type=1)
+    properties = torch.npu.get_device_properties(args[0].device)
+    cores = min(limit, int(properties.cube_core_num))
+    launch = PreparedLaunch.__call__
+    launches = []
+
+    def record_launch(self, arguments, tensors, *, block_num):
+        launches.append(block_num)
+        return launch(self, arguments, tensors, block_num=block_num)
+
+    class LimitedDevice:
+        cube_core_num = cores
+
+        def __getattr__(self, name):
+            return getattr(properties, name)
+
+    monkeypatch.setattr(torch.npu, "get_device_properties", lambda device=None: LimitedDevice())
+    monkeypatch.setattr(PreparedLaunch, "__call__", record_launch)
+    actual = flashinfer.kimi_v3_1.grouped_matmul_situ_quant(*args, **options, backend=BACKEND)
+    assert launches == [cores]
+    for tensor, reference in zip(actual, expected):
+        assert torch.equal(tensor.cpu().view(torch.uint8), reference.view(torch.uint8))
+
+
 def test_torch_meta():
     import torch
     import flashinfer
