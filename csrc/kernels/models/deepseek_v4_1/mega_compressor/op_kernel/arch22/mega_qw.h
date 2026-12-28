@@ -293,6 +293,10 @@ __aicore__ inline void QuantGroupMatmul<MT>::DynamicQuantRows(GlobalTensor<bfloa
             Muls(qF[lane * k], xF[lane * k], scale, k);
         }
         AscendC::PipeBarrier<PIPE_V>();
+        // The next tile reduces into mx after the last scalar scale read.
+        const event_t scaleSv = static_cast<event_t>(GetTPipePtr()->FetchEventID(AscendC::HardEvent::S_V));
+        AscendC::SetFlag<AscendC::HardEvent::S_V>(scaleSv);
+        AscendC::WaitFlag<AscendC::HardEvent::S_V>(scaleSv);
 
         LocalTensor<int32_t> qI32 = qF.ReinterpretCast<int32_t>();
         Cast(qI32, qF, AscendC::RoundMode::CAST_RINT, elems);

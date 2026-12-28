@@ -387,6 +387,7 @@ private:
 
         // ---- token fp32 (exact bf16->fp32); head compaction first -------
         Cast(s, qbLocal, RoundMode::CAST_NONE, TOKEN_ELEMS);
+        PipeBarrier<PIPE_V>();
         Gather(headC, s, hdOffU, 0, 2048);  // [32,64] head lanes
 
         // ---- rope even/odd split (odd lanes via srcBaseOffset +4) ------
@@ -396,27 +397,36 @@ private:
         Gather(sinO, sinLocal, repEU, 4, 1024);
         Gather(cosE, cosLocal, repEU, 0, 1024);
         Gather(cosO, cosLocal, repEU, 4, 1024);
+        PipeBarrier<PIPE_V>();
 
         // ---- rotate: 4 products into the dead x32 region, then
         //      oe/oo overwrite the e/o slots in place --------------------
-        Mul(s, eo, cosE, 1024);                 // e*cosE
-        Mul(s[1024], eo[1024], sinE, 1024);     // o*sinE
-        Mul(s[2048], eo[1024], cosO, 1024);     // o*cosO
-        Mul(s[3072], eo, sinO, 1024);           // e*sinO
+        Mul(s, eo, cosE, 1024);              // e*cosE
+        Mul(s[1024], eo[1024], sinE, 1024);  // o*sinE
+        Mul(s[2048], eo[1024], cosO, 1024);  // o*cosO
+        Mul(s[3072], eo, sinO, 1024);        // e*sinO
+        PipeBarrier<PIPE_V>();
         Sub(eo, s, s[1024], 1024);              // oe -> e slot
         Add(eo[1024], s[2048], s[3072], 1024);  // oo -> o slot
+        PipeBarrier<PIPE_V>();
 
         // ---- bf16 publish + tail interleave-in (bf16-domain gather,
         //      the round-trip == golden's re-read of the bf16 rope row) --
         Cast(rotBf, eo, RoundMode::CAST_RINT, EO_ELEMS);
+        PipeBarrier<PIPE_V>();
         Gather(tailBf, rotBf, tlOffU, 0, 2048);  // [32,64] tail rows
+        PipeBarrier<PIPE_V>();
         Cast(tailF, tailBf, RoundMode::CAST_NONE, EO_ELEMS);
+        PipeBarrier<PIPE_V>();
 
         // ---- per-(token,head) amax over the full 128 lanes -------------
         const uint32_t halfShape[2] = {static_cast<uint32_t>(N_HEADS), static_cast<uint32_t>(ROPE_DIM)};
         Abs(absf, headC, EO_ELEMS);
+        PipeBarrier<PIPE_V>();
         ReduceMax<float, Pattern::Reduce::AR, false>(mxH(), absf, workRM, halfShape, true);
+        PipeBarrier<PIPE_V>();
         Abs(absf, tailF, EO_ELEMS);
+        PipeBarrier<PIPE_V>();
         ReduceMax<float, Pattern::Reduce::AR, false>(mxT(), absf, workRM, halfShape, true);
         PipeBarrier<PIPE_ALL>();
         Max(mx(), mxH(), mxT(), N_HEADS);
@@ -424,6 +434,7 @@ private:
         Div(scale(), mx(), c127(), N_HEADS);  // IEEE div == golden /127
         PipeBarrier<PIPE_ALL>();
         Maxs(scale(), scale(), SCALE_FLOOR, N_HEADS);
+        PipeBarrier<PIPE_V>();
         // Production quantize_indexer_query uses the FP16-rounded scale as
         // the FP32 divisor. Round-trip before Broadcast and FP16 publication.
         Cast(scale16(), scale(), RoundMode::CAST_NONE, N_HEADS);
@@ -436,16 +447,27 @@ private:
         const uint32_t bcastDst[2] = {static_cast<uint32_t>(N_HEADS), static_cast<uint32_t>(ROPE_DIM)};
         const uint32_t bcastSrc[2] = {static_cast<uint32_t>(N_HEADS), 1};
         Broadcast<float, 2, 1>(scBC, scale(), bcastDst, bcastSrc, workBC);
+        PipeBarrier<PIPE_V>();
         Div(qf, headC, scBC, EO_ELEMS);
+        PipeBarrier<PIPE_V>();
         Round(qf, qf, EO_ELEMS);
+        PipeBarrier<PIPE_V>();
         Mins(qf, qf, 127.0f, EO_ELEMS);
+        PipeBarrier<PIPE_V>();
         Maxs(qf, qf, -127.0f, EO_ELEMS);
+        PipeBarrier<PIPE_V>();
         Cast(q16, qf, RoundMode::CAST_NONE, EO_ELEMS);  // head half fp16
+        PipeBarrier<PIPE_V>();
         Div(qf, tailF, scBC, EO_ELEMS);
+        PipeBarrier<PIPE_V>();
         Round(qf, qf, EO_ELEMS);
+        PipeBarrier<PIPE_V>();
         Mins(qf, qf, 127.0f, EO_ELEMS);
+        PipeBarrier<PIPE_V>();
         Maxs(qf, qf, -127.0f, EO_ELEMS);
+        PipeBarrier<PIPE_V>();
         Cast(q16[2048], qf, RoundMode::CAST_NONE, EO_ELEMS);  // tail half fp16
+        PipeBarrier<PIPE_V>();
 
         // ---- interleave-out in the half domain, then int8 --------------
         // q16 is [head 32x64 | tail 32x64]. Use independent 1D copies per

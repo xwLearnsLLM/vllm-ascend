@@ -653,6 +653,10 @@ __aicore__ inline void PoolVector::ApplyFusedRmsNorm(const LocalTensor<T>& input
         AscendC::RmsNorm<float, false>(output[offset], input[offset], normWeightUb_, normTmpUb, rmsNormParams_.epsilon,
                                        rmsNormParams_.tiling);
         PipeBarrier<PIPE_V>();
+        // Finish scalar reads of the reduction result before reusing normTmpUb.
+        const event_t normSv = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::S_V));
+        SetFlag<HardEvent::S_V>(normSv);
+        WaitFlag<HardEvent::S_V>(normSv);
     }
 }
 
