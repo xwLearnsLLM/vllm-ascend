@@ -652,6 +652,14 @@ def test_arch22_registered_and_dispatched(monkeypatch, soc, cores, heads, with_c
     selected = dispatch(sig, HardwareSignature(soc, cores), backend="ascendc")
     assert selected.kernel_id == expected_id and selected.backend == Backend.ASCENDC
     assert dispatch(sig, HardwareSignature(soc, cores), backend="auto").kernel_id == expected_id
+    registry = get_global_registry()
+    assert registry.graph_requirements(expected_id) == (GraphCapability.CAPTURE_SAFE, ())
+    descriptor = registry.get(expected_id)
+    assert descriptor.graph_replay.validated_kernel_id == expected_id
+    assert (
+        "tests/operators/models/glm_v5/test_mixed_quant_sparse_flash_mla.py::test_arch22_capture_replays_new_values"
+        in descriptor.graph_replay.validation_tests
+    )
     with pytest.raises(DispatchError):
         dispatch(sig, HardwareSignature("Ascend950", 32), backend="ascendc")
     with pytest.raises(DispatchError):
@@ -773,3 +781,63 @@ def test_arch22_non_default_stream(npu_runtime, aot_runtime):
     stream.synchronize()
     for result, reference, (atol, rtol) in zip(copies, expected, cases.ARCH22_TOLERANCES):
         torch.testing.assert_close(result.cpu().double(), reference.double(), atol=atol, rtol=rtol)
+
+
+@pytest.mark.real_compile
+@pytest.mark.requires_soc("Ascend910B", "Ascend910C")
+@pytest.mark.parametrize(
+    "batch,span,kv_length,heads,lse,supply,with_cu",
+    [
+        (4, 6, 2305, 64, True, True, True),
+        (2, 6, 1025, 16, False, False, False),
+    ],
+)
+def test_arch22_capture_replays_new_values(
+    npu_runtime, aot_runtime, batch, span, kv_length, heads, lse, supply, with_cu
+):
+    """ACLGraph (NPUGraph) capture must replay bit-identically after in-place metadata updates."""
+    torch, _ = npu_runtime
+    device = torch.device("npu", torch.npu.current_device())
+    inputs = cases.make_inputs(torch, batch=batch, span=span, kv_length=kv_length, heads=heads, kv_dtype="int8")
+    args = cases.device_inputs(torch, inputs, device)
+    f = flashinfer.glm_v5.mixed_quant_sparse_flash_mla
+    options = {"backend": "ascendc", "return_softmax_lse": lse}
+    cu_host = None
+    if with_cu:
+        cu_host = torch.arange(0, (batch + 1) * span, span, dtype=torch.int32)
+        options["cu_seqlens_q"] = cu_host.to(device)
+    with torch.inference_mode():
+        expected = f(*args, **options)
+        supplied = tuple(torch.empty_like(t) for t in expected) if supply else None
+        if supply:
+            f(*args, out=supplied, **options)
+        torch.npu.synchronize()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            replayed = f(*args, out=supplied, **options)
+        for updated in (False, True):
+            if updated:
+                inputs[0].mul_(0.5)
+                args[0].copy_(inputs[0])
+                for lengths, tensor in zip(inputs[-2:], args[-2:]):
+                    lengths.sub_(129).clamp_min_(0)
+                    tensor.copy_(lengths)
+                inputs[4][0].copy_(inputs[4][0].roll(1, dims=0))
+                args[4].copy_(inputs[4])
+                if with_cu:
+                    # Shrink the last request to exercise trailing ACLGraph padding rows on replay.
+                    cu_host[-1] = max(int(cu_host[-2]), int(cu_host[-1]) - 2)
+                    options["cu_seqlens_q"].copy_(cu_host)
+            graph.replay()
+            eager = f(*args, **options)
+            torch.npu.synchronize()
+            assert all(torch.equal(e, g) for e, g in zip(eager, replayed))
+            if updated:
+                assert not torch.equal(expected[0], replayed[0])
+            y_ref, stats_ref = cases.golden(torch, inputs, lse=lse, fp64=True, cu_seqlens_q=cu_host)
+            y = replayed[0].cpu().double()
+            y_ref = y_ref.double()
+            rel_l2 = (y - y_ref).flatten(1).norm(dim=1) / y_ref.flatten(1).norm(dim=1).clamp_min(1e-8)
+            assert rel_l2.max().item() < cases.L2_LIMITS["fp64"]
+            if lse:
+                torch.testing.assert_close(replayed[1].cpu().double(), stats_ref.double(), atol=1e-3, rtol=0.0)

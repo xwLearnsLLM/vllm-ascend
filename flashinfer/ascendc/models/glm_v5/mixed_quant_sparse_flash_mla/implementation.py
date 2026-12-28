@@ -1,5 +1,7 @@
 """Arch22 (Ascend910B / Ascend910C) Ascend C declaration for GLM V5 INT8 QSMLA."""
 
+from dataclasses import replace
+
 from flashinfer.ascendc.definition import AscendCImplementation, BuildConfig, NativeBinding
 from flashinfer.jit.aclnn_contract import AttributeParameter
 from flashinfer.jit.recipe import ShapeConstraint, TensorParameter
@@ -9,7 +11,8 @@ from flashinfer.operators.models.glm_v5.mixed_quant_sparse_flash_mla.operator im
     INT8_KV_QUANTIZATION,
     OPERATOR,
 )
-from flashinfer.runtime import CapabilityCase
+from flashinfer.runtime import CapabilityCase, GraphCapability
+from flashinfer.runtime.schema import GraphReplaySpec
 from flashinfer.runtime.targets import ARCH22_SOCS
 
 from .runner import admission, make_runner
@@ -123,6 +126,31 @@ IMPLEMENTATIONS = AscendCImplementation.for_targets(
     workspace_bound=3 * 1024**3,
     allow_jit_fallback=False,
 )
+
+
+def _declare_graph_replay(implementation):
+    native = implementation.native
+    environment = "Ascend910B3, CANN 9.2.0, torch_npu 2.12.0"
+    if native.target_soc == "Ascend910C":
+        environment += " (shared arch22 implementation, Ascend910C replay not run)"
+    metadata = dict(native.descriptor_metadata or {})
+    metadata.update(
+        graph_capability=GraphCapability.CAPTURE_SAFE,
+        graph_replay=GraphReplaySpec(
+            validated_kernel_id=implementation.kernel_id,
+            validation_tests=(
+                "tests/operators/models/glm_v5/test_mixed_quant_sparse_flash_mla.py"
+                "::test_arch22_capture_replays_new_values",
+            ),
+            validated_environment=environment,
+            strategy="none",
+        ),
+    )
+    object.__setattr__(implementation, "native", replace(native, descriptor_metadata=metadata))
+
+
+for _implementation in IMPLEMENTATIONS:
+    _declare_graph_replay(_implementation)
 
 IMPLEMENTATION = IMPLEMENTATIONS[0]
 NATIVE = IMPLEMENTATION.native

@@ -74,8 +74,8 @@ flashinfer.glm_v5.mixed_quant_sparse_flash_mla(
 | kernel ID | 编译方式 | 图能力 |
 | --- | --- | --- |
 | `catlass_dsl/glm_v5/mixed_quant_sparse_flash_mla/Ascend950` | `jit` | `capture_safe`，须预热 |
-| `ascendc/glm_v5/mixed_quant_sparse_flash_mla/native/Ascend910B` | `aot` | `not_capturable`（待图回放验收后更新） |
-| `ascendc/glm_v5/mixed_quant_sparse_flash_mla/native/Ascend910C` | `aot` | `not_capturable`（仅交叉编译，A3 真机待验证） |
+| `ascendc/glm_v5/mixed_quant_sparse_flash_mla/native/Ascend910B` | `aot` | `capture_safe`（910B3 `torch.npu.NPUGraph` 已验证） |
+| `ascendc/glm_v5/mixed_quant_sparse_flash_mla/native/Ascend910C` | `aot` | `capture_safe`（共享 `arch22` 实现，A3 仅交叉编译，真机回放待验证） |
 
 [Runner](../../../../flashinfer/catlass_dsl/models/glm_v5/mixed_quant_sparse_flash_mla/runner.py) 通过 `PreparedLaunch` 向当前 TorchNPU 流提交一次 [融合核](../../../../flashinfer/catlass_dsl/models/glm_v5/mixed_quant_sparse_flash_mla/kernels.py)。核内读取实时长度、偏移与两路页表，先处理右对齐的 ORI 窗口，再按原槽位处理 CMP，沿用同一行的 Online Softmax 状态。设置 `FLASHINFER_NPU_JIT_DISABLE=1` 会拒绝该实现。
 
