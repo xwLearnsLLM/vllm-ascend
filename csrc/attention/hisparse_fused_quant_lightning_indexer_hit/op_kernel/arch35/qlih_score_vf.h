@@ -90,8 +90,8 @@ __simd_callee__ inline void AccumulateHead(
     AscendC::MicroAPI::MulAddDst(rightSum, right, weight, mask);
 }
 
-__simd_callee__ inline void StoreWeightedRow(
-    __ubuf__ uint16_t *output,
+__simd_callee__ inline void WeightedRowKey(
+    AscendC::MicroAPI::RegTensor<uint16_t> &sortable,
     AscendC::MicroAPI::RegTensor<float> &leftSum,
     AscendC::MicroAPI::RegTensor<float> &rightSum,
     AscendC::MicroAPI::RegTensor<float> &leftScale,
@@ -102,19 +102,18 @@ __simd_callee__ inline void StoreWeightedRow(
     AscendC::MicroAPI::Mul(leftSum, leftSum, leftScale, all32);
     AscendC::MicroAPI::Mul(rightSum, rightSum, rightScale, all32);
     AscendC::MicroAPI::RegTensor<bfloat16_t> packed;
-    AscendC::MicroAPI::RegTensor<uint16_t> sortable;
     PackBf16PairRna(packed, leftSum, rightSum, all32);
     Bf16ToSortable(sortable, packed, constants, all16);
-    AscendC::MicroAPI::StoreAlign<uint16_t>(output, sortable, all16);
 }
 
 // Each AIV owns at most two causal rows. Two rows share one head traversal;
 // a single row accumulates even and odd heads independently.
-template <bool TwoRows>
+template <bool TwoRows, bool Pool = false>
 __simd_vf__ inline void WeightedScoreHeads(
     __ubuf__ uint16_t *output, __ubuf__ float *qk,
     uint32_t secondBankStride, __ubuf__ float *weights,
-    uint32_t heads, __ubuf__ float *keyScale, uint32_t outputPitch)
+    uint32_t heads, __ubuf__ float *keyScale, uint32_t outputPitch,
+    __ubuf__ uint16_t *pooled = nullptr)
 {
     auto all32 = AscendC::MicroAPI::CreateMask<float, AscendC::MicroAPI::MaskPattern::ALL>();
     auto all16 = AscendC::MicroAPI::CreateMask<uint16_t, AscendC::MicroAPI::MaskPattern::ALL>();
@@ -168,10 +167,22 @@ __simd_vf__ inline void WeightedScoreHeads(
     AscendC::MicroAPI::LoadAlign<float>(rightScale, keyScale + VECTOR_U32_LANES);
     QliV2Bf16SortConstants constants;
     InitBf16SortConstants(constants, all16);
-    StoreWeightedRow(output, left0, right0, leftScale, rightScale, constants, all32, all16);
+    AscendC::MicroAPI::RegTensor<uint16_t> key0;
+    WeightedRowKey(key0, left0, right0, leftScale, rightScale, constants, all32, all16);
+    AscendC::MicroAPI::StoreAlign<uint16_t>(output, key0, all16);
     if constexpr (TwoRows) {
-        StoreWeightedRow(output + outputPitch, left1, right1,
-            leftScale, rightScale, constants, all32, all16);
+        AscendC::MicroAPI::RegTensor<uint16_t> key1;
+        WeightedRowKey(key1, left1, right1, leftScale, rightScale, constants, all32, all16);
+        AscendC::MicroAPI::StoreAlign<uint16_t>(output + outputPitch, key1, all16);
+        if constexpr (Pool) {
+            // Compare the encoded unsigned keys exactly as PoolScores does.
+            // Both original rows remain intact for histogram TopK.
+            AscendC::MicroAPI::MaskReg greater;
+            AscendC::MicroAPI::RegTensor<uint16_t> maximum;
+            AscendC::MicroAPI::Compare<uint16_t, AscendC::CMPMODE::GT>(greater, key1, key0, all16);
+            AscendC::MicroAPI::Select(maximum, key1, key0, greater);
+            AscendC::MicroAPI::StoreAlign<uint16_t>(pooled, maximum, all16);
+        }
     }
 }
 

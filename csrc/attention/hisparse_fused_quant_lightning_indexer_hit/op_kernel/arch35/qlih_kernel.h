@@ -2,6 +2,7 @@
 #pragma once
 #include "qlih_schedule.h"
 #include "qlih_score_cube.h"
+#include "qlih_score_pool.h"
 #include "qlih_score_vector.h"
 #include "qlih_ld.h"
 #include "../qlih_query_rows.h"
@@ -21,10 +22,10 @@ __aicore__ inline AscendC::GlobalTensor<T> GM(GM_ADDR ptr)
 // query, but only one score row per request crosses the operator boundary.
 __simt_vf__ __launch_bounds__(LANES) inline void PoolScores(
     __gm__ const uint16_t *in, __gm__ uint16_t *out, uint32_t length,
-    uint32_t q, uint32_t pitch, uint32_t part, uint32_t parts)
+    uint32_t q, uint32_t pitch, uint32_t start, uint32_t part, uint32_t parts)
 {
     const uint32_t first = length - q + 1U;
-    for (uint32_t i = part * LANES + threadIdx.x; i < length; i += parts * LANES) {
+    for (uint32_t i = start + part * LANES + threadIdx.x; i < length; i += parts * LANES) {
         uint16_t key = i < first ? L2Load(in + i) : 65535U;
         if (q >= 3U && i <= first) {
             const uint16_t next = L2Load(in + pitch + i);
@@ -110,7 +111,7 @@ public:
             if (aiv) {
                 vec.Init(arena, layout, t.indexHeads, tile, lane, t.weightStride, t.scaleStride,
                     t.maxBlockNumPerBatch, t.sourceCapacity, GM<bfloat16_t>(weights),
-                    GM<float>(qScale), GM<float>(kScale), blocks, GM<uint16_t>(scoreScratch), disableKeyL2);
+                    GM<float>(qScale), GM<float>(kScale), blocks, GM<uint16_t>(scoreOutput), disableKeyL2);
                 vec.AllocEvents();
             } else {
                 cube.Init(pipe, arena, t.indexHeads, tile,
@@ -204,16 +205,34 @@ public:
             }
         }
         if (!aiv) return;
-        // The preceding TopK barrier publishes the scratch rows on all AIVs.
+        // All score stores are visible after the preceding TopK barrier.
         const uint32_t workers = 2U * t.usedCoreNum;
         if (active) {
             for (uint32_t b = lane % active; b < active; b += workers) {
                 if (!Read(req, b) || !x.meta[uint64_t(b) * META_WIDTH + OFFLOAD_COUNT]) continue;
+                // For an inline prefix only one AIV handles the Q-1 tail:
+                // row one's last key (Q >= 3), then protected tokens. This
+                // also covers tails beyond the first query tile's last page.
+                const bool inlinePrefix = InlineScorePrefix(req);
+                if (inlinePrefix && (req.q == 1U || lane >= active)) continue;
+                const uint32_t first = req.a - req.q + 1U;
+                uint32_t start = inlinePrefix ? first : 0U;
+                const uint32_t part = lane / active;
                 const uint32_t parts = active >= workers ? 1U : 1U + (workers - 1U - b) / active;
+                if (tile == 2U && req.q >= 3U && first > TOPK) {
+                    const uint32_t vectors = first / VECTOR_U16_LANES;
+                    PoolScorePrefix(arena, GM<uint16_t>(scoreScratch)[uint64_t(req.begin) * t.sourceCapacity],
+                        GM<uint16_t>(scoreOutput)[uint64_t(b) * t.sourceCapacity],
+                        t.sourceCapacity, vectors, part, parts);
+                    // Leave the partial vector and causal suffix to one AIV.
+                    static_assert((VECTOR_U16_LANES - 1) + (MAX_ROUTES - 1) <= LANES);
+                    if (part != 0U) continue;
+                    start = vectors * VECTOR_U16_LANES;
+                }
                 asc_vf_call<PoolScores>(dim3(LANES),
-                    reinterpret_cast<__gm__ uint16_t *>(scoreScratch) + ScoreBase(req),
+                    reinterpret_cast<__gm__ uint16_t *>(scoreScratch) + uint64_t(req.begin) * t.sourceCapacity,
                     reinterpret_cast<__gm__ uint16_t *>(scoreOutput) + uint64_t(b) * t.sourceCapacity,
-                    req.a, req.q, t.sourceCapacity, lane / active, parts);
+                    req.a, req.q, t.sourceCapacity, start, part, parts);
                 VectorPipeBarrier();
             }
         }
@@ -428,9 +447,25 @@ private:
         sink.counts = x.topCounts;
     }
 
-    __aicore__ inline uint64_t ScoreBase(const Segment &r)
+    __aicore__ inline bool InlineScorePrefix(const Segment &r) const
     {
-        return uint64_t(r.begin) * t.sourceCapacity;
+        // With four-row tiles, Q3+ places rows zero and one on the same
+        // AIV. Q3+ on two-row tiles still needs cross-AIV pooling. Short
+        // groups can bypass score generation and keep their original path.
+        return (r.q <= 2U || tile == SMALL_ROUTES) && r.a - r.q + 1U > TOPK;
+    }
+
+    __aicore__ inline uint64_t BindScores(const Segment &r, uint32_t group)
+    {
+        // Only the owner of query zero publishes the prefix. Interleaved
+        // Q1 uses both AIVs. Later tiles still write independent TopK rows.
+        const bool publish = group == 0U && InlineScorePrefix(r) && (r.q == 1U || !(lane & 1U)) &&
+            x.meta[uint64_t(r.b) * META_WIDTH + OFFLOAD_COUNT];
+        const uint32_t length = publish ? r.a - r.q + 1U : 0U;
+        const bool direct = publish && r.q <= 2U;
+        vec.SetScoreStorage(GM<uint16_t>(direct ? scoreOutput : scoreScratch),
+            direct ? length : 0U, direct ? 0U : length);
+        return uint64_t(direct ? r.b : r.begin) * t.sourceCapacity;
     }
 
     __aicore__ inline void ProcessSingleQuery(const Segment &r)
@@ -440,7 +475,7 @@ private:
         const uint32_t pages = (r.a + BLOCK_SIZE - 1U) / BLOCK_SIZE;
         const uint32_t pairs = (pages + 1U) / 2U;
         if (aiv) {
-            vec.BeginSingleQuery(r.b, r.begin, ScoreBase(r));
+            vec.BeginSingleQuery(r.b, r.begin, BindScores(r, 0U));
         } else {
             cube.LoadQuery(uint64_t(r.begin) * t.indexHeads * HEAD_DIM, t.indexHeads);
             cube.PrefetchKeyPair(r.b, 0U, r.a);
@@ -503,7 +538,7 @@ private:
         if (aiv) {
             Bind(r);
             vec.BeginGroup(r.b, r.begin, group, active,
-                ScoreBase(r) + uint64_t(route) * t.sourceCapacity,
+                BindScores(r, group) + uint64_t(route) * t.sourceCapacity,
                 s.parts > 1U ? s.end - s.begin : 0U);
         }
         if (visible <= TOPK) {

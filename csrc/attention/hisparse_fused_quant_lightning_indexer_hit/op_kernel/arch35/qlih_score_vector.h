@@ -82,7 +82,7 @@ public:
         const AscendC::GlobalTensor<float> &queryScale,
         const AscendC::GlobalTensor<float> &keyScale,
         const AscendC::GlobalTensor<int32_t> &blockTable,
-        const AscendC::GlobalTensor<uint16_t> &scores, bool disableKeyL2)
+        const AscendC::GlobalTensor<uint16_t> &scoreOutput, bool disableKeyL2)
     {
         if (layout.end > UB_BYTES) {
             return false;
@@ -103,13 +103,18 @@ public:
             keyScaleGm_.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
         }
         blockTableGm_ = blockTable;
-        scoreGm_ = scores;
+        scoreOutputGm_ = scoreOutput;
         result_ = arena.ReinterpretCast<float>();
         weightSource_ = arena[layout.weightSource].template ReinterpretCast<bfloat16_t>();
         weight_ = arena[layout.weight].template ReinterpretCast<float>();
         keyScale_ = arena[layout.keyScale].template ReinterpretCast<float>();
         queryScale_ = arena[layout.queryScale].template ReinterpretCast<float>();
         output_ = arena[layout.output].template ReinterpretCast<uint16_t>();
+        // TopK scratch is idle until SelectRows fences both score DMAs.
+        // Its two 4 KiB buffers are disjoint from both retained local rows.
+        static_assert(SCORE_OUTPUT_SLOTS * SCORE_STORE_ROW_ELEMENTS * sizeof(uint16_t) <=
+                      TOPK_SCRATCH_WORD_COUNT * sizeof(uint32_t));
+        pooled_ = arena[layout.topk.scratch].template ReinterpretCast<uint16_t>();
         // Split rows can retain scores in the otherwise idle TopK score
         // buffers. Keep both rows disjoint from the selection scratch.
         localPitch_ = (layout.topk.prefetched - layout.output) / sizeof(uint16_t);
@@ -149,6 +154,14 @@ public:
             pipe->ReleaseEventID<AscendC::HardEvent::MTE3_V>(scoreFree_[slot]);
             pipe->ReleaseEventID<AscendC::HardEvent::V_MTE3>(scoreReady_[slot]);
         }
+    }
+
+    __aicore__ inline void SetScoreStorage(const AscendC::GlobalTensor<uint16_t> &storage,
+        uint32_t directLength, uint32_t pooledLength)
+    {
+        scoreGm_ = storage;
+        directLength_ = directLength;
+        pooledLength_ = pooledLength;
     }
 
     __aicore__ inline void BeginGroup(
@@ -266,7 +279,12 @@ public:
         if (page == 0U) {
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(scoreFree_[group]);
         }
-        if (ownedRows_ == 2U) {
+        if (pooledLength_) {
+            const uint32_t pooledOffset = group * SCORE_STORE_ROW_ELEMENTS + page * BLOCK_SIZE;
+            auto pooled = (__ubuf__ uint16_t *)pooled_[pooledOffset].GetPhyAddr();
+            WeightedScoreHeads<true, true>(output, qk, mBase_ * VECTOR_U32_LANES,
+                weights, heads_, scales, outputPitch_, pooled);
+        } else if (ownedRows_ == 2U) {
             WeightedScoreHeads<true>(output, qk, mBase_ * VECTOR_U32_LANES,
                 weights, heads_, scales, outputPitch_);
         } else {
@@ -284,7 +302,36 @@ public:
         static_assert(BLOCK_SIZE == VECTOR_U16_LANES);
         constexpr uint32_t pageBytes = BLOCK_SIZE * sizeof(uint16_t);
         static_assert(pageBytes % ALIGNMENT_BYTES == 0U);
-        const uint32_t copyBytes = pages * pageBytes;
+        const uint32_t start = (s2 - page) * BLOCK_SIZE;
+        if (directLength_) {
+            // A direct writer owns one row. The last page may contain
+            // only Q2's protected token, which is published after TopK.
+            StoreScorePrefix(scoreGm_, scoreBase_, output_[base], start, pages * BLOCK_SIZE, directLength_);
+        } else {
+            StoreScratchRows(output_[base], start, pages);
+            if (pooledLength_) {
+                StoreScorePrefix(scoreOutputGm_, uint64_t(batch_) * scoreRowPitch_,
+                    pooled_[group * SCORE_STORE_ROW_ELEMENTS], start, pages * BLOCK_SIZE, pooledLength_);
+            }
+        }
+        // Reuse either UB buffer only after both stores for this group.
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(scoreFree_[group]);
+    }
+
+private:
+    __aicore__ inline void StoreScorePrefix(AscendC::GlobalTensor<uint16_t> &scores, uint64_t offset,
+        AscendC::LocalTensor<uint16_t> data, uint32_t start, uint32_t count, uint32_t length)
+    {
+        if (start >= length) return;
+        if (count > length - start) count = length - start;
+        const AscendC::DataCopyExtParams copy{1U, static_cast<uint32_t>(count * sizeof(uint16_t)), 0U, 0U, 0U};
+        AscendC::DataCopyPad(scores[offset + start], data, copy);
+    }
+
+    __aicore__ inline void StoreScratchRows(AscendC::LocalTensor<uint16_t> data, uint32_t start,
+        uint32_t pages)
+    {
+        const uint32_t copyBytes = pages * BLOCK_SIZE * sizeof(uint16_t);
         // UB gaps count 32-byte blocks, GM gaps count bytes. The final
         // transfer writes exactly the pages owned by this shard.
         const uint32_t ubGap = (outputPitch_ - pages * BLOCK_SIZE) /
@@ -292,12 +339,10 @@ public:
         const uint32_t gmGap = scoreRowPitch_ * sizeof(uint16_t) - copyBytes;
         const AscendC::DataCopyExtParams copy{
             static_cast<uint16_t>(ownedRows_), copyBytes, ubGap, gmGap, 0U};
-        AscendC::DataCopyPad(
-            scoreGm_[scoreBase_ + firstRow_ * scoreRowPitch_ + (s2 - page) * BLOCK_SIZE],
-            output_[base], copy);
-        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(scoreFree_[group]);
+        AscendC::DataCopyPad(scoreGm_[scoreBase_ + firstRow_ * scoreRowPitch_ + start], data, copy);
     }
 
+public:
     __aicore__ inline void SelectRows(
         uint32_t routes, uint32_t beginS2, uint32_t endS2, uint32_t scanLength,
         uint32_t partialBase, uint32_t partialCount, uint32_t partialIndex,
@@ -370,9 +415,13 @@ private:
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(scoreReady_[group]);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(scoreReady_[group]);
         constexpr uint32_t pageBytes = BLOCK_SIZE * sizeof(uint16_t);
-        const AscendC::DataCopyExtParams copy{
-            static_cast<uint16_t>(pages), pageBytes, 0U, interleaved ? pageBytes : 0U, 0U};
-        AscendC::DataCopyPad(scoreGm_[scoreBase_ + firstPage * BLOCK_SIZE], output, copy);
+        if (directLength_ && !interleaved) {
+            StoreScorePrefix(scoreGm_, scoreBase_, output, firstPage * BLOCK_SIZE, BLOCK_SIZE, directLength_);
+        } else {
+            const AscendC::DataCopyExtParams copy{
+                static_cast<uint16_t>(pages), pageBytes, 0U, interleaved ? pageBytes : 0U, 0U};
+            AscendC::DataCopyPad(scoreGm_[scoreBase_ + firstPage * BLOCK_SIZE], output, copy);
+        }
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(scoreFree_[group]);
     }
 
@@ -467,12 +516,14 @@ private:
     AscendC::GlobalTensor<float> keyScaleGm_;
     AscendC::GlobalTensor<int32_t> blockTableGm_;
     AscendC::GlobalTensor<uint16_t> scoreGm_;
+    AscendC::GlobalTensor<uint16_t> scoreOutputGm_;
     AscendC::LocalTensor<float> result_;
     AscendC::LocalTensor<bfloat16_t> weightSource_;
     AscendC::LocalTensor<float> weight_;
     AscendC::LocalTensor<float> keyScale_;
     AscendC::LocalTensor<float> queryScale_;
     AscendC::LocalTensor<uint16_t> output_;
+    AscendC::LocalTensor<uint16_t> pooled_;
     QliV2TopKImpl<SinkType> topk_;
     event_t scoreReady_[SCORE_OUTPUT_SLOTS]{};
     event_t scoreFree_[SCORE_OUTPUT_SLOTS]{};
@@ -485,6 +536,8 @@ private:
     uint32_t scaleStride_ = 0U;
     uint32_t blockTableWidth_ = 0U;
     uint32_t scoreRowPitch_ = 0U;
+    uint32_t directLength_ = 0U;
+    uint32_t pooledLength_ = 0U;
     uint32_t localPitch_ = 0U;
     uint32_t outputPitch_ = SCORE_STORE_ROW_ELEMENTS;
     bool local_ = false;
