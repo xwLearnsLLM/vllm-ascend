@@ -12,7 +12,6 @@ from .kv_prefetch import (
     DIM,
     MX_SCALES,
     PAGE,
-    Q_CACHE_BLOCK,
     TILE_N,
     _load_mx_k_to_l0b,
     _prefetch_pair,
@@ -32,11 +31,15 @@ from .score_grouped import (
 from .topk_radix import TOPK, _flat
 
 FUSED_SEG_PAIRS_DISJOINT = 256
+FUSED_SEG_PAIRS_DISJOINT_I32 = 1 << 22
 FUSED_SEG_PAIRS_SHARED = 512
 
 
-def fused_segment_capacity(q_slots: int) -> int:
-    seg_pairs = FUSED_SEG_PAIRS_DISJOINT if q_slots == 2 else FUSED_SEG_PAIRS_SHARED
+def fused_segment_capacity(q_slots: int, max_w: int = 4) -> int:
+    if q_slots == 2:
+        seg_pairs = FUSED_SEG_PAIRS_DISJOINT_I32 if max_w <= 3 else FUSED_SEG_PAIRS_DISJOINT
+    else:
+        seg_pairs = FUSED_SEG_PAIRS_SHARED
     return seg_pairs * 256
 
 
@@ -461,14 +464,26 @@ extern "C" __aicore__ __attribute__((noinline)) void catlass_radix_drain_u16(
     else if (mode >= 6) MERGE(12288,1,mode);
     else if (mode >= 4) { if (length == 4096) MERGE(4096,1,mode-4); else MERGE(5376,1,mode-4); }
     else if (mode == 2) {
-        if (length == 16384) MERGE(16384,2,-1);
+        if (length == 20480) MERGE(20480,2,-1);
+        else if (length == 18432) MERGE(18432,2,-1);
+        else if (length == 16384) MERGE(16384,2,-1);
+        else if (length == 14336) MERGE(14336,2,-1);
+        else if (length == 12288) MERGE(12288,2,-1);
+        else if (length == 10240) MERGE(10240,2,-1);
         else if (length == 8192) MERGE(8192,2,-1);
+        else if (length == 6144) MERGE(6144,2,-1);
         else if (length == 4096) MERGE(4096,2,-1);
         else MERGE(length,2,-1);
     }
     else if (length == 4096) MERGE(4096,1,-1);
+    else if (length == 6144) MERGE(6144,1,-1);
     else if (length == 8192) MERGE(8192,1,-1);
+    else if (length == 10240) MERGE(10240,1,-1);
+    else if (length == 12288) MERGE(12288,1,-1);
+    else if (length == 14336) MERGE(14336,1,-1);
     else if (length == 16384) MERGE(16384,1,-1);
+    else if (length == 18432) MERGE(18432,1,-1);
+    else if (length == 20480) MERGE(20480,1,-1);
     else MERGE(length,mode,-1);
     #undef MERGE
 }
@@ -595,11 +610,11 @@ def _step_pair_splitk(
     Q_SLOTS: tla.Constexpr[int] = 0,
     WIDTH1: tla.Constexpr[int] = 0,
 ):
-    """Execute one K page-pair for alternating-AIV (Q_SLOTS=1/3/4) or disjoint-AIV dual-slot (Q_SLOTS=2)."""
-    Q_SLOTS_EFF = (1 if WIDTH >= 3 else 3) if Q_SLOTS == 0 else Q_SLOTS
+    """Execute one K page-pair for single-slot alternating-AIV (Q_SLOTS=1) or disjoint-AIV dual-slot (Q_SLOTS=2)."""
+    Q_SLOTS_EFF = 1 if Q_SLOTS == 0 else Q_SLOTS
     DISJOINT_AIV = Q_SLOTS_EFF == 2
-    SLOT_WS = (WIDTH, WIDTH1) if WIDTH1 > 0 else (WIDTH, WIDTH, WIDTH, WIDTH)[:Q_SLOTS_EFF]
-    SLOT_OFFS = (0, WIDTH) if WIDTH1 > 0 else (0, WIDTH, 2 * WIDTH, 3 * WIDTH)[:Q_SLOTS_EFF]
+    SLOT_WS = (WIDTH, WIDTH1) if WIDTH1 > 0 else (WIDTH, WIDTH)[:Q_SLOTS_EFF]
+    SLOT_OFFS = (0, WIDTH) if WIDTH1 > 0 else (0, WIDTH)[:Q_SLOTS_EFF]
     REUSE_Q = (WIDTH + WIDTH1) if WIDTH1 > 0 else Q_SLOTS_EFF * WIDTH
     SLOT_STRIDE = Q_SLOTS_EFF if Q_SLOTS_EFF % 2 == 1 else Q_SLOTS_EFF + 1
     cur_pair = pair_begin + idx
@@ -641,7 +656,7 @@ def _step_pair_splitk(
         if cv0 or cv1:
             m_l0k[K_BANK].lock(pipe=tla.pipes.CUBE)
             if full_vis_pair:
-                for qslot in (0, 1, 2, 3)[:Q_SLOTS_EFF]:
+                for qslot in (0, 1)[:Q_SLOTS_EFF]:
                     SW = SLOT_WS[qslot]
                     TILE_MOD = (SLOT * SLOT_STRIDE + qslot) % 4
                     C_BANK = qslot if DISJOINT_AIV else (TILE_MOD % 2)
@@ -656,7 +671,7 @@ def _step_pair_splitk(
                     tla.cross_core_wait_flag(free[RB], tla.pipes.FIX, aiv_id=C_BANK)
                     _send_mx_score_128_nobar(l0c_ptrs[C_BANK], raw[RB], ready[RB], C_BANK, SW)
             else:
-                for qslot in (0, 1, 2, 3)[:Q_SLOTS_EFF]:
+                for qslot in (0, 1)[:Q_SLOTS_EFF]:
                     SW = SLOT_WS[qslot]
                     c_query = group_query + SLOT_OFFS[qslot]
                     c_qr = _smin(tla.Int32(SW), end - c_query)
@@ -706,7 +721,7 @@ def _step_pair_splitk(
             second = PAGE - first
             h_off = buf_off + tla.Int64(SLOT * TILE_N if DISJOINT_AIV else HALF_IDX * TILE_N)
             # Unified single-copy qslot loop (halves Vector code size!)
-            for qslot in (0, 1, 2, 3)[:Q_SLOTS_EFF]:
+            for qslot in (0, 1)[:Q_SLOTS_EFF]:
                 SW = SLOT_WS[qslot]
                 TILE_MOD = (SLOT * SLOT_STRIDE + qslot) % 4
                 AIV = qslot if DISJOINT_AIV else (TILE_MOD % 2)
@@ -723,28 +738,36 @@ def _step_pair_splitk(
                         tla.cross_core_wait_flag(ready[RB], tla.pipes.VECTOR, aiv_id=AIV)
                         m_w.lock(pipe=tla.pipes.VECTOR)
                         with tla.vec.func(mode="simd"):
-                            catlass_reduce_two_32h_split(
-                                raw[RB] + first.to(tla.Int64),
-                                raw[RB] + second.to(tla.Int64),
-                                ws_ub[qslot],
-                                batch_k_pool + r0_off,
-                                batch_k_pool + r0_off + tla.Int64(1024),
-                            )
-                            if tla.const_expr(SW == 3):
+                            if tla.const_expr(SW == 1):
                                 catlass_reduce_one_32h_split(
-                                    raw[RB] + 16384 + first.to(tla.Int64),
-                                    raw[RB] + 16384 + second.to(tla.Int64),
-                                    ws_ub[qslot] + 64,
-                                    batch_k_pool + r0_off + tla.Int64(2048),
+                                    raw[RB] + first.to(tla.Int64),
+                                    raw[RB] + second.to(tla.Int64),
+                                    ws_ub[qslot],
+                                    batch_k_pool + r0_off,
                                 )
-                            elif tla.const_expr(SW == 4):
+                            else:
                                 catlass_reduce_two_32h_split(
-                                    raw[RB] + 16384 + first.to(tla.Int64),
-                                    raw[RB] + 16384 + second.to(tla.Int64),
-                                    ws_ub[qslot] + 64,
-                                    batch_k_pool + r0_off + tla.Int64(2048),
-                                    batch_k_pool + r0_off + tla.Int64(2048) + tla.Int64(1024),
+                                    raw[RB] + first.to(tla.Int64),
+                                    raw[RB] + second.to(tla.Int64),
+                                    ws_ub[qslot],
+                                    batch_k_pool + r0_off,
+                                    batch_k_pool + r0_off + tla.Int64(1024),
                                 )
+                                if tla.const_expr(SW == 3):
+                                    catlass_reduce_one_32h_split(
+                                        raw[RB] + 16384 + first.to(tla.Int64),
+                                        raw[RB] + 16384 + second.to(tla.Int64),
+                                        ws_ub[qslot] + 64,
+                                        batch_k_pool + r0_off + tla.Int64(2048),
+                                    )
+                                elif tla.const_expr(SW == 4):
+                                    catlass_reduce_two_32h_split(
+                                        raw[RB] + 16384 + first.to(tla.Int64),
+                                        raw[RB] + 16384 + second.to(tla.Int64),
+                                        ws_ub[qslot] + 64,
+                                        batch_k_pool + r0_off + tla.Int64(2048),
+                                        batch_k_pool + r0_off + tla.Int64(2048) + tla.Int64(1024),
+                                    )
                         m_w.unlock(pipe=tla.pipes.VECTOR)
                         tla.cross_core_set_flag(free[RB], tla.pipes.VECTOR, aiv_id=AIV)
 
@@ -967,20 +990,44 @@ static __simd_callee__ __attribute__((always_inline)) int32_t catlass_drain_fast
     return catlass_drain_phaseB_ge_const_impl<BLOCKS256>(rk, ri16, piv, pos_i16, ar_u32);
 }
 
-// Exact-2048 drain for final_mode 0/1/2 (used outside hot loop in catlass_finalize_rows_simd)
+static __simd_callee__ __attribute__((always_inline)) void catlass_cdf_var_impl(
+    __ubuf__ uint16_t *keys, int32_t blocks256, vector_uint8_t target, bool low_byte,
+    vector_uint16_t &bins0, vector_uint16_t &bins1) {
+    const auto mask16 = asc_create_mask_b16(PAT_ALL);
+    const auto mask8 = asc_create_mask_b8(PAT_ALL);
+    asc_duplicate_scalar(bins0, static_cast<uint16_t>(0), mask16);
+    asc_duplicate_scalar(bins1, static_cast<uint16_t>(0), mask16);
+    auto bytes = reinterpret_cast<__ubuf__ uint8_t *>(keys);
+    for (int32_t p = 0; p < blocks256; ++p) {
+        vector_uint8_t lo, hi;
+        asc_loadalign_deintlv(lo, hi, bytes + p * 512);
+        if (low_byte) {
+            vector_bool sel = asc_eq(hi, target, mask8);
+            asc_cumulative_histogram_bin0(bins0, lo, sel);
+            asc_cumulative_histogram_bin1(bins1, lo, sel);
+        } else {
+            asc_cumulative_histogram_bin0(bins0, hi, mask8);
+            asc_cumulative_histogram_bin1(bins1, hi, mask8);
+        }
+    }
+}
+
+// Exact-2048 drain for final_mode 0/1/2: scans only ceil(occ / 256) blocks instead of full ROW_BUF.
 template<int32_t BLOCKS256>
 static __simd_callee__ __attribute__((always_inline)) void catlass_drain_const_u16_impl(
     __ubuf__ uint16_t *rk, __ubuf__ uint16_t *ri16, __ubuf__ uint16_t *piv,
     __ubuf__ int16_t *pos_i16, int32_t occ) {
-    constexpr int32_t N_ELEM = BLOCKS256 * 256;
-    constexpr int32_t BLOCKS128 = BLOCKS256 * 2;
+    int32_t blocks256 = (occ + 255) >> 8;
+    if (blocks256 > BLOCKS256) blocks256 = BLOCKS256;
+    int32_t n_elem = blocks256 * 256;
+    int32_t blocks128 = blocks256 * 2;
     const auto mask16 = asc_create_mask_b16(PAT_ALL);
     const auto mask32 = asc_create_mask_b32(PAT_ALL);
     const auto mask8 = asc_create_mask_b8(PAT_ALL);
     auto pos_u16 = reinterpret_cast<__ubuf__ uint16_t *>(pos_i16);
     auto scratch_2k = pos_u16 + 2048;
     auto scratch_id2k = pos_u16 + 4096;
-    catlass_zero_pad_range_impl(rk, occ, N_ELEM);
+    catlass_zero_pad_range_impl(rk, occ, n_elem);
 
     vector_int16_t lane, upper, c128, zero16, one16, rank;
     asc_arange(lane, static_cast<int16_t>(0));
@@ -988,12 +1035,12 @@ static __simd_callee__ __attribute__((always_inline)) void catlass_drain_const_u
     asc_duplicate_scalar(zero16, static_cast<int16_t>(0), mask16);
     asc_duplicate_scalar(one16, static_cast<int16_t>(1), mask16);
     asc_add(upper, lane, c128, mask16);
-    asc_duplicate_scalar(rank, static_cast<int16_t>(N_ELEM - 2048 + 1), mask16);
+    asc_duplicate_scalar(rank, static_cast<int16_t>(n_elem - 2048 + 1), mask16);
 
     vector_uint16_t hi0u, hi1u, lo0u, lo1u;
     vector_uint8_t dummy_t;
     asc_duplicate_scalar(dummy_t, static_cast<uint8_t>(0), mask8);
-    catlass_cdf_const_impl<BLOCKS256>(rk, dummy_t, false, hi0u, hi1u);
+    catlass_cdf_var_impl(rk, blocks256, dummy_t, false, hi0u, hi1u);
     vector_int16_t hi0 = reinterpret_cast<vector_int16_t&>(hi0u);
     vector_int16_t hi1 = reinterpret_cast<vector_int16_t&>(hi1u);
     vector_int16_t high = catlass_rank_bin_const_impl(hi0, hi1, rank, lane, upper, mask16);
@@ -1016,7 +1063,7 @@ static __simd_callee__ __attribute__((always_inline)) void catlass_drain_const_u
     asc_or(target16, high, high_sh8, mask16);
     vector_uint8_t target8 = reinterpret_cast<vector_uint8_t&>(target16);
 
-    catlass_cdf_const_impl<BLOCKS256>(rk, target8, true, lo0u, lo1u);
+    catlass_cdf_var_impl(rk, blocks256, target8, true, lo0u, lo1u);
     vector_int16_t lo0 = reinterpret_cast<vector_int16_t&>(lo0u);
     vector_int16_t lo1 = reinterpret_cast<vector_int16_t&>(lo1u);
     vector_int16_t low = catlass_rank_bin_const_impl(lo0, lo1, low_rank, lane, upper, mask16);
@@ -1030,7 +1077,7 @@ static __simd_callee__ __attribute__((always_inline)) void catlass_drain_const_u
     vector_store_unalign state;
     vector_int16_t off;
     asc_arange(off, static_cast<int16_t>(0));
-    for (int32_t c = 0; c < BLOCKS128; ++c) {
+    for (int32_t c = 0; c < blocks128; ++c) {
         vector_uint16_t k;
         vector_int16_t s;
         asc_loadalign(k, rk + c * 128);
@@ -1038,7 +1085,7 @@ static __simd_callee__ __attribute__((always_inline)) void catlass_drain_const_u
         asc_add_scalar(off, off, static_cast<int16_t>(128), mask16);
     }
     asc_arange(off, static_cast<int16_t>(0));
-    for (int32_t c = 0; c < BLOCKS128; ++c) {
+    for (int32_t c = 0; c < blocks128; ++c) {
         vector_uint16_t k;
         vector_int16_t s;
         asc_loadalign(k, rk + c * 128);
@@ -1119,6 +1166,187 @@ static __simd_callee__ __attribute__((always_inline)) void catlass_expand_u16_to
             asc_storealign(ri32 + i * 128, id0, mask32);
             asc_storealign(ri32 + i * 128 + 64, id1, mask32);
         }
+    }
+    asc_mem_bar(VST_VLD);
+}
+
+// int32-ID streaming drain (for DISJOINT_AIV MAX_W<=3 zero-rollover infinite KV streaming).
+template<int32_t BLOCKS256>
+static __simd_callee__ __attribute__((always_inline)) int32_t catlass_drain_phaseB_ge_i32_impl(
+    __ubuf__ uint16_t *rk, __ubuf__ int32_t *ri32, __ubuf__ uint16_t *piv,
+    __ubuf__ int16_t *pos_i16, __ubuf__ uint32_t *ar_u32) {
+    constexpr int32_t BLOCKS128 = BLOCKS256 * 2;
+    const auto mask16 = asc_create_mask_b16(PAT_ALL);
+    const auto mask32 = asc_create_mask_b32(PAT_ALL);
+    auto pos_u16 = reinterpret_cast<__ubuf__ uint16_t *>(pos_i16);
+    auto scratch_2k = pos_u16 + 2176;
+    auto scratch_id2k = reinterpret_cast<__ubuf__ int32_t *>(pos_u16 + 4352);
+    vector_uint16_t cutoff;
+    asc_loadalign(cutoff, piv);
+
+    asc_squeeze_and_storeunalign_init();
+    vector_store_unalign state;
+    vector_int16_t off;
+    asc_arange(off, static_cast<int16_t>(0));
+    for (int32_t c = 0; c < BLOCKS128; ++c) {
+        vector_uint16_t k;
+        vector_int16_t s;
+        asc_loadalign(k, rk + c * 128);
+        asc_squeeze_and_storeunalign(pos_i16, s, state, off, asc_ge(k, cutoff, mask16));
+        asc_add_scalar(off, off, static_cast<int16_t>(128), mask16);
+    }
+    asc_squeeze_and_storeunalign_finalize(pos_i16, state);
+    sprsti(SPR_AR, ar_u32, 0);
+    asc_mem_bar(VST_LD);
+    int32_t ge_cnt = static_cast<int32_t>(ar_u32[0] >> 1);
+    int32_t out_cnt = ge_cnt;
+    if (ge_cnt > 2176) {
+        asc_squeeze_and_storeunalign_init();
+        vector_store_unalign st2;
+        asc_arange(off, static_cast<int16_t>(0));
+        for (int32_t c = 0; c < BLOCKS128; ++c) {
+            vector_uint16_t k;
+            vector_int16_t s;
+            asc_loadalign(k, rk + c * 128);
+            asc_squeeze_and_storeunalign(pos_i16, s, st2, off, asc_gt(k, cutoff, mask16));
+            asc_add_scalar(off, off, static_cast<int16_t>(128), mask16);
+        }
+        asc_arange(off, static_cast<int16_t>(0));
+        for (int32_t c = 0; c < BLOCKS128; ++c) {
+            vector_uint16_t k;
+            vector_int16_t s;
+            asc_loadalign(k, rk + c * 128);
+            asc_squeeze_and_storeunalign(pos_i16, s, st2, off, asc_eq(k, cutoff, mask16));
+            asc_add_scalar(off, off, static_cast<int16_t>(128), mask16);
+        }
+        asc_squeeze_and_storeunalign_finalize(pos_i16, st2);
+        out_cnt = 2048;
+    }
+    asc_mem_bar(VST_VLD);
+
+    int32_t full128 = out_cnt >> 7;
+    int32_t tail128 = out_cnt & 127;
+    int32_t n_vec = full128 + (tail128 > 0 ? 1 : 0);
+    vector_uint16_t z16;
+    asc_duplicate_scalar(z16, static_cast<uint16_t>(0), mask16);
+    for (int32_t i = 0; i < full128; ++i) {
+        vector_uint16_t p, kv;
+        vector_uint32_t pe, po, p0, p1;
+        vector_int32_t id0, id1;
+        asc_loadalign(p, pos_u16 + i * 128);
+        asc_gather(kv, rk, p, mask16);
+        asc_storealign(scratch_2k + i * 128, kv, mask16);
+        asc_uint162uint32(pe, p, mask16, ASC_POSITION_EVEN);
+        asc_uint162uint32(po, p, mask16, ASC_POSITION_ODD);
+        asc_intlv(p0, p1, pe, po);
+        asc_gather(id0, ri32, p0, mask32);
+        asc_gather(id1, ri32, p1, mask32);
+        asc_storealign(scratch_id2k + i * 128, id0, mask32);
+        asc_storealign(scratch_id2k + i * 128 + 64, id1, mask32);
+    }
+    if (tail128 > 0) {
+        uint32_t urem = static_cast<uint32_t>(tail128);
+        vector_bool m_rem = asc_update_mask_b16(urem);
+        vector_uint16_t p, kv;
+        vector_uint32_t pe, po, p0, p1;
+        vector_int32_t id0, id1;
+        asc_loadalign(p, pos_u16 + full128 * 128);
+        p = asc_select(p, z16, m_rem);
+        asc_gather(kv, rk, p, m_rem);
+        kv = asc_select(kv, z16, m_rem);
+        asc_storealign(scratch_2k + full128 * 128, kv, mask16);
+        asc_uint162uint32(pe, p, mask16, ASC_POSITION_EVEN);
+        asc_uint162uint32(po, p, mask16, ASC_POSITION_ODD);
+        asc_intlv(p0, p1, pe, po);
+        asc_gather(id0, ri32, p0, mask32);
+        asc_gather(id1, ri32, p1, mask32);
+        asc_storealign(scratch_id2k + full128 * 128, id0, mask32);
+        asc_storealign(scratch_id2k + full128 * 128 + 64, id1, mask32);
+    }
+    asc_mem_bar(VST_VLD);
+    for (int32_t i = 0; i < n_vec; ++i) {
+        vector_uint16_t kv;
+        vector_int32_t id0, id1;
+        asc_loadalign(kv, scratch_2k + i * 128);
+        asc_loadalign(id0, scratch_id2k + i * 128);
+        asc_loadalign(id1, scratch_id2k + i * 128 + 64);
+        asc_storealign(rk + i * 128, kv, mask16);
+        asc_storealign(ri32 + i * 128, id0, mask32);
+        asc_storealign(ri32 + i * 128 + 64, id1, mask32);
+    }
+    asc_mem_bar(VST_VLD);
+    return (out_cnt + 15) & ~15;
+}
+
+template<int32_t BLOCKS256>
+static __simd_callee__ __attribute__((always_inline)) int32_t catlass_drain_fast_ge_i32_impl(
+    __ubuf__ uint16_t *rk, __ubuf__ int32_t *ri32, __ubuf__ uint16_t *piv,
+    __ubuf__ int16_t *pos_i16, __ubuf__ uint32_t *ar_u32, int32_t occ) {
+    catlass_drain_phaseA_const_impl<BLOCKS256>(rk, piv, occ);
+    return catlass_drain_phaseB_ge_i32_impl<BLOCKS256>(rk, ri32, piv, pos_i16, ar_u32);
+}
+
+template<int32_t BLOCKS256>
+static __simd_callee__ __attribute__((always_inline)) void catlass_drain_const_i32_impl(
+    __ubuf__ uint16_t *rk, __ubuf__ int32_t *ri32, __ubuf__ uint16_t *piv,
+    __ubuf__ int16_t *pos_i16, int32_t occ) {
+    constexpr int32_t BLOCKS128 = BLOCKS256 * 2;
+    const auto mask16 = asc_create_mask_b16(PAT_ALL);
+    const auto mask32 = asc_create_mask_b32(PAT_ALL);
+    auto pos_u16 = reinterpret_cast<__ubuf__ uint16_t *>(pos_i16);
+    auto scratch_2k = pos_u16 + 2176;
+    auto scratch_id2k = reinterpret_cast<__ubuf__ int32_t *>(pos_u16 + 4352);
+    catlass_drain_phaseA_const_impl<BLOCKS256>(rk, piv, occ);
+
+    vector_uint16_t cutoff;
+    asc_loadalign(cutoff, piv);
+    asc_squeeze_and_storeunalign_init();
+    vector_store_unalign state;
+    vector_int16_t off;
+    asc_arange(off, static_cast<int16_t>(0));
+    for (int32_t c = 0; c < BLOCKS128; ++c) {
+        vector_uint16_t k;
+        vector_int16_t s;
+        asc_loadalign(k, rk + c * 128);
+        asc_squeeze_and_storeunalign(pos_i16, s, state, off, asc_gt(k, cutoff, mask16));
+        asc_add_scalar(off, off, static_cast<int16_t>(128), mask16);
+    }
+    asc_arange(off, static_cast<int16_t>(0));
+    for (int32_t c = 0; c < BLOCKS128; ++c) {
+        vector_uint16_t k;
+        vector_int16_t s;
+        asc_loadalign(k, rk + c * 128);
+        asc_squeeze_and_storeunalign(pos_i16, s, state, off, asc_eq(k, cutoff, mask16));
+        asc_add_scalar(off, off, static_cast<int16_t>(128), mask16);
+    }
+    asc_squeeze_and_storeunalign_finalize(pos_i16, state);
+    asc_mem_bar(VST_VLD);
+
+    for (int32_t i = 0; i < 16; ++i) {
+        vector_uint16_t p, kv;
+        vector_uint32_t pe, po, p0, p1;
+        vector_int32_t id0, id1;
+        asc_loadalign(p, pos_u16 + i * 128);
+        asc_gather(kv, rk, p, mask16);
+        asc_storealign(scratch_2k + i * 128, kv, mask16);
+        asc_uint162uint32(pe, p, mask16, ASC_POSITION_EVEN);
+        asc_uint162uint32(po, p, mask16, ASC_POSITION_ODD);
+        asc_intlv(p0, p1, pe, po);
+        asc_gather(id0, ri32, p0, mask32);
+        asc_gather(id1, ri32, p1, mask32);
+        asc_storealign(scratch_id2k + i * 128, id0, mask32);
+        asc_storealign(scratch_id2k + i * 128 + 64, id1, mask32);
+    }
+    asc_mem_bar(VST_VLD);
+    for (int32_t i = 0; i < 16; ++i) {
+        vector_uint16_t kv;
+        vector_int32_t id0, id1;
+        asc_loadalign(kv, scratch_2k + i * 128);
+        asc_loadalign(id0, scratch_id2k + i * 128);
+        asc_loadalign(id1, scratch_id2k + i * 128 + 64);
+        asc_storealign(rk + i * 128, kv, mask16);
+        asc_storealign(ri32 + i * 128, id0, mask32);
+        asc_storealign(ri32 + i * 128 + 64, id1, mask32);
     }
     asc_mem_bar(VST_VLD);
 }
@@ -1427,7 +1655,7 @@ extern "C" __aicore__ __attribute__((noinline)) void catlass_ingest_quad_contig_
     uint64_t batch_base_addr, uint64_t rk_base_addr, uint64_t ri_base_addr, uint64_t piv_base_addr,
     uint64_t tmp_pos_addr, uint64_t state_v_addr,
     int32_t r_lo, int32_t r_end, int32_t p0_q, int32_t id_pair_base,
-    int32_t rvis_0, int32_t rvis_step, int32_t pair_limit, int32_t early_limit) {
+    int32_t rvis_0, int32_t rvis_step, int32_t pair_limit) {
     asc_mem_bar(VST_VLD);
     auto batch_base = reinterpret_cast<__ubuf__ uint16_t *>(batch_base_addr);
     auto rk_base = reinterpret_cast<__ubuf__ uint16_t *>(rk_base_addr);
@@ -1547,10 +1775,6 @@ extern "C" __aicore__ __attribute__((noinline)) void catlass_ingest_quad_contig_
             }
             done = 1;
         }
-        if (early_limit > 0 && occ > early_limit) {
-            occ = catlass_drain_fast_ge_impl<21>(rk, ri, piv, tmp_pos, ar_u32, occ);
-            pr = 1;
-        }
         st_i32[r] = occ;
         st_i32[8 + r] = pr;
     }
@@ -1571,7 +1795,216 @@ def catlass_ingest_quad_contig_simd(
     rvis_0: tla.Int32,
     rvis_step: tla.Int32,
     pair_limit: tla.Int32,
-    early_limit: tla.Int32,
+) -> None: ...
+
+
+@tla.extern(
+    source='#include "c_api/asc_simd.h"\n#include <cstdint>\nusing namespace __cce_simd;\n'
+    + _DRAIN_5376_IMPL_CPP
+    + r'''
+extern "C" __aicore__ __attribute__((noinline)) void catlass_ingest_quad_i32_b17(
+    uint64_t batch_base_addr, uint64_t rk_base_addr, uint64_t ri32_base_addr, uint64_t piv_base_addr,
+    uint64_t tmp_pos_addr, uint64_t state_v_addr,
+    int32_t r_lo, int32_t r_end, int32_t p0_q,
+    int32_t rvis_0, int32_t rvis_step, int32_t pair_limit) {
+    constexpr int32_t BLOCKS = 17;
+    constexpr int32_t ROW_BUF = BLOCKS * 256;
+    constexpr int32_t DRAIN_TRIG = ROW_BUF - 1024;
+    asc_mem_bar(VST_VLD);
+    auto batch_base = reinterpret_cast<__ubuf__ uint16_t *>(batch_base_addr);
+    auto rk_base = reinterpret_cast<__ubuf__ uint16_t *>(rk_base_addr);
+    auto ri32_base = reinterpret_cast<__ubuf__ int32_t *>(ri32_base_addr);
+    auto piv_base = reinterpret_cast<__ubuf__ uint16_t *>(piv_base_addr);
+    auto tmp_pos = reinterpret_cast<__ubuf__ int16_t *>(tmp_pos_addr);
+    auto fpos = reinterpret_cast<__ubuf__ uint16_t *>(tmp_pos_addr);
+    auto st_i32 = reinterpret_cast<__ubuf__ int32_t *>(state_v_addr);
+    auto ar_u32 = reinterpret_cast<__ubuf__ uint32_t *>(state_v_addr + 96);
+
+    const auto mask16 = asc_create_mask_b16(PAT_ALL);
+    const auto mask32 = asc_create_mask_b32(PAT_ALL);
+    vector_uint16_t zero16;
+    asc_duplicate_scalar(zero16, static_cast<uint16_t>(0), mask16);
+
+    for (int32_t r = r_lo; r < r_end; ++r) {
+        int32_t rvis = rvis_0 + r * rvis_step;
+        if (rvis > pair_limit) rvis = pair_limit;
+        int32_t tok0 = p0_q * 256;
+        if (tok0 >= rvis) continue;
+        auto src = batch_base + r * 1024;
+        auto rk = rk_base + r * ROW_BUF;
+        auto ri32 = ri32_base + r * ROW_BUF;
+        auto piv = piv_base + r * 128;
+
+        int32_t valid_toks = rvis - tok0;
+        if (valid_toks > 1024) valid_toks = 1024;
+        int32_t live_vecs = (valid_toks + 127) >> 7;
+        if (valid_toks < 1024) {
+            int32_t rem = valid_toks & 127;
+            if (rem > 0) {
+                auto dst = src + (live_vecs - 1) * 128;
+                vector_uint16_t v;
+                asc_loadalign(v, dst);
+                uint32_t urem = static_cast<uint32_t>(rem);
+                v = asc_select(v, zero16, asc_update_mask_b16(urem));
+                asc_storealign(dst, v, mask16);
+                asc_mem_bar(VST_VLD);
+            }
+        }
+
+        int32_t occ = st_i32[r];
+        int32_t pr = st_i32[8 + r];
+        int32_t done = 0;
+        if (pr == 0) {
+            vector_int32_t v_id0, v_id1;
+            asc_arange(v_id0, tok0);
+            asc_add_scalar(v_id1, v_id0, static_cast<int32_t>(64), mask32);
+            for (int32_t c = 0; c < live_vecs; ++c) {
+                vector_uint16_t kv;
+                asc_loadalign(kv, src + c * 128);
+                asc_storealign(rk + occ + c * 128, kv, mask16);
+                asc_storealign(ri32 + occ + c * 128, v_id0, mask32);
+                asc_storealign(ri32 + occ + c * 128 + 64, v_id1, mask32);
+                asc_add_scalar(v_id0, v_id0, static_cast<int32_t>(128), mask32);
+                asc_add_scalar(v_id1, v_id1, static_cast<int32_t>(128), mask32);
+            }
+            occ += live_vecs * 128;
+            done = 1;
+        }
+        int32_t do_drain = (done != 0 && occ > DRAIN_TRIG) ? 1 : 0;
+        while (done == 0 || do_drain != 0) {
+            if (do_drain != 0) {
+                occ = catlass_drain_fast_ge_i32_impl<BLOCKS>(rk, ri32, piv, tmp_pos, ar_u32, occ);
+                pr = 1;
+                do_drain = 0;
+                if (done != 0) break;
+            }
+            vector_uint16_t cutoff;
+            asc_loadalign(cutoff, piv);
+            asc_squeeze_and_storeunalign_init();
+            vector_store_unalign sp;
+            vector_int16_t off;
+            asc_arange(off, static_cast<int16_t>(0));
+            for (int32_t c = 0; c < live_vecs; ++c) {
+                vector_uint16_t kv, sq;
+                asc_loadalign(kv, src + c * 128);
+                asc_squeeze_and_storeunalign(fpos, sq, sp, reinterpret_cast<vector_uint16_t&>(off), asc_gt(kv, cutoff, mask16));
+                asc_add_scalar(off, off, static_cast<int16_t>(128), mask16);
+            }
+            asc_squeeze_and_storeunalign_finalize(fpos, sp);
+            sprsti(SPR_AR, ar_u32, 0);
+            asc_mem_bar(VST_LD);
+            int32_t added = static_cast<int32_t>(ar_u32[0] >> 1);
+            if (added > 0) {
+                int32_t padded = (added + 15) & ~15;
+                if (occ + ((added + 127) & ~127) > ROW_BUF) {
+                    do_drain = 1;
+                    continue;
+                }
+                asc_mem_bar(VST_VLD);
+                int32_t full_a = added >> 7;
+                int32_t tail_a = added & 127;
+                for (int32_t bi = 0; bi < full_a; ++bi) {
+                    int32_t base = bi * 128;
+                    vector_uint16_t pos, vals;
+                    vector_uint32_t pe, po, p0, p1;
+                    vector_int32_t id0, id1;
+                    asc_loadalign(pos, fpos + base);
+                    asc_gather(vals, src, pos, mask16);
+                    asc_storealign(rk + occ + base, vals, mask16);
+                    asc_uint162uint32(pe, pos, mask16, ASC_POSITION_EVEN);
+                    asc_uint162uint32(po, pos, mask16, ASC_POSITION_ODD);
+                    asc_intlv(p0, p1, pe, po);
+                    asc_add_scalar(id0, reinterpret_cast<vector_int32_t&>(p0), tok0, mask32);
+                    asc_add_scalar(id1, reinterpret_cast<vector_int32_t&>(p1), tok0, mask32);
+                    asc_storealign(ri32 + occ + base, id0, mask32);
+                    asc_storealign(ri32 + occ + base + 64, id1, mask32);
+                }
+                if (tail_a > 0) {
+                    int32_t base = full_a * 128;
+                    uint32_t utail = static_cast<uint32_t>(tail_a);
+                    vector_bool tm = asc_update_mask_b16(utail);
+                    vector_uint16_t pos, vals;
+                    vector_uint32_t pe, po, p0, p1;
+                    vector_int32_t id0, id1;
+                    asc_loadalign(pos, fpos + base);
+                    pos = asc_select(pos, zero16, tm);
+                    asc_gather(vals, src, pos, tm);
+                    vals = asc_select(vals, zero16, tm);
+                    asc_storealign(rk + occ + base, vals, mask16);
+                    asc_uint162uint32(pe, pos, mask16, ASC_POSITION_EVEN);
+                    asc_uint162uint32(po, pos, mask16, ASC_POSITION_ODD);
+                    asc_intlv(p0, p1, pe, po);
+                    asc_add_scalar(id0, reinterpret_cast<vector_int32_t&>(p0), tok0, mask32);
+                    asc_add_scalar(id1, reinterpret_cast<vector_int32_t&>(p1), tok0, mask32);
+                    asc_storealign(ri32 + occ + base, id0, mask32);
+                    asc_storealign(ri32 + occ + base + 64, id1, mask32);
+                }
+                occ += padded;
+            }
+            done = 1;
+        }
+        st_i32[r] = occ;
+        st_i32[8 + r] = pr;
+    }
+}
+'''
+)
+def catlass_ingest_quad_i32_b17(
+    batch_base: tla.Pointer[tla.UInt16, tla.AddressSpace.ub],
+    rk_base: tla.Pointer[tla.UInt16, tla.AddressSpace.ub],
+    ri32_base: tla.Pointer[tla.Int32, tla.AddressSpace.ub],
+    piv_base: tla.Pointer[tla.UInt16, tla.AddressSpace.ub],
+    tmp_pos: tla.Pointer[tla.Int16, tla.AddressSpace.ub],
+    state_v: tla.Pointer[tla.Int32, tla.AddressSpace.ub],
+    r_lo: tla.Int32,
+    r_end: tla.Int32,
+    p0_q: tla.Int32,
+    rvis_0: tla.Int32,
+    rvis_step: tla.Int32,
+    pair_limit: tla.Int32,
+) -> None: ...
+
+
+@tla.extern(
+    source='#include "c_api/asc_simd.h"\n#include <cstdint>\nusing namespace __cce_simd;\n'
+    + _DRAIN_5376_IMPL_CPP
+    + r'''
+extern "C" __aicore__ __attribute__((noinline)) void catlass_finalize_rows_i32_b17(
+    uint64_t rk_base_addr, uint64_t ri32_base_addr, uint64_t piv_base_addr,
+    uint64_t tmp_pos_addr, uint64_t state_v_addr,
+    int32_t r_lo, int32_t r_end) {
+    constexpr int32_t ROW_BUF = 17 * 256;
+    asc_mem_bar(VST_VLD);
+    auto rk_base = reinterpret_cast<__ubuf__ uint16_t *>(rk_base_addr);
+    auto ri32_base = reinterpret_cast<__ubuf__ int32_t *>(ri32_base_addr);
+    auto piv_base = reinterpret_cast<__ubuf__ uint16_t *>(piv_base_addr);
+    auto tmp_pos = reinterpret_cast<__ubuf__ int16_t *>(tmp_pos_addr);
+    auto st_i32 = reinterpret_cast<__ubuf__ int32_t *>(state_v_addr);
+    for (int32_t r = r_lo; r < r_end; ++r) {
+        int32_t occ = st_i32[r];
+        auto rk = rk_base + r * ROW_BUF;
+        auto ri32 = ri32_base + r * ROW_BUF;
+        auto piv = piv_base + r * 128;
+        st_i32[16 + r] = 0;
+        if (occ > 2048) {
+            catlass_drain_const_i32_impl<17>(rk, ri32, piv, tmp_pos, occ);
+            st_i32[r] = 2048;
+            st_i32[8 + r] = 1;
+        } else if (occ < 2048) {
+            catlass_zero_pad_range_impl(rk, occ, 2048);
+        }
+    }
+}
+'''
+)
+def catlass_finalize_rows_i32_b17(
+    rk_base: tla.Pointer[tla.UInt16, tla.AddressSpace.ub],
+    ri32_base: tla.Pointer[tla.Int32, tla.AddressSpace.ub],
+    piv_base: tla.Pointer[tla.UInt16, tla.AddressSpace.ub],
+    tmp_pos: tla.Pointer[tla.Int16, tla.AddressSpace.ub],
+    state_v: tla.Pointer[tla.Int32, tla.AddressSpace.ub],
+    r_lo: tla.Int32,
+    r_end: tla.Int32,
 ) -> None: ...
 
 
@@ -1681,6 +2114,23 @@ def _owner_worker(pair_idx, per_w, extra, cut):
     return owner.to(tla.Int32)
 
 
+@tla.jit
+def _l1_chunk_size(gl, L1_FAN: tla.Constexpr[int]):
+    # AM-GM balanced 2-level merge tree: minimizes F1 + ceil(L / F1) when gl > L1_FAN.
+    f1 = tla.Int32(L1_FAN)
+    if gl <= 16:
+        f1 = tla.Int32(4)
+    elif gl <= 25:
+        f1 = tla.Int32(5)
+    elif gl <= 36:
+        f1 = tla.Int32(6)
+    elif gl <= 49:
+        f1 = tla.Int32(7)
+    elif gl <= 64:
+        f1 = tla.Int32(8)
+    return _smin(f1, tla.Int32(L1_FAN))
+
+
 @tla.kernel
 def qli_v4_fused_mxfp8(
     q: tla.Tensor,
@@ -1709,18 +2159,24 @@ def qli_v4_fused_mxfp8(
     WIDTH1: tla.Constexpr[int] = 0,
 ) -> None:
     """Zero-HBM-score fused MXFP8 Score + Streaming TopK=2048 (alternating-AIV or disjoint-AIV dual-slot)."""
-    Q_SLOTS_EFF = (1 if WIDTH >= 3 else 3) if Q_SLOTS == 0 else Q_SLOTS
-    assert 1 <= Q_SLOTS_EFF <= 3
+    Q_SLOTS_EFF = 1 if Q_SLOTS == 0 else Q_SLOTS
+    assert 1 <= Q_SLOTS_EFF <= 2
     assert WIDTH1 == 0 or Q_SLOTS_EFF == 2
     DISJOINT_AIV = Q_SLOTS_EFF == 2
-    SLOT_WS = (WIDTH, WIDTH1) if WIDTH1 > 0 else (WIDTH, WIDTH, WIDTH)[:Q_SLOTS_EFF]
-    SLOT_OFFS = (0, WIDTH) if WIDTH1 > 0 else (0, WIDTH, 2 * WIDTH)[:Q_SLOTS_EFF]
+    SLOT_WS = (WIDTH, WIDTH1) if WIDTH1 > 0 else (WIDTH, WIDTH)[:Q_SLOTS_EFF]
+    SLOT_OFFS = (0, WIDTH) if WIDTH1 > 0 else (0, WIDTH)[:Q_SLOTS_EFF]
     REUSE_Q = (WIDTH + WIDTH1) if WIDTH1 > 0 else Q_SLOTS_EFF * WIDTH
     MAX_W = max(WIDTH, WIDTH1)
     OWN_CAP = MAX_W if DISJOINT_AIV else REUSE_Q
     LANES_PER_WORKER = 1 if DISJOINT_AIV else 2
-    SEG_PAIRS = FUSED_SEG_PAIRS_DISJOINT if DISJOINT_AIV else FUSED_SEG_PAIRS_SHARED
-    ROW_BUF = 5376
+    USE_I32_UB = DISJOINT_AIV and (MAX_W <= 3)
+    L1_FAN = 10 if MAX_W >= 2 else 8
+    SEG_PAIRS = (
+        FUSED_SEG_PAIRS_DISJOINT_I32
+        if USE_I32_UB
+        else (FUSED_SEG_PAIRS_DISJOINT if DISJOINT_AIV else FUSED_SEG_PAIRS_SHARED)
+    )
+    ROW_BUF = 4352 if USE_I32_UB else 5376
     PEER_HALF = 2688
     FINAL_PEER_MODE = 4
     W_CAST_ELEMS = ((REUSE_Q * HEADS + 63) // 64) * 64
@@ -1728,50 +2184,58 @@ def qli_v4_fused_mxfp8(
     dtype = tla.Float8E4M3FN
 
     l1q_ptrs = tuple(
-        tla.allocate((SLOT_WS[s] * HEADS) * DIM, dtype, tla.AddressSpace.l1, 512) for s in (0, 1, 2, 3)[:Q_SLOTS_EFF]
+        tla.allocate((SLOT_WS[s] * HEADS) * DIM, dtype, tla.AddressSpace.l1, 512) for s in (0, 1)[:Q_SLOTS_EFF]
     )
     l1sq_ptrs = tuple(
         tla.allocate((SLOT_WS[s] * HEADS) * MX_SCALES, tla.Float8E8M0, tla.AddressSpace.l1, 512)
-        for s in (0, 1, 2, 3)[:Q_SLOTS_EFF]
+        for s in (0, 1)[:Q_SLOTS_EFF]
     )
     l1k_ptrs = tuple(tla.allocate(TILE_N * DIM, dtype, tla.AddressSpace.l1, 512) for _ in (0, 1, 2, 3))
     l1sk_ptrs = tuple(tla.allocate(MX_SCALES * TILE_N, tla.Float8E8M0, tla.AddressSpace.l1, 512) for _ in (0, 1, 2, 3))
 
     l0q_ptrs = tuple(
-        tla.allocate((SLOT_WS[s] * HEADS) * DIM, dtype, tla.AddressSpace.l0a, 1024) for s in (0, 1, 2, 3)[:Q_SLOTS_EFF]
+        tla.allocate((SLOT_WS[s] * HEADS) * DIM, dtype, tla.AddressSpace.l0a, 1024) for s in (0, 1)[:Q_SLOTS_EFF]
     )
     l0k_ptrs = tuple(tla.allocate(TILE_N * DIM, dtype, tla.AddressSpace.l0b, 1024) for _ in (0, 1))
     l0c_ptrs = tuple(tla.allocate((MAX_W * HEADS) * TILE_N, tla.Float32, tla.AddressSpace.l0c, 1024) for _ in (0, 1))
-    raw_pool = tla.allocate(2 * (MAX_W * HEADS) * RAW_N + 128, tla.BFloat16, tla.AddressSpace.ub, 256)
+    RAW_POOL_ELEMS = (
+        max(2 * (MAX_W * HEADS) * RAW_N + 128, 47104) if MAX_W >= 2 else (2 * (MAX_W * HEADS) * RAW_N + 128)
+    )
+    raw_pool = tla.allocate(RAW_POOL_ELEMS, tla.BFloat16, tla.AddressSpace.ub, 256)
     raw = (raw_pool, raw_pool + (MAX_W * HEADS) * RAW_N + 128)
     scale_ub = tla.allocate(MX_SCALES * TILE_N, tla.UInt8, tla.AddressSpace.ub, 256)
     ws_pool = tla.allocate(W_CAST_ELEMS, tla.BFloat16, tla.AddressSpace.ub, 256)
     ws_f32_pool = tla.allocate(W_CAST_ELEMS, tla.Float32, tla.AddressSpace.ub, 256) if tla.const_expr(W_FP32) else None
-    ws_ub = tuple(ws_pool + SLOT_OFFS[s] * HEADS for s in (0, 1, 2, 3)[:Q_SLOTS_EFF])
+    ws_ub = tuple(ws_pool + SLOT_OFFS[s] * HEADS for s in (0, 1)[:Q_SLOTS_EFF])
 
     batch_k_pool = tla.allocate(max(OWN_CAP * 2048, 8192), tla.UInt16, tla.AddressSpace.ub, 256)
-    pool = tla.allocate(max(OWN_CAP * ROW_BUF * 2, 36864), tla.UInt16, tla.AddressSpace.ub, 256)
+    POOL_U16_ELEMS = max(OWN_CAP * ROW_BUF * (3 if USE_I32_UB else 2), 41216)
+    pool = tla.allocate(POOL_U16_ELEMS, tla.UInt16, tla.AddressSpace.ub, 256)
 
     ids = pool + OWN_CAP * ROW_BUF
-    pos = tla.allocate(6528, tla.Int16, tla.AddressSpace.ub, 256)
+    ids_i32 = tla.recast_ptr(ids, dtype=tla.Int32)
+    pos = tla.allocate(8704 if USE_I32_UB else 6528, tla.Int16, tla.AddressSpace.ub, 256)
     piv = tla.allocate(OWN_CAP * 128, tla.UInt16, tla.AddressSpace.ub, 256)
     state = tla.allocate(32, tla.Int32, tla.AddressSpace.ub, 256)
     kk = tla.recast_ptr(raw_pool, dtype=tla.UInt16)
     ki = tla.recast_ptr(raw_pool + 2048, dtype=tla.Int32)
+    # Dedicated Vector-only 2048xint32 scratch (batch_k_pool >= 16 KB, never written by Cube FIX)
+    # used by DISJOINT_AIV short-row / epilogue writes so Cube cannot race on raw_pool.
+    short_ki = tla.recast_ptr(batch_k_pool, dtype=tla.Int32)
     l1_q = tuple(
         tla.make_tensor(l1q_ptrs[s], tla.make_layout_with_tag(((SLOT_WS[s] * HEADS), DIM), dtype, tla.arch.zN))
-        for s in (0, 1, 2, 3)[:Q_SLOTS_EFF]
+        for s in (0, 1)[:Q_SLOTS_EFF]
     )
     l1_sq = tuple(
         tla.make_tensor(
             l1sq_ptrs[s],
             tla.make_layout_with_tag(((SLOT_WS[s] * HEADS), MX_SCALES), tla.Float8E8M0, tla.arch.zZMxScale),
         )
-        for s in (0, 1, 2, 3)[:Q_SLOTS_EFF]
+        for s in (0, 1)[:Q_SLOTS_EFF]
     )
     l0_q = tuple(
         tla.make_tensor(l0q_ptrs[s], tla.make_layout_with_tag(((SLOT_WS[s] * HEADS), DIM), dtype, tla.arch.zN))
-        for s in (0, 1, 2, 3)[:Q_SLOTS_EFF]
+        for s in (0, 1)[:Q_SLOTS_EFF]
     )
 
     k_layout = tla.make_layout_with_tag((DIM, TILE_N), dtype, tla.arch.nZ)
@@ -1791,14 +2255,12 @@ def qli_v4_fused_mxfp8(
                 tla.make_layout_with_tag(((SLOT_WS[s] * HEADS), TILE_N), tla.Float32, tla.arch.L0Clayout),
             ),
         )
-        for s in (0, 1, 2, 3)[:Q_SLOTS_EFF]
+        for s in (0, 1)[:Q_SLOTS_EFF]
     )
 
     m_l1q = (
         tla.mutex("f_l1q0", id=0),
         tla.mutex("f_l1q1", id=4),
-        tla.mutex("f_l1q2", id=12),
-        tla.mutex("f_l1q3", id=13),
     )[:Q_SLOTS_EFF]
     m_l1k = (
         tla.mutex("f_l1k0", id=1),
@@ -1833,12 +2295,20 @@ def qli_v4_fused_mxfp8(
     cut_lin = tla.Int64(0)
     work_begin_lin = tla.Int64(0)
     work_end_lin = tla.Int64(0)
+    may_need_l1 = tla.Int32(0)
+    int_mode = tla.Int32(0)
+    int_c_lo = tla.Int32(1)
+    int_c_hi = tla.Int32(1)
+    int_c_rem = tla.Int32(0)
+    int_my_g = tla.Int32(-1)
     if linear_mode != 0:
         total_groups_lin = tla.Int32(0)
+        active_groups_lin = tla.Int32(0)
         max_pairs_lin = tla.Int64(0)
+        min_pairs_lin = tla.Int64(1 << 30)
         c_prev = tla.Int32(0)
         for cb in tla.range(B):
-            c_end = qend[cb]
+            c_end = _smin(_smax(qend[cb], c_prev), T)
             c_kv = _smin(_smax(klen[cb], tla.Int32(0)), CAP)
             c_rows = c_end - c_prev
             if c_rows > 0:
@@ -1853,6 +2323,8 @@ def qli_v4_fused_mxfp8(
                         cg_p = ((cg_pages + 1) // 2).to(tla.Int64)
                         total_pairs_lin = total_pairs_lin + cg_p
                         max_pairs_lin = _smax(max_pairs_lin, cg_p)
+                        min_pairs_lin = _smin(min_pairs_lin, cg_p)
+                        active_groups_lin = active_groups_lin + tla.Int32(1)
             c_prev = c_end
         if total_pairs_lin > zero64:
             per_w_lin = total_pairs_lin // workers64
@@ -1870,6 +2342,42 @@ def qli_v4_fused_mxfp8(
                 w64 = worker.to(tla.Int64)
                 work_begin_lin = w64 * per_w_lin + _smin(w64, extra_lin)
                 work_end_lin = work_begin_lin + per_w_lin + (w64 < extra_lin).to(tla.Int64)
+                max_span_w = max_pairs_lin
+                if per_w_lin > zero64:
+                    max_span_w = (max_pairs_lin - tla.Int64(1)) // per_w_lin + tla.Int64(2)
+                max_lanes_ub = _smin(max_span_w, workers64) * tla.Int64(LANES_PER_WORKER)
+                # OR-ALLOC: Zero-straddle integer worker apportionment when active groups <= WORKERS
+                # and KV lengths are nearly uniform. Threshold scales inversely with REUSE_Q (36 // REUSE_Q).
+                workers32 = tla.Int32(WORKERS)
+                ten64 = tla.Int64(10)
+                eleven64 = tla.Int64(11)
+                if active_groups_lin > 0 and active_groups_lin <= WORKERS:
+                    cand_c_rem = workers32 % active_groups_lin
+                    if cand_c_rem != 0 and max_pairs_lin * ten64 <= min_pairs_lin * eleven64:
+                        cand_c_lo = workers32 // active_groups_lin
+                        cand_c_hi = cand_c_lo + tla.Int32(1)
+                        max_p_int = (max_pairs_lin + cand_c_lo.to(tla.Int64) - tla.Int64(1)) // cand_c_lo.to(tla.Int64)
+                        int_lanes = cand_c_hi.to(tla.Int64) * tla.Int64(LANES_PER_WORKER)
+                        imbal = max_p_int - max_w_lin
+                        l1_fan64 = tla.Int64(L1_FAN)
+                        int_le_fan = int_lanes <= l1_fan64
+                        lin_gt_fan = max_lanes_ub > l1_fan64
+                        saves_l1 = int_le_fan and lin_gt_fan
+                        imbal_ok = imbal <= tla.Int64(36 // REUSE_Q)
+                        imbal_l1 = imbal <= tla.Int64(120 // REUSE_Q)
+                        l1_ok = saves_l1 and imbal_l1
+                        if min_pairs_lin >= cand_c_hi.to(tla.Int64) and (imbal_ok or l1_ok):
+                            int_mode = tla.Int32(1)
+                            int_c_lo = cand_c_lo
+                            int_c_hi = cand_c_hi
+                            int_c_rem = cand_c_rem
+                            hi_workers = int_c_rem * int_c_hi
+                            if worker < hi_workers:
+                                int_my_g = worker // int_c_hi
+                            else:
+                                int_my_g = int_c_rem + (worker - hi_workers) // int_c_lo
+                            max_lanes_ub = int_lanes
+                may_need_l1 = (max_lanes_ub > tla.Int64(L1_FAN)).to(tla.Int32)
     if T > 0:
         with tla.vector():
             for init_rb in (0, 1):
@@ -1879,15 +2387,21 @@ def qli_v4_fused_mxfp8(
         prev = tla.Int32(0)
         offset = tla.Int32(0)
         g_cursor = tla.Int64(0)
+        g_idx_lin = tla.Int32(0)
         slot_cursor = tla.Int32(0)
         for batch in tla.range(B):
-            end = qend[batch]
-            kv = _smin(_smax(klen[batch], tla.Int32(0)), CAP)
+            past_work = (
+                (g_idx_lin > int_my_g).to(tla.Int32) if int_mode != 0 else (g_cursor >= work_end_lin).to(tla.Int32)
+            )
+            done_lin = (linear_mode != 0).to(tla.Int32) * (may_need_l1 == 0).to(tla.Int32) * past_work
+            end = prev if done_lin != 0 else _smin(_smax(qend[batch], prev), T)
+            kv = tla.Int32(0) if done_lin != 0 else _smin(_smax(klen[batch], tla.Int32(0)), CAP)
             rows = end - prev
-            single_q_block = (rows <= Q_CACHE_BLOCK).to(tla.Int32)
-            groups = (rows + REUSE_Q - 1) // REUSE_Q
+            single_q_block = (rows <= REUSE_Q).to(tla.Int32)
+            groups = tla.Int32(0) if done_lin != 0 else (rows + REUSE_Q - 1) // REUSE_Q
             first_group = tla.Int32(0) if linear_mode != 0 else (worker + WORKERS - offset) % WORKERS
             group_step = tla.Int32(1) if linear_mode != 0 else tla.Int32(WORKERS)
+            sf_primed = tla.Int32(0)
             for group in tla.range(first_group, groups, group_step):
                 group_query = prev + group * REUSE_Q
                 group_rows = _smin(tla.Int32(REUSE_Q), end - group_query)
@@ -1901,18 +2415,39 @@ def qli_v4_fused_mxfp8(
                 slot_shard = tla.Int32(0)
                 if linear_mode != 0:
                     if pairs > 0 and group_visible > TOPK and total_pairs_lin > zero64:
-                        g_begin = g_cursor
-                        g_end = g_cursor + pairs.to(tla.Int64)
-                        w_first = _owner_worker(g_begin, per_w_lin, extra_lin, cut_lin)
-                        w_last = _owner_worker(g_end - tla.Int64(1), per_w_lin, extra_lin, cut_lin) + tla.Int32(1)
-                        g_lanes = (w_last - w_first) * tla.Int32(LANES_PER_WORKER)
-                        if worker >= w_first and worker < w_last:
-                            total_pair_begin = (_smax(work_begin_lin, g_begin) - g_begin).to(tla.Int32)
-                            total_pair_end = (_smin(work_end_lin, g_end) - g_begin).to(tla.Int32)
-                            slot_base = slot_cursor
-                            slot_lanes = g_lanes
-                            slot_shard = worker - w_first
-                        g_cursor = g_end
+                        g_lanes = tla.Int32(0)
+                        if int_mode != 0:
+                            c_g = int_c_hi if g_idx_lin < int_c_rem else int_c_lo
+                            w_first = (
+                                g_idx_lin * int_c_hi
+                                if g_idx_lin < int_c_rem
+                                else int_c_rem * int_c_hi + (g_idx_lin - int_c_rem) * int_c_lo
+                            )
+                            w_last = w_first + c_g
+                            g_lanes = c_g * tla.Int32(LANES_PER_WORKER)
+                            if worker >= w_first and worker < w_last:
+                                sh = worker - w_first
+                                p_per = pairs // c_g
+                                p_ex = pairs % c_g
+                                total_pair_begin = sh * p_per + _smin(sh, p_ex)
+                                total_pair_end = total_pair_begin + p_per + (sh < p_ex).to(tla.Int32)
+                                slot_base = slot_cursor
+                                slot_lanes = g_lanes
+                                slot_shard = sh
+                        else:
+                            g_begin = g_cursor
+                            g_end = g_cursor + pairs.to(tla.Int64)
+                            w_first = _owner_worker(g_begin, per_w_lin, extra_lin, cut_lin)
+                            w_last = _owner_worker(g_end - tla.Int64(1), per_w_lin, extra_lin, cut_lin) + tla.Int32(1)
+                            g_lanes = (w_last - w_first) * tla.Int32(LANES_PER_WORKER)
+                            if worker >= w_first and worker < w_last:
+                                total_pair_begin = (_smax(work_begin_lin, g_begin) - g_begin).to(tla.Int32)
+                                total_pair_end = (_smin(work_end_lin, g_end) - g_begin).to(tla.Int32)
+                                slot_base = slot_cursor
+                                slot_lanes = g_lanes
+                                slot_shard = worker - w_first
+                            g_cursor = g_end
+                        g_idx_lin = g_idx_lin + tla.Int32(1)
                         slot_cursor = slot_cursor + group_rows * g_lanes
                 else:
                     total_pair_begin = tla.Int32(0)
@@ -1938,6 +2473,9 @@ def qli_v4_fused_mxfp8(
                     need_sf_free = (tla.Int32(1) if DISJOINT_AIV else linear_mode) * (seg + tla.Int32(1) < num_segs).to(
                         tla.Int32
                     )
+                    use_sf_primed = sf_primed if seg == 0 else tla.Int32(0)
+                    if seg == 0:
+                        sf_primed = tla.Int32(0)
                     wide = (pair_count > 256).to(tla.Int32) + (linear_mode == 0).to(tla.Int32)
                     with tla.vector():  # noqa: SIM117
                         with tla.vec.func(mode="simd"):
@@ -1948,7 +2486,7 @@ def qli_v4_fused_mxfp8(
                         # and primes SF[0..1] BEFORE loading/casting W, then SF[2..3].
                         with tla.cube():
                             if seg == 0:
-                                for qslot in (0, 1, 2, 3)[:Q_SLOTS_EFF]:
+                                for qslot in (0, 1)[:Q_SLOTS_EFF]:
                                     query = group_query + SLOT_OFFS[qslot]
                                     qr = _smin(tla.Int32(SLOT_WS[qslot]), end - query)
                                     if qr > 0:
@@ -2011,7 +2549,7 @@ def qli_v4_fused_mxfp8(
                                         PAGE_STRIDE,
                                     )
                                 m_l0q.lock(pipe=tla.pipes.MTE1)
-                                for qslot_m1 in (0, 1, 2, 3)[:Q_SLOTS_EFF]:
+                                for qslot_m1 in (0, 1)[:Q_SLOTS_EFF]:
                                     query_m1 = group_query + SLOT_OFFS[qslot_m1]
                                     if query_m1 < end:
                                         m_l1q[qslot_m1].lock(pipe=tla.pipes.MTE1)
@@ -2037,24 +2575,25 @@ def qli_v4_fused_mxfp8(
                         with tla.vector():
                             aiv_p0 = tla.arch.sub_block_idx()
                             if seg == 0:
-                                for sf_p0 in (0, 1):
-                                    if tla.Int32(sf_p0) < pair_count and aiv_p0 == sf_p0:
-                                        _prefetch_scale_pair(
-                                            scale_ub,
-                                            l1_sk[sf_p0],
-                                            m_sf,
-                                            sk,
-                                            table,
-                                            batch,
-                                            _stagger_pair(tla.Int32(sf_p0), pair_begin, pair_count, pair_phase),
-                                            pair_end,
-                                            pages,
-                                            physical_pages,
-                                            single_q_block,
-                                            sf_ready,
-                                            sf_p0,
-                                            SCALE_STRIDE,
-                                        )
+                                if use_sf_primed == 0:
+                                    for sf_p01 in (0, 1):
+                                        if tla.Int32(sf_p01) < pair_count and aiv_p0 == sf_p01:
+                                            _prefetch_scale_pair(
+                                                scale_ub,
+                                                l1_sk[sf_p01],
+                                                m_sf,
+                                                sk,
+                                                table,
+                                                batch,
+                                                _stagger_pair(tla.Int32(sf_p01), pair_begin, pair_count, pair_phase),
+                                                pair_end,
+                                                pages,
+                                                physical_pages,
+                                                single_q_block,
+                                                sf_ready,
+                                                sf_p01,
+                                                SCALE_STRIDE,
+                                            )
                                 w_layout = tla.make_layout(
                                     tla.make_shape(group_rows * HEADS),
                                     tla.make_stride(1),
@@ -2144,9 +2683,6 @@ def qli_v4_fused_mxfp8(
                             # AIV 0 owns qslot 0 (W0 rows), AIV 1 owns qslot 1 (W1 rows).
                             quads = (pair_count + 3) // 4
                             for quad in tla.range(quads):
-                                early_limit = tla.Int32(0)
-                                if quad == quads - 1:
-                                    early_limit = tla.Int32(2560)
                                 current = ((quad % 2) * (OWN_CAP * 1024)).to(tla.Int64)
                                 last = ((1 - quad % 2) * (OWN_CAP * 1024)).to(tla.Int64)
                                 for slot in (0, 1, 2, 3):
@@ -2206,22 +2742,37 @@ def qli_v4_fused_mxfp8(
                                             own_rows_i = _smax(tla.Int32(0), _smin(own_w_i, group_rows - own_off_i))
                                             if tla.Int32(slot) < own_rows_i:
                                                 with tla.vec.func(mode="simd"):
-                                                    catlass_ingest_quad_contig_simd(
-                                                        batch_k_pool + last,
-                                                        pool,
-                                                        ids,
-                                                        piv,
-                                                        pos,
-                                                        state,
-                                                        tla.Int32(slot),
-                                                        tla.Int32(slot + 1),
-                                                        pair_begin + (quad - 1) * 4,
-                                                        pair_begin,
-                                                        vis0 + own_off_i * step,
-                                                        step,
-                                                        pair_end * 256,
-                                                        early_limit,
-                                                    )
+                                                    if tla.const_expr(USE_I32_UB):
+                                                        catlass_ingest_quad_i32_b17(
+                                                            batch_k_pool + last,
+                                                            pool,
+                                                            ids_i32,
+                                                            piv,
+                                                            pos,
+                                                            state,
+                                                            tla.Int32(slot),
+                                                            tla.Int32(slot + 1),
+                                                            pair_begin + (quad - 1) * 4,
+                                                            vis0 + own_off_i * step,
+                                                            step,
+                                                            pair_end * 256,
+                                                        )
+                                                    else:
+                                                        catlass_ingest_quad_contig_simd(
+                                                            batch_k_pool + last,
+                                                            pool,
+                                                            ids,
+                                                            piv,
+                                                            pos,
+                                                            state,
+                                                            tla.Int32(slot),
+                                                            tla.Int32(slot + 1),
+                                                            pair_begin + (quad - 1) * 4,
+                                                            pair_begin,
+                                                            vis0 + own_off_i * step,
+                                                            step,
+                                                            pair_end * 256,
+                                                        )
                             with tla.vector():
                                 final_buf = (((quads - 1) % 2) * (OWN_CAP * 1024)).to(tla.Int64)
                                 aiv_f = tla.arch.sub_block_idx()
@@ -2230,22 +2781,37 @@ def qli_v4_fused_mxfp8(
                                 own_rows_f = _smax(tla.Int32(0), _smin(own_w_f, group_rows - own_off_f))
                                 if own_rows_f > 0:
                                     with tla.vec.func(mode="simd"):
-                                        catlass_ingest_quad_contig_simd(
-                                            batch_k_pool + final_buf,
-                                            pool,
-                                            ids,
-                                            piv,
-                                            pos,
-                                            state,
-                                            tla.Int32(0),
-                                            own_rows_f,
-                                            pair_begin + (quads - 1) * 4,
-                                            pair_begin,
-                                            vis0 + own_off_f * step,
-                                            step,
-                                            pair_end * 256,
-                                            tla.Int32(0),
-                                        )
+                                        if tla.const_expr(USE_I32_UB):
+                                            catlass_ingest_quad_i32_b17(
+                                                batch_k_pool + final_buf,
+                                                pool,
+                                                ids_i32,
+                                                piv,
+                                                pos,
+                                                state,
+                                                tla.Int32(0),
+                                                own_rows_f,
+                                                pair_begin + (quads - 1) * 4,
+                                                vis0 + own_off_f * step,
+                                                step,
+                                                pair_end * 256,
+                                            )
+                                        else:
+                                            catlass_ingest_quad_contig_simd(
+                                                batch_k_pool + final_buf,
+                                                pool,
+                                                ids,
+                                                piv,
+                                                pos,
+                                                state,
+                                                tla.Int32(0),
+                                                own_rows_f,
+                                                pair_begin + (quads - 1) * 4,
+                                                pair_begin,
+                                                vis0 + own_off_f * step,
+                                                step,
+                                                pair_end * 256,
+                                            )
                         else:
                             # Ping-pong octets. Interleave consumption of the previous
                             # rows with the next four-pair Cube work on each half.
@@ -2310,54 +2876,29 @@ def qli_v4_fused_mxfp8(
 
                                     with tla.vector():
                                         light = tla.arch.sub_block_idx()
-                                        if tla.const_expr(WIDTH >= 3):
-                                            if octet > 0 and slot < 2 and light != slot % 2:
-                                                first = half * 2
-                                                stop = _smin(group_rows, first + 2)
-                                                with tla.vec.func(mode="simd"):
-                                                    catlass_ingest_oct_rows_simd(
-                                                        batch_k_pool + last,
-                                                        pool,
-                                                        ids,
-                                                        piv,
-                                                        pos,
-                                                        state,
-                                                        first,
-                                                        stop,
-                                                        light,
-                                                        pair_begin + (octet - 1) * 8,
-                                                        pair_begin,
-                                                        wide,
-                                                        tla.Int32(WIDTH),
-                                                        vis0,
-                                                        step,
-                                                        pair_end * 256,
-                                                        early_limit,
-                                                    )
-                                        else:
-                                            if octet > 0 and light == slot % 2:
-                                                first = half * (REUSE_Q // 2) + slot // 2
-                                                stop = _smin(group_rows, first + (1 if slot < 2 else 2))
-                                                with tla.vec.func(mode="simd"):
-                                                    catlass_ingest_oct_rows_simd(
-                                                        batch_k_pool + last,
-                                                        pool,
-                                                        ids,
-                                                        piv,
-                                                        pos,
-                                                        state,
-                                                        first,
-                                                        stop,
-                                                        light,
-                                                        pair_begin + (octet - 1) * 8,
-                                                        pair_begin,
-                                                        wide,
-                                                        tla.Int32(WIDTH),
-                                                        vis0,
-                                                        step,
-                                                        pair_end * 256,
-                                                        early_limit,
-                                                    )
+                                        if octet > 0 and slot < 2 and light != slot % 2:
+                                            first = half * 2
+                                            stop = _smin(group_rows, first + 2)
+                                            with tla.vec.func(mode="simd"):
+                                                catlass_ingest_oct_rows_simd(
+                                                    batch_k_pool + last,
+                                                    pool,
+                                                    ids,
+                                                    piv,
+                                                    pos,
+                                                    state,
+                                                    first,
+                                                    stop,
+                                                    light,
+                                                    pair_begin + (octet - 1) * 8,
+                                                    pair_begin,
+                                                    wide,
+                                                    tla.Int32(WIDTH),
+                                                    vis0,
+                                                    step,
+                                                    pair_end * 256,
+                                                    early_limit,
+                                                )
                             with tla.vector():
                                 final_buf = (((octets - 1) % 2) * (REUSE_Q * 1024)).to(tla.Int64)
                                 last_aiv = tla.arch.sub_block_idx()
@@ -2382,200 +2923,386 @@ def qli_v4_fused_mxfp8(
                                         tla.Int32(0),
                                     )
                     if tla.const_expr(DISJOINT_AIV):
+                        do_preprime = tla.Int32(0)
+                        next_pgs = tla.Int32(0)
+                        next_pe = tla.Int32(0)
+                        if linear_mode == 0 and pair_count > 0 and group_visible > TOPK and seg == run_segs - 1:
+                            next_group = group + group_step
+                            if next_group < groups:
+                                next_gq = prev + next_group * REUSE_Q
+                                next_gr = _smin(tla.Int32(REUSE_Q), end - next_gq)
+                                next_gvis = kv if FULL_PREFIX else kv - (end - next_gq - next_gr)
+                                next_pgs = (_smax(next_gvis, tla.Int32(0)) + PAGE - 1) // PAGE
+                                next_prs = (next_pgs + 1) // 2
+                                next_pe = _smin(next_prs, tla.Int32(SEG_PAIRS))
+                                if next_pe > 0 and next_gvis > TOPK:
+                                    do_preprime = tla.Int32(1)
+                                    sf_primed = tla.Int32(1)
                         with tla.vector():
                             if pair_count > 0 and group_visible > TOPK:
                                 aiv_d = tla.arch.sub_block_idx()
+                                # Inter-group overlap: pre-prime next group's l1_sk[0..1] BEFORE Group g epilogue
+                                # so Cube immediately runs Group g+1 Q+K+pairs 0..1 underneath finalize & out stores.
+                                if do_preprime != 0:
+                                    if aiv_d == 0:
+                                        tla.cross_core_wait_flag(sf_free, tla.pipes.MTE3, aiv_id=0)
+                                        _prefetch_scale_pair(
+                                            scale_ub,
+                                            l1_sk[0],
+                                            m_sf,
+                                            sk,
+                                            table,
+                                            batch,
+                                            tla.Int32(0),
+                                            next_pe,
+                                            next_pgs,
+                                            physical_pages,
+                                            single_q_block,
+                                            sf_ready,
+                                            0,
+                                            SCALE_STRIDE,
+                                        )
+                                    else:
+                                        tla.cross_core_wait_flag(sf_free, tla.pipes.MTE3, aiv_id=1)
+                                        if tla.Int32(1) < next_pe:
+                                            _prefetch_scale_pair(
+                                                scale_ub,
+                                                l1_sk[1],
+                                                m_sf,
+                                                sk,
+                                                table,
+                                                batch,
+                                                tla.Int32(1),
+                                                next_pe,
+                                                next_pgs,
+                                                physical_pages,
+                                                single_q_block,
+                                                sf_ready,
+                                                1,
+                                                SCALE_STRIDE,
+                                            )
                                 own_off_d = tla.Int32(0) if aiv_d == 0 else tla.Int32(WIDTH)
                                 own_w_d = tla.Int32(WIDTH) if aiv_d == 0 else tla.Int32(SLOT_WS[1])
                                 own_rows_d = _smax(tla.Int32(0), _smin(own_w_d, group_rows - own_off_d))
                                 if own_rows_d > 0:
-                                    with tla.vec.func(mode="simd"):
-                                        catlass_finalize_rows_simd(
-                                            pool,
-                                            ids,
-                                            piv,
-                                            pos,
-                                            state,
-                                            tla.Int32(0),
-                                            own_rows_d,
-                                            aiv_d,
-                                            pair_begin,
-                                            tla.Int32(0),
-                                            tla.Int32(WIDTH),
-                                            vis0 + own_off_d * step,
-                                            step,
-                                            tla.Int32(2),
-                                        )
-                                    tla.pipe_barrier(tla.pipes.ALL)
-                                    if linear_mode == 0:
-                                        w_merge_i = tla.recast_ptr(batch_k_pool, dtype=tla.Int32)
-                                        w_seg_kk = tla.recast_ptr(pos + 4224, dtype=tla.UInt16)
-                                        for r_out in tla.range(own_rows_d):
-                                            row_id = group_query + own_off_d + r_out
-                                            local_vis_d = vis0 + (own_off_d + r_out) * step
-                                            base = (r_out * ROW_BUF).to(tla.Int64)
-                                            acc_slot = (WORKERS * 8 + worker * REUSE_Q + own_off_d + r_out).to(
-                                                tla.Int64
-                                            ) * tla.Int64(TOPK)
-                                            dst = row_id.to(tla.Int64) * tla.Int64(TOPK)
-                                            if local_vis_d <= TOPK:
-                                                if seg == num_segs - 1:
-                                                    with tla.vec.func(mode="simd"):
-                                                        catlass_fused_short_row(ki, local_vis_d)
-                                                    tla.pipe_barrier(tla.pipes.ALL)
-                                                    tla.copy(_flat(out.ptr + dst, TOPK), _flat(ki, TOPK))
-                                                    tla.pipe_barrier(tla.pipes.ALL)
-                                            elif num_segs == 1:
-                                                tla.copy(
-                                                    _flat(out.ptr + dst, TOPK),
-                                                    _flat(tla.recast_ptr(ids + base, dtype=tla.Int32), TOPK),
-                                                )
-                                                tla.pipe_barrier(tla.pipes.ALL)
-                                            elif seg == 0:
-                                                tla.copy(
-                                                    _flat(partial_keys.ptr + acc_slot, TOPK), _flat(pool + base, TOPK)
-                                                )
-                                                tla.copy(
-                                                    _flat(partial_ids.ptr + acc_slot, TOPK),
-                                                    _flat(tla.recast_ptr(ids + base, dtype=tla.Int32), TOPK),
-                                                )
-                                                tla.pipe_barrier(tla.pipes.ALL)
-                                            elif local_vis_d > pair_begin * 256:
-                                                tla.copy(
-                                                    _flat(pool + base + TOPK, TOPK),
-                                                    _flat(partial_keys.ptr + acc_slot, TOPK),
-                                                )
-                                                tla.copy(
-                                                    _flat(w_merge_i, TOPK),
-                                                    _flat(tla.recast_ptr(ids + base, dtype=tla.Int32), TOPK),
-                                                )
-                                                tla.copy(
-                                                    _flat(w_merge_i + TOPK, TOPK),
-                                                    _flat(partial_ids.ptr + acc_slot, TOPK),
-                                                )
-                                                tla.pipe_barrier(tla.pipes.ALL)
-                                                with tla.vec.func(mode="simd"):
-                                                    catlass_radix_drain_u16(
-                                                        pool + base,
-                                                        w_merge_i,
-                                                        pos,
-                                                        w_seg_kk,
-                                                        tla.recast_ptr(ids + base, dtype=tla.Int32),
-                                                        tla.Int32(4096),
-                                                        tla.Int32(12),
-                                                    )
-                                                    catlass_update_piv_from_pos(
-                                                        pos,
-                                                        piv + (r_out * 128).to(tla.Int64),
-                                                        tla.recast_ptr(pos + 6272, dtype=tla.UInt16),
-                                                    )
-                                                tla.pipe_barrier(tla.pipes.ALL)
-                                                if seg == num_segs - 1:
-                                                    tla.copy(
-                                                        _flat(out.ptr + dst, TOPK),
-                                                        _flat(tla.recast_ptr(ids + base, dtype=tla.Int32), TOPK),
-                                                    )
-                                                else:
-                                                    tla.copy(
-                                                        _flat(partial_keys.ptr + acc_slot, TOPK),
-                                                        _flat(w_seg_kk, TOPK),
-                                                    )
-                                                    tla.copy(
-                                                        _flat(partial_ids.ptr + acc_slot, TOPK),
-                                                        _flat(tla.recast_ptr(ids + base, dtype=tla.Int32), TOPK),
-                                                    )
-                                                tla.pipe_barrier(tla.pipes.ALL)
-                                            elif seg == num_segs - 1:
-                                                tla.copy(
-                                                    _flat(tla.recast_ptr(ids + base, dtype=tla.Int32), TOPK),
-                                                    _flat(partial_ids.ptr + acc_slot, TOPK),
-                                                )
-                                                tla.pipe_barrier(tla.pipes.ALL)
-                                                tla.copy(
-                                                    _flat(out.ptr + dst, TOPK),
-                                                    _flat(tla.recast_ptr(ids + base, dtype=tla.Int32), TOPK),
-                                                )
-                                                tla.pipe_barrier(tla.pipes.ALL)
-                                    elif num_segs > 1 and seg > 0:
-                                        w_merge_i = tla.recast_ptr(batch_k_pool, dtype=tla.Int32)
-                                        w_seg_kk = tla.recast_ptr(pos + 4224, dtype=tla.UInt16)
-                                        for r_out in tla.range(own_rows_d):
-                                            row_id = group_query + own_off_d + r_out
-                                            local_vis_d = vis0 + (own_off_d + r_out) * step
-                                            slot_out = slot_base + (own_off_d + r_out) * slot_lanes + slot_shard
-                                            dest = slot_out.to(tla.Int64) * tla.Int64(TOPK)
-                                            dst = row_id.to(tla.Int64) * tla.Int64(TOPK)
-                                            base = (r_out * ROW_BUF).to(tla.Int64)
-                                            if local_vis_d > pair_begin * 256:
-                                                tla.copy(
-                                                    _flat(pool + base + TOPK, TOPK),
-                                                    _flat(partial_keys.ptr + dest, TOPK),
-                                                )
-                                                tla.copy(
-                                                    _flat(w_merge_i, TOPK),
-                                                    _flat(tla.recast_ptr(ids + base, dtype=tla.Int32), TOPK),
-                                                )
-                                                tla.copy(
-                                                    _flat(w_merge_i + TOPK, TOPK),
-                                                    _flat(partial_ids.ptr + dest, TOPK),
-                                                )
-                                                tla.pipe_barrier(tla.pipes.ALL)
-                                                with tla.vec.func(mode="simd"):
-                                                    catlass_radix_drain_u16(
-                                                        pool + base,
-                                                        w_merge_i,
-                                                        pos,
-                                                        w_seg_kk,
-                                                        tla.recast_ptr(ids + base, dtype=tla.Int32),
-                                                        tla.Int32(4096),
-                                                        tla.Int32(12),
-                                                    )
-                                                    catlass_update_piv_from_pos(
-                                                        pos,
-                                                        piv + (r_out * 128).to(tla.Int64),
-                                                        tla.recast_ptr(pos + 6272, dtype=tla.UInt16),
-                                                    )
-                                                tla.pipe_barrier(tla.pipes.ALL)
-                                                if slot_lanes == 1 and seg == num_segs - 1:
-                                                    tla.copy(
-                                                        _flat(out.ptr + dst, TOPK),
-                                                        _flat(tla.recast_ptr(ids + base, dtype=tla.Int32), TOPK),
-                                                    )
-                                                else:
-                                                    tla.copy(
-                                                        _flat(partial_keys.ptr + dest, TOPK), _flat(w_seg_kk, TOPK)
-                                                    )
-                                                    tla.copy(
-                                                        _flat(partial_ids.ptr + dest, TOPK),
-                                                        _flat(tla.recast_ptr(ids + base, dtype=tla.Int32), TOPK),
-                                                    )
-                                                tla.pipe_barrier(tla.pipes.ALL)
-                                            elif slot_lanes == 1 and seg == num_segs - 1 and local_vis_d > TOPK:
-                                                tla.copy(_flat(ki, TOPK), _flat(partial_ids.ptr + dest, TOPK))
-                                                tla.pipe_barrier(tla.pipes.ALL)
-                                                tla.copy(_flat(out.ptr + dst, TOPK), _flat(ki, TOPK))
-                                                tla.pipe_barrier(tla.pipes.ALL)
-                                    else:
-                                        for r_out in tla.range(own_rows_d):
-                                            row_id = group_query + own_off_d + r_out
-                                            local_vis_d = vis0 + (own_off_d + r_out) * step
-                                            base = (r_out * ROW_BUF).to(tla.Int64)
-                                            if slot_lanes == 1 and num_segs == 1:
-                                                if local_vis_d > TOPK:
-                                                    dst = row_id.to(tla.Int64) * tla.Int64(TOPK)
-                                                    tla.copy(
-                                                        _flat(out.ptr + dst, TOPK),
-                                                        _flat(tla.recast_ptr(ids + base, dtype=tla.Int32), TOPK),
-                                                    )
-                                            else:
-                                                slot_out = slot_base + (own_off_d + r_out) * slot_lanes + slot_shard
-                                                dest = slot_out.to(tla.Int64) * tla.Int64(TOPK)
-                                                tla.copy(_flat(partial_keys.ptr + dest, TOPK), _flat(pool + base, TOPK))
-                                                tla.copy(
-                                                    _flat(partial_ids.ptr + dest, TOPK),
-                                                    _flat(tla.recast_ptr(ids + base, dtype=tla.Int32), TOPK),
-                                                )
+                                    if tla.const_expr(USE_I32_UB):
+                                        with tla.vec.func(mode="simd"):
+                                            catlass_finalize_rows_i32_b17(
+                                                pool, ids_i32, piv, pos, state, tla.Int32(0), own_rows_d
+                                            )
                                         tla.pipe_barrier(tla.pipes.ALL)
+                                        if linear_mode == 0:
+                                            for r_out in tla.range(own_rows_d):
+                                                row_id = group_query + own_off_d + r_out
+                                                local_vis_d = vis0 + (own_off_d + r_out) * step
+                                                base = (r_out * ROW_BUF).to(tla.Int64)
+                                                dst = row_id.to(tla.Int64) * tla.Int64(TOPK)
+                                                if local_vis_d <= TOPK:
+                                                    with tla.vec.func(mode="simd"):
+                                                        catlass_fused_short_row(
+                                                            short_ki, _smax(local_vis_d, tla.Int32(0))
+                                                        )
+                                                    tla.pipe_barrier(tla.pipes.ALL)
+                                                    tla.copy(_flat(out.ptr + dst, TOPK), _flat(short_ki, TOPK))
+                                                    tla.pipe_barrier(tla.pipes.ALL)
+                                                else:
+                                                    tla.copy(_flat(out.ptr + dst, TOPK), _flat(ids_i32 + base, TOPK))
+                                            tla.pipe_barrier(tla.pipes.ALL)
+                                        else:
+                                            for r_out in tla.range(own_rows_d):
+                                                row_id = group_query + own_off_d + r_out
+                                                local_vis_d = vis0 + (own_off_d + r_out) * step
+                                                base = (r_out * ROW_BUF).to(tla.Int64)
+                                                if slot_lanes == 1:
+                                                    if local_vis_d > TOPK:
+                                                        dst = row_id.to(tla.Int64) * tla.Int64(TOPK)
+                                                        tla.copy(
+                                                            _flat(out.ptr + dst, TOPK), _flat(ids_i32 + base, TOPK)
+                                                        )
+                                                else:
+                                                    slot_out = slot_base + (own_off_d + r_out) * slot_lanes + slot_shard
+                                                    dest = slot_out.to(tla.Int64) * tla.Int64(TOPK)
+                                                    tla.copy(
+                                                        _flat(partial_keys.ptr + dest, TOPK), _flat(pool + base, TOPK)
+                                                    )
+                                                    tla.copy(
+                                                        _flat(partial_ids.ptr + dest, TOPK), _flat(ids_i32 + base, TOPK)
+                                                    )
+                                            tla.pipe_barrier(tla.pipes.ALL)
+                                    else:
+                                        if linear_mode == 0 and num_segs == 1:
+                                            # Row-pipelined finalize + async MTE3 out store (overlaps row r MTE3 with row r+1 finalize).
+                                            ep_vm30 = tla.flag("f_ep_vm30", tla.pipes.VECTOR, tla.pipes.MTE3, id=1)
+                                            ep_vm31 = tla.flag("f_ep_vm31", tla.pipes.VECTOR, tla.pipes.MTE3, id=2)
+                                            ep_m3v0 = tla.flag("f_ep_m3v0", tla.pipes.MTE3, tla.pipes.VECTOR, id=1)
+                                            ep_m3v1 = tla.flag("f_ep_m3v1", tla.pipes.MTE3, tla.pipes.VECTOR, id=2)
+                                            ep_b0 = tla.Int32(0)
+                                            ep_b1 = tla.Int32(0)
+                                            for r_ep in tla.range(own_rows_d):
+                                                row_id_ep = group_query + own_off_d + r_ep
+                                                local_vis_ep = vis0 + (own_off_d + r_ep) * step
+                                                base_ep = (r_ep * ROW_BUF).to(tla.Int64)
+                                                dst_ep = row_id_ep.to(tla.Int64) * tla.Int64(TOPK)
+                                                if local_vis_ep <= TOPK:
+                                                    with tla.vec.func(mode="simd"):
+                                                        catlass_fused_short_row(
+                                                            short_ki, _smax(local_vis_ep, tla.Int32(0))
+                                                        )
+                                                    tla.pipe_barrier(tla.pipes.ALL)
+                                                    tla.copy(_flat(out.ptr + dst_ep, TOPK), _flat(short_ki, TOPK))
+                                                    tla.pipe_barrier(tla.pipes.ALL)
+                                                else:
+                                                    if r_ep % 2 == 0:
+                                                        if ep_b0 != 0:
+                                                            tla.wait_flag(ep_m3v0)
+                                                            ep_b0 = tla.Int32(0)
+                                                    else:
+                                                        if ep_b1 != 0:
+                                                            tla.wait_flag(ep_m3v1)
+                                                            ep_b1 = tla.Int32(0)
+                                                    with tla.vec.func(mode="simd"):
+                                                        catlass_finalize_rows_simd(
+                                                            pool,
+                                                            ids,
+                                                            piv,
+                                                            pos,
+                                                            state,
+                                                            r_ep,
+                                                            r_ep + tla.Int32(1),
+                                                            aiv_d,
+                                                            pair_begin,
+                                                            tla.Int32(0),
+                                                            tla.Int32(WIDTH),
+                                                            vis0 + own_off_d * step,
+                                                            step,
+                                                            tla.Int32(2),
+                                                        )
+                                                    if r_ep % 2 == 0:
+                                                        tla.set_flag(ep_vm30)
+                                                        tla.wait_flag(ep_vm30)
+                                                        tla.copy(
+                                                            _flat(out.ptr + dst_ep, TOPK),
+                                                            _flat(tla.recast_ptr(ids + base_ep, dtype=tla.Int32), TOPK),
+                                                        )
+                                                        tla.set_flag(ep_m3v0)
+                                                        ep_b0 = tla.Int32(1)
+                                                    else:
+                                                        tla.set_flag(ep_vm31)
+                                                        tla.wait_flag(ep_vm31)
+                                                        tla.copy(
+                                                            _flat(out.ptr + dst_ep, TOPK),
+                                                            _flat(tla.recast_ptr(ids + base_ep, dtype=tla.Int32), TOPK),
+                                                        )
+                                                        tla.set_flag(ep_m3v1)
+                                                        ep_b1 = tla.Int32(1)
+                                            if ep_b0 != 0:
+                                                tla.wait_flag(ep_m3v0)
+                                            if ep_b1 != 0:
+                                                tla.wait_flag(ep_m3v1)
+                                            tla.pipe_barrier(tla.pipes.ALL)
+                                        else:
+                                            with tla.vec.func(mode="simd"):
+                                                catlass_finalize_rows_simd(
+                                                    pool,
+                                                    ids,
+                                                    piv,
+                                                    pos,
+                                                    state,
+                                                    tla.Int32(0),
+                                                    own_rows_d,
+                                                    aiv_d,
+                                                    pair_begin,
+                                                    tla.Int32(0),
+                                                    tla.Int32(WIDTH),
+                                                    vis0 + own_off_d * step,
+                                                    step,
+                                                    tla.Int32(2),
+                                                )
+                                            tla.pipe_barrier(tla.pipes.ALL)
+                                            if linear_mode == 0:
+                                                w_merge_i = tla.recast_ptr(batch_k_pool, dtype=tla.Int32)
+                                                w_seg_kk = tla.recast_ptr(pos + 4224, dtype=tla.UInt16)
+                                                for r_out in tla.range(own_rows_d):
+                                                    row_id = group_query + own_off_d + r_out
+                                                    local_vis_d = vis0 + (own_off_d + r_out) * step
+                                                    base = (r_out * ROW_BUF).to(tla.Int64)
+                                                    acc_slot = (WORKERS * 8 + worker * REUSE_Q + own_off_d + r_out).to(
+                                                        tla.Int64
+                                                    ) * tla.Int64(TOPK)
+                                                    dst = row_id.to(tla.Int64) * tla.Int64(TOPK)
+                                                    if local_vis_d <= TOPK:
+                                                        if seg == num_segs - 1:
+                                                            with tla.vec.func(mode="simd"):
+                                                                catlass_fused_short_row(
+                                                                    short_ki, _smax(local_vis_d, tla.Int32(0))
+                                                                )
+                                                            tla.pipe_barrier(tla.pipes.ALL)
+                                                            tla.copy(_flat(out.ptr + dst, TOPK), _flat(short_ki, TOPK))
+                                                            tla.pipe_barrier(tla.pipes.ALL)
+                                                    elif seg == 0:
+                                                        tla.copy(
+                                                            _flat(partial_keys.ptr + acc_slot, TOPK),
+                                                            _flat(pool + base, TOPK),
+                                                        )
+                                                        tla.copy(
+                                                            _flat(partial_ids.ptr + acc_slot, TOPK),
+                                                            _flat(tla.recast_ptr(ids + base, dtype=tla.Int32), TOPK),
+                                                        )
+                                                        tla.pipe_barrier(tla.pipes.ALL)
+                                                    elif local_vis_d > pair_begin * 256:
+                                                        tla.copy(
+                                                            _flat(pool + base + TOPK, TOPK),
+                                                            _flat(partial_keys.ptr + acc_slot, TOPK),
+                                                        )
+                                                        tla.copy(
+                                                            _flat(w_merge_i, TOPK),
+                                                            _flat(tla.recast_ptr(ids + base, dtype=tla.Int32), TOPK),
+                                                        )
+                                                        tla.copy(
+                                                            _flat(w_merge_i + TOPK, TOPK),
+                                                            _flat(partial_ids.ptr + acc_slot, TOPK),
+                                                        )
+                                                        tla.pipe_barrier(tla.pipes.ALL)
+                                                        with tla.vec.func(mode="simd"):
+                                                            catlass_radix_drain_u16(
+                                                                pool + base,
+                                                                w_merge_i,
+                                                                pos,
+                                                                w_seg_kk,
+                                                                tla.recast_ptr(ids + base, dtype=tla.Int32),
+                                                                tla.Int32(4096),
+                                                                tla.Int32(12),
+                                                            )
+                                                            catlass_update_piv_from_pos(
+                                                                pos,
+                                                                piv + (r_out * 128).to(tla.Int64),
+                                                                tla.recast_ptr(pos + 6272, dtype=tla.UInt16),
+                                                            )
+                                                        tla.pipe_barrier(tla.pipes.ALL)
+                                                        if seg == num_segs - 1:
+                                                            tla.copy(
+                                                                _flat(out.ptr + dst, TOPK),
+                                                                _flat(
+                                                                    tla.recast_ptr(ids + base, dtype=tla.Int32), TOPK
+                                                                ),
+                                                            )
+                                                        else:
+                                                            tla.copy(
+                                                                _flat(partial_keys.ptr + acc_slot, TOPK),
+                                                                _flat(w_seg_kk, TOPK),
+                                                            )
+                                                            tla.copy(
+                                                                _flat(partial_ids.ptr + acc_slot, TOPK),
+                                                                _flat(
+                                                                    tla.recast_ptr(ids + base, dtype=tla.Int32), TOPK
+                                                                ),
+                                                            )
+                                                        tla.pipe_barrier(tla.pipes.ALL)
+                                                    elif seg == num_segs - 1:
+                                                        tla.copy(
+                                                            _flat(tla.recast_ptr(ids + base, dtype=tla.Int32), TOPK),
+                                                            _flat(partial_ids.ptr + acc_slot, TOPK),
+                                                        )
+                                                        tla.pipe_barrier(tla.pipes.ALL)
+                                                        tla.copy(
+                                                            _flat(out.ptr + dst, TOPK),
+                                                            _flat(tla.recast_ptr(ids + base, dtype=tla.Int32), TOPK),
+                                                        )
+                                                        tla.pipe_barrier(tla.pipes.ALL)
+                                            elif num_segs > 1 and seg > 0:
+                                                w_merge_i = tla.recast_ptr(batch_k_pool, dtype=tla.Int32)
+                                                w_seg_kk = tla.recast_ptr(pos + 4224, dtype=tla.UInt16)
+                                                for r_out in tla.range(own_rows_d):
+                                                    row_id = group_query + own_off_d + r_out
+                                                    local_vis_d = vis0 + (own_off_d + r_out) * step
+                                                    slot_out = slot_base + (own_off_d + r_out) * slot_lanes + slot_shard
+                                                    dest = slot_out.to(tla.Int64) * tla.Int64(TOPK)
+                                                    dst = row_id.to(tla.Int64) * tla.Int64(TOPK)
+                                                    base = (r_out * ROW_BUF).to(tla.Int64)
+                                                    if local_vis_d > pair_begin * 256:
+                                                        tla.copy(
+                                                            _flat(pool + base + TOPK, TOPK),
+                                                            _flat(partial_keys.ptr + dest, TOPK),
+                                                        )
+                                                        tla.copy(
+                                                            _flat(w_merge_i, TOPK),
+                                                            _flat(tla.recast_ptr(ids + base, dtype=tla.Int32), TOPK),
+                                                        )
+                                                        tla.copy(
+                                                            _flat(w_merge_i + TOPK, TOPK),
+                                                            _flat(partial_ids.ptr + dest, TOPK),
+                                                        )
+                                                        tla.pipe_barrier(tla.pipes.ALL)
+                                                        with tla.vec.func(mode="simd"):
+                                                            catlass_radix_drain_u16(
+                                                                pool + base,
+                                                                w_merge_i,
+                                                                pos,
+                                                                w_seg_kk,
+                                                                tla.recast_ptr(ids + base, dtype=tla.Int32),
+                                                                tla.Int32(4096),
+                                                                tla.Int32(12),
+                                                            )
+                                                            catlass_update_piv_from_pos(
+                                                                pos,
+                                                                piv + (r_out * 128).to(tla.Int64),
+                                                                tla.recast_ptr(pos + 6272, dtype=tla.UInt16),
+                                                            )
+                                                        tla.pipe_barrier(tla.pipes.ALL)
+                                                        if slot_lanes == 1 and seg == num_segs - 1:
+                                                            tla.copy(
+                                                                _flat(out.ptr + dst, TOPK),
+                                                                _flat(
+                                                                    tla.recast_ptr(ids + base, dtype=tla.Int32), TOPK
+                                                                ),
+                                                            )
+                                                        else:
+                                                            tla.copy(
+                                                                _flat(partial_keys.ptr + dest, TOPK),
+                                                                _flat(w_seg_kk, TOPK),
+                                                            )
+                                                            tla.copy(
+                                                                _flat(partial_ids.ptr + dest, TOPK),
+                                                                _flat(
+                                                                    tla.recast_ptr(ids + base, dtype=tla.Int32), TOPK
+                                                                ),
+                                                            )
+                                                        tla.pipe_barrier(tla.pipes.ALL)
+                                                    elif slot_lanes == 1 and seg == num_segs - 1 and local_vis_d > TOPK:
+                                                        tla.copy(
+                                                            _flat(short_ki, TOPK), _flat(partial_ids.ptr + dest, TOPK)
+                                                        )
+                                                        tla.pipe_barrier(tla.pipes.ALL)
+                                                        tla.copy(_flat(out.ptr + dst, TOPK), _flat(short_ki, TOPK))
+                                                        tla.pipe_barrier(tla.pipes.ALL)
+                                            else:
+                                                for r_out in tla.range(own_rows_d):
+                                                    row_id = group_query + own_off_d + r_out
+                                                    local_vis_d = vis0 + (own_off_d + r_out) * step
+                                                    base = (r_out * ROW_BUF).to(tla.Int64)
+                                                    if slot_lanes == 1 and num_segs == 1:
+                                                        if local_vis_d > TOPK:
+                                                            dst = row_id.to(tla.Int64) * tla.Int64(TOPK)
+                                                            tla.copy(
+                                                                _flat(out.ptr + dst, TOPK),
+                                                                _flat(
+                                                                    tla.recast_ptr(ids + base, dtype=tla.Int32), TOPK
+                                                                ),
+                                                            )
+                                                    else:
+                                                        slot_out = (
+                                                            slot_base + (own_off_d + r_out) * slot_lanes + slot_shard
+                                                        )
+                                                        dest = slot_out.to(tla.Int64) * tla.Int64(TOPK)
+                                                        tla.copy(
+                                                            _flat(partial_keys.ptr + dest, TOPK),
+                                                            _flat(pool + base, TOPK),
+                                                        )
+                                                        tla.copy(
+                                                            _flat(partial_ids.ptr + dest, TOPK),
+                                                            _flat(tla.recast_ptr(ids + base, dtype=tla.Int32), TOPK),
+                                                        )
+                                                tla.pipe_barrier(tla.pipes.ALL)
                             elif linear_mode == 0 and group_visible <= TOPK and seg == num_segs - 1:
                                 aiv_s = tla.arch.sub_block_idx()
                                 own_off_s = tla.Int32(0) if aiv_s == 0 else tla.Int32(WIDTH)
@@ -2585,9 +3312,9 @@ def qli_v4_fused_mxfp8(
                                     local_vis_s = _smax(vis0 + (own_off_s + r_s) * step, tla.Int32(0))
                                     dst_s = (group_query + own_off_s + r_s).to(tla.Int64) * tla.Int64(TOPK)
                                     with tla.vec.func(mode="simd"):
-                                        catlass_fused_short_row(ki, local_vis_s)
+                                        catlass_fused_short_row(short_ki, local_vis_s)
                                     tla.pipe_barrier(tla.pipes.ALL)
-                                    tla.copy(_flat(out.ptr + dst_s, TOPK), _flat(ki, TOPK))
+                                    tla.copy(_flat(out.ptr + dst_s, TOPK), _flat(short_ki, TOPK))
                                     tla.pipe_barrier(tla.pipes.ALL)
                     else:
                         if linear_mode == 0:
@@ -2851,10 +3578,11 @@ def qli_v4_fused_mxfp8(
                         tla.cross_core_set_flag(sf_free, tla.pipes.MTE1, aiv_id=0)
                         tla.cross_core_set_flag(sf_free, tla.pipes.MTE1, aiv_id=1)
                     with tla.vector():
-                        if tla.arch.sub_block_idx() == 0:
-                            tla.cross_core_wait_flag(sf_free, tla.pipes.MTE3, aiv_id=0)
-                        else:
-                            tla.cross_core_wait_flag(sf_free, tla.pipes.MTE3, aiv_id=1)
+                        if sf_primed == 0:
+                            if tla.arch.sub_block_idx() == 0:
+                                tla.cross_core_wait_flag(sf_free, tla.pipes.MTE3, aiv_id=0)
+                            else:
+                                tla.cross_core_wait_flag(sf_free, tla.pipes.MTE3, aiv_id=1)
             prev = end
             offset = (offset + groups) % WORKERS
 
@@ -2868,81 +3596,105 @@ def qli_v4_fused_mxfp8(
         if linear_mode != 0:
             with tla.vector():
                 gid = tla.arch.block_idx() * 2 + tla.arch.sub_block_idx()
-                # Supports up to 9 chunks (18432 elems = 72 AIV lanes on 36C) in UB.
-                if tla.const_expr(MAX_W == 4):
+                # MAX_W>=3 fits up to L1_FAN=10 lanes (20480 elems) in a single UB pass:
+                # pool[0..20480) = keys, pool[20480..41088) = mp, raw_pool[6144..47104) = mi.
+                if tla.const_expr(MAX_W >= 2):
                     mi = tla.recast_ptr(raw_pool + 6144, dtype=tla.Int32)
-                    mp = tla.recast_ptr(raw_pool + 43008, dtype=tla.Int16)
-                elif tla.const_expr(MAX_W == 3):
-                    mi = tla.recast_ptr(raw_pool + 6144, dtype=tla.Int32)
-                    mp = tla.recast_ptr(pool + 18432, dtype=tla.Int16)
+                    mp = tla.recast_ptr(pool + 20480, dtype=tla.Int16)
                 else:
                     mi = tla.recast_ptr(pool + 18432, dtype=tla.Int32)
                     mp = tla.recast_ptr(raw_pool + 8192, dtype=tla.Int16)
+                l2_m2v = tla.flag("f_l2_m2v", tla.pipes.MTE2, tla.pipes.VECTOR, id=0)
+                l2_v2m2 = tla.flag("f_l2_v2m2", tla.pipes.VECTOR, tla.pipes.MTE2, id=0)
+                l2_vm3 = tla.flag("f_l2_vm3", tla.pipes.VECTOR, tla.pipes.MTE3, id=0)
+                l2_m3v = tla.flag("f_l2_m3v", tla.pipes.MTE3, tla.pipes.VECTOR, id=0)
                 tla.sync_all_aiv()
-                # Level-1 merge for any group touched by > 8 AIV lanes (e.g. small B)
-                l1_g_cur = tla.Int64(0)
-                l1_s_cur = tla.Int32(0)
-                l1_m_cur = slot_cursor
-                need_l1_sync = tla.Int32(0)
-                l1_task_base = tla.Int32(0)
-                l1_prev = tla.Int32(0)
-                for l1_b in tla.range(B):
-                    l1_end = qend[l1_b]
-                    l1_kv = _smin(_smax(klen[l1_b], tla.Int32(0)), CAP)
-                    l1_rows = l1_end - l1_prev
-                    if l1_rows > 0:
-                        l1_groups = (l1_rows + REUSE_Q - 1) // REUSE_Q
-                        for l1_g in tla.range(l1_groups):
-                            l1_gq = l1_prev + l1_g * REUSE_Q
-                            l1_gr = _smin(tla.Int32(REUSE_Q), l1_end - l1_gq)
-                            l1_gvis = l1_kv if FULL_PREFIX else l1_kv - (l1_end - l1_gq - l1_gr)
-                            l1_pages = (_smax(l1_gvis, tla.Int32(0)) + PAGE - 1) // PAGE
-                            l1_pairs = (l1_pages + 1) // 2
-                            if l1_pairs > 0 and l1_gvis > TOPK and total_pairs_lin > zero64:
-                                l1_gb = l1_g_cur
-                                l1_ge = l1_g_cur + l1_pairs.to(tla.Int64)
-                                l1_wf = _owner_worker(l1_gb, per_w_lin, extra_lin, cut_lin)
-                                l1_wl = _owner_worker(l1_ge - tla.Int64(1), per_w_lin, extra_lin, cut_lin) + tla.Int32(
-                                    1
-                                )
-                                l1_gl = (l1_wl - l1_wf) * tla.Int32(LANES_PER_WORKER)
-                                if l1_gl > 8:
-                                    need_l1_sync = tla.Int32(1)
-                                    l1_gfan = (l1_gl + tla.Int32(7)) // tla.Int32(8)
-                                    l1_n = l1_gr * l1_gfan
-                                    l1_off = (gid - l1_task_base % (WORKERS * 2) + WORKERS * 2) % (WORKERS * 2)
-                                    for task in tla.range(l1_off, l1_n, WORKERS * 2):
-                                        l1_row1 = task // l1_gfan
-                                        l1_chunk1 = task % l1_gfan
-                                        l1_lb = l1_chunk1 * tla.Int32(8)
-                                        l1_lc = _smin(tla.Int32(8), l1_gl - l1_lb)
-                                        l1_ec = l1_lc * tla.Int32(TOPK)
-                                        l1_st1 = (l1_s_cur + l1_row1 * l1_gl + l1_lb).to(tla.Int64) * tla.Int64(TOPK)
-                                        tla.copy(_flat(pool, l1_ec), _flat(partial_keys.ptr + l1_st1, l1_ec))
-                                        tla.copy(_flat(mi, l1_ec), _flat(partial_ids.ptr + l1_st1, l1_ec))
-                                        tla.pipe_barrier(tla.pipes.ALL)
-                                        with tla.vec.func(mode="simd"):
-                                            catlass_radix_drain_u16(pool, mi, mp, kk, ki, l1_ec, tla.Int32(2))
-                                        tla.pipe_barrier(tla.pipes.ALL)
-                                        l1_mid = (l1_m_cur + task).to(tla.Int64) * tla.Int64(TOPK)
-                                        tla.copy(_flat(partial_keys.ptr + l1_mid, TOPK), _flat(kk, TOPK))
-                                        tla.copy(_flat(partial_ids.ptr + l1_mid, TOPK), _flat(ki, TOPK))
-                                        tla.pipe_barrier(tla.pipes.ALL)
-                                    l1_m_cur = l1_m_cur + l1_n
-                                    l1_task_base = l1_task_base + l1_n
-                                l1_g_cur = l1_ge
-                                l1_s_cur = l1_s_cur + l1_gr * l1_gl
-                    l1_prev = l1_end
-                if need_l1_sync != 0:
-                    tla.sync_all_aiv()
-                # Level-2 final merge per row -> out
+                tla.set_flag(l2_v2m2)
+                tla.set_flag(l2_m3v)
+                # Level-1 merge only when max_lanes_ub > L1_FAN (completely skipped for medium/large B).
+                if may_need_l1 != 0:
+                    l1_g_cur = tla.Int64(0)
+                    l1_g_idx = tla.Int32(0)
+                    l1_s_cur = tla.Int32(0)
+                    l1_m_cur = slot_cursor
+                    need_l1_sync = tla.Int32(0)
+                    l1_task_base = tla.Int32(0)
+                    l1_prev = tla.Int32(0)
+                    for l1_b in tla.range(B):
+                        l1_end = _smin(_smax(qend[l1_b], l1_prev), T)
+                        l1_kv = _smin(_smax(klen[l1_b], tla.Int32(0)), CAP)
+                        l1_rows = l1_end - l1_prev
+                        if l1_rows > 0:
+                            l1_groups = (l1_rows + REUSE_Q - 1) // REUSE_Q
+                            for l1_g in tla.range(l1_groups):
+                                l1_gq = l1_prev + l1_g * REUSE_Q
+                                l1_gr = _smin(tla.Int32(REUSE_Q), l1_end - l1_gq)
+                                l1_gvis = l1_kv if FULL_PREFIX else l1_kv - (l1_end - l1_gq - l1_gr)
+                                l1_pages = (_smax(l1_gvis, tla.Int32(0)) + PAGE - 1) // PAGE
+                                l1_pairs = (l1_pages + 1) // 2
+                                if l1_pairs > 0 and l1_gvis > TOPK and total_pairs_lin > zero64:
+                                    l1_gl = tla.Int32(0)
+                                    if int_mode != 0:
+                                        l1_cg = int_c_hi if l1_g_idx < int_c_rem else int_c_lo
+                                        l1_gl = l1_cg * tla.Int32(LANES_PER_WORKER)
+                                    else:
+                                        l1_gb = l1_g_cur
+                                        l1_ge = l1_g_cur + l1_pairs.to(tla.Int64)
+                                        l1_wf = _owner_worker(l1_gb, per_w_lin, extra_lin, cut_lin)
+                                        l1_wl = _owner_worker(
+                                            l1_ge - tla.Int64(1), per_w_lin, extra_lin, cut_lin
+                                        ) + tla.Int32(1)
+                                        l1_gl = (l1_wl - l1_wf) * tla.Int32(LANES_PER_WORKER)
+                                        l1_g_cur = l1_ge
+                                    l1_g_idx = l1_g_idx + tla.Int32(1)
+                                    if l1_gl > L1_FAN:
+                                        need_l1_sync = tla.Int32(1)
+                                        l1_chunk_sz = _l1_chunk_size(l1_gl, L1_FAN)
+                                        l1_gfan = (l1_gl + l1_chunk_sz - tla.Int32(1)) // l1_chunk_sz
+                                        l1_n = l1_gr * l1_gfan
+                                        l1_off = (gid - l1_task_base % (WORKERS * 2) + WORKERS * 2) % (WORKERS * 2)
+                                        for task in tla.range(l1_off, l1_n, WORKERS * 2):
+                                            l1_row1 = task // l1_gfan
+                                            l1_chunk1 = task % l1_gfan
+                                            l1_lb = l1_chunk1 * l1_chunk_sz
+                                            l1_lc = _smin(l1_chunk_sz, l1_gl - l1_lb)
+                                            l1_ec = l1_lc * tla.Int32(TOPK)
+                                            l1_st1 = (l1_s_cur + l1_row1 * l1_gl + l1_lb).to(tla.Int64) * tla.Int64(
+                                                TOPK
+                                            )
+                                            tla.wait_flag(l2_v2m2)
+                                            tla.copy(_flat(pool, l1_ec), _flat(partial_keys.ptr + l1_st1, l1_ec))
+                                            tla.copy(_flat(mi, l1_ec), _flat(partial_ids.ptr + l1_st1, l1_ec))
+                                            tla.set_flag(l2_m2v)
+                                            tla.wait_flag(l2_m2v)
+                                            tla.wait_flag(l2_m3v)
+                                            with tla.vec.func(mode="simd"):
+                                                catlass_radix_drain_u16(pool, mi, mp, kk, ki, l1_ec, tla.Int32(2))
+                                            tla.set_flag(l2_v2m2)
+                                            tla.set_flag(l2_vm3)
+                                            tla.wait_flag(l2_vm3)
+                                            l1_mid = (l1_m_cur + task).to(tla.Int64) * tla.Int64(TOPK)
+                                            tla.copy(_flat(partial_keys.ptr + l1_mid, TOPK), _flat(kk, TOPK))
+                                            tla.copy(_flat(partial_ids.ptr + l1_mid, TOPK), _flat(ki, TOPK))
+                                            tla.set_flag(l2_m3v)
+                                        l1_m_cur = l1_m_cur + l1_n
+                                        l1_task_base = l1_task_base + l1_n
+                                    l1_s_cur = l1_s_cur + l1_gr * l1_gl
+                        l1_prev = l1_end
+                    if need_l1_sync != 0:
+                        tla.wait_flag(l2_m3v)
+                        tla.pipe_barrier(tla.pipes.ALL)
+                        tla.sync_all_aiv()
+                        tla.set_flag(l2_m3v)
+                # Level-2 final merge per row -> out (MTE3 overlapped with next row's MTE2)
                 l2_g_cur = tla.Int64(0)
+                l2_g_idx = tla.Int32(0)
                 l2_s_cur = tla.Int32(0)
                 l2_m_cur = slot_cursor
                 l2_prev = tla.Int32(0)
                 l2_task_idx = tla.Int32(0)
                 for l2_b in tla.range(B):
-                    l2_end = qend[l2_b]
+                    l2_end = _smin(_smax(qend[l2_b], l2_prev), T)
                     l2_kv = _smin(_smax(klen[l2_b], tla.Int32(0)), CAP)
                     l2_rows = l2_end - l2_prev
                     if l2_rows > 0:
@@ -2956,15 +3708,21 @@ def qli_v4_fused_mxfp8(
                             l2_gl = tla.Int32(0)
                             l2_gfan = tla.Int32(0)
                             if l2_pairs > 0 and l2_gvis > TOPK and total_pairs_lin > zero64:
-                                l2_gb = l2_g_cur
-                                l2_ge = l2_g_cur + l2_pairs.to(tla.Int64)
-                                l2_wf = _owner_worker(l2_gb, per_w_lin, extra_lin, cut_lin)
-                                l2_wl = _owner_worker(l2_ge - tla.Int64(1), per_w_lin, extra_lin, cut_lin) + tla.Int32(
-                                    1
-                                )
-                                l2_gl = (l2_wl - l2_wf) * tla.Int32(LANES_PER_WORKER)
-                                if l2_gl > 8:
-                                    l2_gfan = (l2_gl + tla.Int32(7)) // tla.Int32(8)
+                                if int_mode != 0:
+                                    l2_cg = int_c_hi if l2_g_idx < int_c_rem else int_c_lo
+                                    l2_gl = l2_cg * tla.Int32(LANES_PER_WORKER)
+                                else:
+                                    l2_gb = l2_g_cur
+                                    l2_ge = l2_g_cur + l2_pairs.to(tla.Int64)
+                                    l2_wf = _owner_worker(l2_gb, per_w_lin, extra_lin, cut_lin)
+                                    l2_wl = _owner_worker(
+                                        l2_ge - tla.Int64(1), per_w_lin, extra_lin, cut_lin
+                                    ) + tla.Int32(1)
+                                    l2_gl = (l2_wl - l2_wf) * tla.Int32(LANES_PER_WORKER)
+                                l2_g_idx = l2_g_idx + tla.Int32(1)
+                                if l2_gl > L1_FAN:
+                                    l2_chunk_sz = _l1_chunk_size(l2_gl, L1_FAN)
+                                    l2_gfan = (l2_gl + l2_chunk_sz - tla.Int32(1)) // l2_chunk_sz
                             for r_loc in tla.range(l2_gr):
                                 row = l2_gq + r_loc
                                 visible = l2_kv if FULL_PREFIX else l2_kv - (l2_end - 1 - row)
@@ -2972,33 +3730,37 @@ def qli_v4_fused_mxfp8(
                                 if not (l2_gl == 1 and visible > TOPK):
                                     if l2_task_idx % (WORKERS * 2) == gid:
                                         if visible <= TOPK:
+                                            tla.wait_flag(l2_m3v)
                                             with tla.vec.func(mode="simd"):
                                                 catlass_fused_short_row(ki, visible)
-                                        elif l2_gl > 8:
-                                            begin = (l2_m_cur + r_loc * l2_gfan).to(tla.Int64) * tla.Int64(TOPK)
-                                            length = l2_gfan * tla.Int32(TOPK)
-                                            tla.copy(_flat(pool, length), _flat(partial_keys.ptr + begin, length))
-                                            tla.copy(_flat(mi, length), _flat(partial_ids.ptr + begin, length))
-                                            tla.pipe_barrier(tla.pipes.ALL)
-                                            with tla.vec.func(mode="simd"):
-                                                catlass_radix_drain_u16(pool, mi, mp, kk, ki, length, tla.Int32(1))
                                         else:
                                             begin = (l2_s_cur + r_loc * l2_gl).to(tla.Int64) * tla.Int64(TOPK)
                                             length = l2_gl * tla.Int32(TOPK)
+                                            if l2_gl > L1_FAN:
+                                                begin = (l2_m_cur + r_loc * l2_gfan).to(tla.Int64) * tla.Int64(TOPK)
+                                                length = l2_gfan * tla.Int32(TOPK)
+                                            tla.wait_flag(l2_v2m2)
                                             tla.copy(_flat(pool, length), _flat(partial_keys.ptr + begin, length))
                                             tla.copy(_flat(mi, length), _flat(partial_ids.ptr + begin, length))
-                                            tla.pipe_barrier(tla.pipes.ALL)
+                                            tla.set_flag(l2_m2v)
+                                            tla.wait_flag(l2_m2v)
+                                            tla.wait_flag(l2_m3v)
                                             with tla.vec.func(mode="simd"):
                                                 catlass_radix_drain_u16(pool, mi, mp, kk, ki, length, tla.Int32(1))
-                                        tla.pipe_barrier(tla.pipes.ALL)
+                                            tla.set_flag(l2_v2m2)
+                                        tla.set_flag(l2_vm3)
+                                        tla.wait_flag(l2_vm3)
                                         tla.copy(
                                             _flat(out.ptr + row.to(tla.Int64) * tla.Int64(TOPK), TOPK), _flat(ki, TOPK)
                                         )
-                                        tla.pipe_barrier(tla.pipes.ALL)
+                                        tla.set_flag(l2_m3v)
                                     l2_task_idx = l2_task_idx + tla.Int32(1)
                             if l2_gl > 0:
                                 l2_g_cur = l2_g_cur + l2_pairs.to(tla.Int64)
                                 l2_s_cur = l2_s_cur + l2_gr * l2_gl
-                                if l2_gl > 8:
+                                if l2_gl > L1_FAN:
                                     l2_m_cur = l2_m_cur + l2_gr * l2_gfan
                     l2_prev = l2_end
+                tla.wait_flag(l2_v2m2)
+                tla.wait_flag(l2_m3v)
+                tla.pipe_barrier(tla.pipes.ALL)

@@ -1548,7 +1548,7 @@ def _stream_topk(
     EXPECTED: tla.Constexpr[int],
     SAMPLE: tla.Constexpr[int] = 4096,
 ):
-    assert TOPK < LIMIT < 32768 and 0 < TILE <= 65536
+    assert TOPK < LIMIT < 32768 and 2 * LIMIT <= TILE <= 65536
     FALLBACK_TILE = min(TILE, LIMIT - TOPK)
     CAND_N = max(TILE // 8, FALLBACK_TILE)
     assert TILE % 256 == 0 and LIMIT % 256 == 0
@@ -1565,6 +1565,11 @@ def _stream_topk(
     # Fixed 8 * 32 = 256 Int32 (1 KB) covers splits up to 8 and tail_wave_split2.
     lens = _flat(tla.allocate(256, tla.Int32, tla.AddressSpace.ub, 256), 256)
     count_ub = _flat(tla.allocate(8, tla.Int32, tla.AddressSpace.ub, 256), 8)
+    WRITE_DIRECT_KEYS = scores is not None
+    PING_PONG_OUT = scores is None
+    dir_in0 = _flat(ingress.ptr, LIMIT)
+    dir_in1 = _flat(ingress.ptr + LIMIT, LIMIT)
+    out_ids1 = _flat(members.ptr, TOPK)
     with tla.vector():
         is_split = splits > tla.Int32(1)
         has_p0_b = has_p0 != tla.Int32(0)
@@ -1573,10 +1578,22 @@ def _stream_topk(
         partial_threshold = tla.Int32(32768) if is_split else tla.Int32(TOPK)
         p0_real = tla.Int32(0)
         prefetched = tla.Int32(0)
+        dir_pf = tla.Int32(0)
+        dir_pf_slot = tla.Int32(0)
+        dir_in0_busy = tla.Int32(0)
+        dir_in1_busy = tla.Int32(0)
+        out1_busy = tla.Int32(0)
+        next_out_slot = tla.Int32(0)
         m3v = tla.flag("out_m3v", tla.pipes.MTE3, tla.pipes.VECTOR, id=0)
         vm3 = tla.flag("out_vm3", tla.pipes.VECTOR, tla.pipes.MTE3, id=0)
+        m3v1 = tla.flag("out_m3v1", tla.pipes.MTE3, tla.pipes.VECTOR, id=1)
+        vm31 = tla.flag("out_vm31", tla.pipes.VECTOR, tla.pipes.MTE3, id=1)
         m2v_s = tla.flag("s_m2v_s", tla.pipes.MTE2, tla.pipes.VECTOR, id=2)
         m2v0 = tla.flag("s_m2v0", tla.pipes.MTE2, tla.pipes.VECTOR, id=0)
+        d_m2v0 = tla.flag("d_m2v0", tla.pipes.MTE2, tla.pipes.VECTOR, id=3)
+        d_m2v1 = tla.flag("d_m2v1", tla.pipes.MTE2, tla.pipes.VECTOR, id=4)
+        d_v2m0 = tla.flag("d_v2m0", tla.pipes.VECTOR, tla.pipes.MTE2, id=2)
+        d_v2m1 = tla.flag("d_v2m1", tla.pipes.VECTOR, tla.pipes.MTE2, id=3)
         if not is_split:
             tla.set_flag(m3v)
         loop_end = tla.arch.block_num() if use_tail_b else T * splits
@@ -1584,11 +1601,36 @@ def _stream_topk(
             row = task % T if has_p0_b else task // splits
             part = task // T if has_p0_b else task % splits
             slot_id = row * splits + part
+            out_slot = tla.Int32(0)
             visible = _row_visible(qend, klen, row, B, CAP, global_end, period, rank_offset, interleave)
             if visible <= partial_threshold:
                 if not is_split:
-                    tla.wait_flag(m3v)
-                    _short_row_simd(kept_ids, visible)
+                    nxt_row_a = row + tla.arch.block_num()
+                    if nxt_row_a < loop_end:
+                        nxt_vis_a = _row_visible(
+                            qend, klen, nxt_row_a, B, CAP, global_end, period, rank_offset, interleave
+                        )
+                        if nxt_vis_a > TOPK and nxt_vis_a <= LIMIT:
+                            if dir_in0_busy != 0:
+                                tla.wait_flag(d_v2m0)
+                                dir_in0_busy = tla.Int32(0)
+                            nxt_dma_a = (nxt_vis_a + 15) // 16 * 16
+                            nxt_base_a = nxt_row_a.to(tla.Int64) * CAP.to(tla.Int64)
+                            tla.copy(_flat(dir_in0.ptr, nxt_dma_a), _flat(keys.ptr + nxt_base_a, nxt_dma_a))
+                            tla.set_flag(d_m2v0)
+                            dir_pf = tla.Int32(1)
+                            dir_pf_slot = tla.Int32(0)
+                    if tla.const_expr(PING_PONG_OUT):
+                        out_slot = next_out_slot
+                        next_out_slot = tla.Int32(1) - next_out_slot
+                    if out_slot == 0:
+                        tla.wait_flag(m3v)
+                        _short_row_simd(kept_ids, visible)
+                    else:
+                        if out1_busy != 0:
+                            tla.wait_flag(m3v1)
+                            out1_busy = tla.Int32(0)
+                        _short_row_simd(out_ids1, visible)
             else:
                 logical = tla.Int32(0)
                 count = visible
@@ -1659,6 +1701,16 @@ def _stream_topk(
                             )
                     else:
                         if count > LIMIT:
+                            if dir_in0_busy != 0:
+                                tla.wait_flag(d_v2m0)
+                                dir_in0_busy = tla.Int32(0)
+                            if dir_in1_busy != 0:
+                                tla.wait_flag(d_v2m1)
+                                dir_in1_busy = tla.Int32(0)
+                            if tla.const_expr(PING_PONG_OUT):
+                                if out1_busy != 0:
+                                    tla.wait_flag(m3v1)
+                                    out1_busy = tla.Int32(0)
                             prefetched = _sampled_pipelined(
                                 keys,
                                 qend,
@@ -1694,25 +1746,92 @@ def _stream_topk(
                                 SAMPLE,
                             )
                         else:
-                            tla.wait_flag(m3v)
-                            tla.pipe_barrier(tla.pipes.ALL)
-                            _stream(
-                                keys,
-                                base,
-                                logical,
-                                count,
-                                ingress,
-                                cand,
-                                values,
-                                members,
-                                pos,
-                                cdf,
-                                pivot,
-                                kept_keys,
-                                kept_ids,
-                                FALLBACK_TILE,
-                                LIMIT,
-                            )
+                            # Double-buffered direct 1-shot _drain fast path (TOPK < count <= LIMIT):
+                            # overlaps row i+1 MTE2 load + row i VECTOR _drain + row i-1 MTE3 out copy.
+                            cur_in = tla.Int32(0)
+                            if dir_pf != 0:
+                                cur_in = dir_pf_slot
+                                dir_pf = tla.Int32(0)
+                            else:
+                                if dir_in0_busy != 0:
+                                    tla.wait_flag(d_v2m0)
+                                    dir_in0_busy = tla.Int32(0)
+                                dma_cur = (count + 15) // 16 * 16
+                                tla.copy(_flat(dir_in0.ptr, dma_cur), _flat(keys.ptr + base, dma_cur))
+                                tla.set_flag(d_m2v0)
+                            nxt_row_d = row + tla.arch.block_num()
+                            if nxt_row_d < loop_end:
+                                nxt_vis_d = _row_visible(
+                                    qend, klen, nxt_row_d, B, CAP, global_end, period, rank_offset, interleave
+                                )
+                                if nxt_vis_d > TOPK and nxt_vis_d <= LIMIT:
+                                    nxt_dma_d = (nxt_vis_d + 15) // 16 * 16
+                                    nxt_base_d = nxt_row_d.to(tla.Int64) * CAP.to(tla.Int64)
+                                    if cur_in == 0:
+                                        if dir_in1_busy != 0:
+                                            tla.wait_flag(d_v2m1)
+                                            dir_in1_busy = tla.Int32(0)
+                                        tla.copy(_flat(dir_in1.ptr, nxt_dma_d), _flat(keys.ptr + nxt_base_d, nxt_dma_d))
+                                        tla.set_flag(d_m2v1)
+                                        dir_pf_slot = tla.Int32(1)
+                                    else:
+                                        if dir_in0_busy != 0:
+                                            tla.wait_flag(d_v2m0)
+                                            dir_in0_busy = tla.Int32(0)
+                                        tla.copy(_flat(dir_in0.ptr, nxt_dma_d), _flat(keys.ptr + nxt_base_d, nxt_dma_d))
+                                        tla.set_flag(d_m2v0)
+                                        dir_pf_slot = tla.Int32(0)
+                                    dir_pf = tla.Int32(1)
+                            if tla.const_expr(PING_PONG_OUT):
+                                out_slot = next_out_slot
+                                next_out_slot = tla.Int32(1) - next_out_slot
+                            if out_slot == 0:
+                                tla.wait_flag(m3v)
+                            else:
+                                if out1_busy != 0:
+                                    tla.wait_flag(m3v1)
+                                    out1_busy = tla.Int32(0)
+                            if cur_in == 0:
+                                tla.wait_flag(d_m2v0)
+                            else:
+                                tla.wait_flag(d_m2v1)
+                            cur_in_buf = _flat(ingress.ptr + (cur_in * tla.Int32(LIMIT)).to(tla.Int64), LIMIT)
+                            if out_slot == 0:
+                                _drain(
+                                    cur_in_buf,
+                                    members,
+                                    pos,
+                                    cdf,
+                                    pivot,
+                                    kept_keys,
+                                    kept_ids,
+                                    count,
+                                    logical,
+                                    False,
+                                    WRITE_DIRECT_KEYS,
+                                    False,
+                                )
+                            else:
+                                _drain(
+                                    cur_in_buf,
+                                    members,
+                                    pos,
+                                    cdf,
+                                    pivot,
+                                    kept_keys,
+                                    out_ids1,
+                                    count,
+                                    logical,
+                                    False,
+                                    WRITE_DIRECT_KEYS,
+                                    False,
+                                )
+                            if cur_in == 0:
+                                tla.set_flag(d_v2m0)
+                                dir_in0_busy = tla.Int32(1)
+                            else:
+                                tla.set_flag(d_v2m1)
+                                dir_in1_busy = tla.Int32(1)
                 else:
                     if is_split:
                         short_dma = (count + 15) // 16 * 16
@@ -1720,14 +1839,28 @@ def _stream_topk(
             if not is_split:
                 if tla.const_expr(scores is not None):
                     _finish_scores(keys, row, CAP, visible, kept_keys)
-                tla.set_flag(vm3)
-                tla.wait_flag(vm3)
-                tla.copy(_flat(out.ptr + row.to(tla.Int64) * tla.Int64(TOPK), TOPK), kept_ids)
-                if tla.const_expr(scores is not None):
-                    tla.copy(_flat(scores.ptr + row.to(tla.Int64) * tla.Int64(TOPK), TOPK), kept_keys)
-                tla.set_flag(m3v)
+                if out_slot == 0:
+                    tla.set_flag(vm3)
+                    tla.wait_flag(vm3)
+                    tla.copy(_flat(out.ptr + row.to(tla.Int64) * tla.Int64(TOPK), TOPK), kept_ids)
+                    if tla.const_expr(scores is not None):
+                        tla.copy(_flat(scores.ptr + row.to(tla.Int64) * tla.Int64(TOPK), TOPK), kept_keys)
+                    tla.set_flag(m3v)
+                else:
+                    tla.set_flag(vm31)
+                    tla.wait_flag(vm31)
+                    tla.copy(_flat(out.ptr + row.to(tla.Int64) * tla.Int64(TOPK), TOPK), out_ids1)
+                    tla.set_flag(m3v1)
+                    out1_busy = tla.Int32(1)
         if not is_split:
             tla.wait_flag(m3v)
+            if dir_in0_busy != 0:
+                tla.wait_flag(d_v2m0)
+            if dir_in1_busy != 0:
+                tla.wait_flag(d_v2m1)
+            if tla.const_expr(PING_PONG_OUT):
+                if out1_busy != 0:
+                    tla.wait_flag(m3v1)
             tla.pipe_barrier(tla.pipes.ALL)
         if is_split:
             tla.sync_all_aiv()

@@ -15,7 +15,7 @@ DIM = 128
 TOPK = 2048
 
 MAX_SPLITN_KEY_BYTES = 198 * 1024 * 1024
-FUSED_KV_THRESHOLD = 524288
+FUSED_KV_THRESHOLD = 131072
 _STREAM_TILE = 65536
 _STREAM_LIMIT = 8192
 _STREAM_EXPECTED = 3200
@@ -85,8 +85,11 @@ def _fused_ways(batches: int, rows: int, reuse_q: int, capacity: int, cube_cores
     if capacity >= 16384:
         if rows < batches * 256 and groups <= cube_cores * 2:
             return 0
-        if rows >= batches * 256 and groups % cube_cores != 0 and groups < cube_cores * 12:
-            return 0
+        if rows >= batches * 256:
+            waves = (groups + cube_cores - 1) // cube_cores
+            # Switch prefill to global linear partitioning only when wave tail loss exceeds ~4% merge overhead.
+            if waves * cube_cores * 100 > groups * 104:
+                return 0
     return 1
 
 
@@ -412,14 +415,26 @@ class CatlassDslQuantLightningIndexerRunner:
     ):
         cube_cores, _ = self._device_cores(torch, device)
         group_width, q_slots, width1 = _select_q_tiling(batches, rows, prefill_q_slots=2)
+        # OR-TILE: In fused mode, DISJOINT_AIV (Q_SLOTS=2) halves partial merge lanes (LANES_PER_WORKER=1)
+        # and eliminates 2-level merge / peer-exchange overhead for q=3,4 on 28C or kv<=256K.
+        if (
+            rows < batches * 256
+            and q_slots == 1
+            and ((cube_cores > 28 and capacity <= 262144) or (cube_cores <= 28 and (capacity < 131072 or batches <= 4)))
+        ):
+            if group_width == 4:
+                group_width, q_slots, width1 = 2, 2, 0
+            elif group_width == 3:
+                group_width, q_slots, width1 = 2, 2, 1
         reuse_q = (group_width + width1) if width1 > 0 else group_width * q_slots
+        max_w = max(group_width, width1)
         ways = _fused_ways(batches, rows, reuse_q, capacity, cube_cores)
-        seg_cap = kernels["fused_segment_capacity"](q_slots)
+        seg_cap = kernels["fused_segment_capacity"](q_slots, max_w)
         w1_slots = (8 + reuse_q) * cube_cores if capacity > seg_cap else 8 * cube_cores
         if ways == 0:
             groups_est = max(batches, (rows + reuse_q - 1) // reuse_q)
             base_slots = 2 * (groups_est + cube_cores) * reuse_q
-            partial_slots = max(576, w1_slots, base_slots + (base_slots // 8) + rows * 2)
+            partial_slots = max(576, w1_slots, base_slots + ((base_slots + 3) // 4) + rows * 2)
         else:
             partial_slots = w1_slots
 

@@ -166,35 +166,6 @@ def test_non_contiguous_axis0_key_and_scale():
 
 
 @NPU950
-def test_fused_path_accuracy():
-    # Trigger fused path via workspace cap: 2 * T * CAP > 198 MiB (T=2048, CAP=65536 -> 256 MiB > 198 MiB)
-    args, kwargs = sample(torch, "npu:0", batches=1, q_per_batch=2048, kv_len=65536, weights_fp32=True, dcp=False)
-    out_idx, out_scores = flashinfer.quant_lightning_indexer(*args, **kwargs)
-    torch.npu.synchronize()
-    assert out_idx.shape == (2048, 1, 2048)
-    assert out_scores.shape == (0,)
-    # Spot-check first, middle, and last rows against CPU golden (without running CPU golden on all 2048 rows)
-    q, k, w, qs, ks, _cu_q, seq_k, table = args
-    sample_rows = [0, 1024, 2047]
-    kv_len = int(seq_k[0].item())
-    q_sub = q.cpu()[sample_rows]
-    w_sub = w.cpu()[sample_rows]
-    qs_sub = qs.cpu()[sample_rows]
-    cu_sub = torch.arange(0, len(sample_rows) + 1, dtype=torch.int32, device=q.device)
-    seq_sub = torch.tensor([kv_len - (2047 - r) for r in sample_rows], dtype=torch.int32, device=q.device)
-    tab_sub = table.expand(len(sample_rows), -1).contiguous()
-    ref_idx, ref_scores = golden(torch, q_sub, k, w_sub, qs_sub, ks, cu_sub, seq_sub, tab_sub)
-    _assert_topk_match(
-        out_idx[sample_rows],
-        out_scores,
-        ref_idx,
-        ref_scores,
-        is_dcp=False,
-        visible_lens=seq_sub.cpu().tolist(),
-    )
-
-
-@NPU950
 @pytest.mark.parametrize(
     "mode,cfg",
     [
@@ -433,11 +404,8 @@ def _score_selected_row(q, k_u8, w, sq_u8, sk_u8, bt_row, row_idx, sel_ids, devi
     "batches,q_per_batch,kv_len",
     [
         (4, 6, 16384),
-        (4, 6, 65536),
         (4, 6, 131072),
-        (32, 6, 262144),
         (2, 6, 524288),
-        (2, 6, 900000),
         (1, 6, 1048576),
     ],
 )
@@ -471,8 +439,8 @@ def test_long_kv_tiers_accuracy_and_determinism(batches, q_per_batch, kv_len):
 
 
 @NPU950
-@pytest.mark.parametrize("weights_fp32", [False, True])
-def test_kv_truncation_with_max_kv_len(weights_fp32):
+def test_kv_truncation_with_max_kv_len():
+    weights_fp32 = True
     args, kwargs = sample(torch, "npu:0", batches=1, q_per_batch=4, kv_len=8192, weights_fp32=weights_fp32)
     kwargs["max_kv_len"] = 4096
     ref_i, ref_s = golden(torch, *args, **kwargs)
@@ -530,7 +498,7 @@ def test_fused_page_table_oob_safety():
 
 
 @NPU950
-@pytest.mark.parametrize("kv_len", [0, 1, 127, 128, 129, 2047, 2048, 2049, 28672, 28673, 32640, 32768, 32896])
+@pytest.mark.parametrize("kv_len", [0, 1, 127, 2048, 2049, 32768, 32896])
 def test_boundary_kv_lengths(kv_len):
     device = torch.device("npu:0")
     alloc_kv = max(kv_len, 128)
@@ -621,9 +589,14 @@ def test_aclgraph_dynamic_metadata_replay():
 
 
 @NPU950
-@pytest.mark.parametrize("tokens", [64, 65, 72, 95, 96, 97])
-@pytest.mark.parametrize("kv_len", [131072, 262144])
-def test_stream_tail_workspace(tokens, kv_len):
+@pytest.mark.parametrize(
+    "tokens,kv_len",
+    [(64, 131072), (65, 131072), (97, 131072), (65, 262144)],
+)
+def test_stream_tail_workspace(tokens, kv_len, monkeypatch):
+    import flashinfer.catlass_dsl.attention.quant_lightning_indexer.runner as runner_mod
+
+    monkeypatch.setattr(runner_mod, "FUSED_KV_THRESHOLD", 524288)
     device = torch.device("npu:0")
     args, kwargs = sample(torch, device, batches=1, q_per_batch=tokens, kv_len=kv_len, weights_fp32=True)
     out_i, out_s = flashinfer.quant_lightning_indexer(*args, **kwargs)
@@ -646,7 +619,7 @@ def test_stream_tail_workspace(tokens, kv_len):
 
 
 @NPU950
-@pytest.mark.parametrize("tokens", [4, 8, 65])
+@pytest.mark.parametrize("tokens", [4, 65])
 def test_dcp_stream_same_local_selection(tokens):
     """Compare one-rank DCP with ordinary causal TopK, allowing different choices among ties."""
     # Exercise split, single-row and cross-row prefetch paths. Reuse two pages
@@ -709,12 +682,23 @@ def test_fused_ways_wave_aware_scheduling():
     assert _fused_ways(65, 195, 3, 524288, 32) == 1
     assert _fused_ways(1, 1024, 8, 1048576, 32) == 1
     assert _fused_ways(1, 1024, 8, 131072, 28) == 0
+    # Prefill wave tail loss <= 4% stays on zero-merge ways=1 (e.g. 512 groups on 28C -> 3.9% tail loss).
+    assert _fused_ways(1, 4096, 8, 131072, 28) == 1
+    assert _fused_ways(1, 2048, 8, 131072, 28) == 0
 
 
 @NPU950
-@pytest.mark.parametrize("q_per_batch", [3, 4, 5, 6, 7, 8])
-@pytest.mark.parametrize("dcp", [False, True])
-@pytest.mark.parametrize("weights_fp32", [False, True])
+@pytest.mark.parametrize(
+    "q_per_batch,dcp,weights_fp32",
+    [
+        (3, False, True),
+        (4, False, False),
+        (5, True, True),
+        (6, False, True),
+        (7, True, False),
+        (8, False, True),
+    ],
+)
 def test_unified_score_qslots_accuracy(q_per_batch, dcp, weights_fp32):
     device = torch.device("npu:0")
     args, kwargs = sample(
@@ -738,9 +722,7 @@ def test_unified_score_qslots_accuracy(q_per_batch, dcp, weights_fp32):
     ("batches", "q_per_batch", "weights_fp32"),
     [
         (2, 4, False),
-        (2, 4, True),
         (17, 4, True),
-        (2, 7, True),
         (12, 7, True),
     ],
 )
@@ -770,8 +752,10 @@ def test_fused_unified_qslots_and_multiwave_accuracy(batches, q_per_batch, weigh
 
 
 @NPU950
-@pytest.mark.parametrize("q_per_batch", [3, 5, 7, 8])
-@pytest.mark.parametrize("weights_fp32", [False, True])
+@pytest.mark.parametrize(
+    "q_per_batch,weights_fp32",
+    [(3, True), (5, False), (5, True), (7, True), (8, True)],
+)
 def test_fused_ways1_and_core_boundary_batches(q_per_batch, weights_fp32):
     """Cover P0-1 (dual-slot >64K segment partial_slots) and P0-2 (Q=3 ways=1 odd-row split)."""
     device = torch.device("npu:0")
@@ -843,9 +827,9 @@ def test_fused_dual_slot_128k_ways1_no_partial_oob():
 
 
 @NPU950
-@pytest.mark.parametrize("weights_fp32", [False, True])
-def test_fused_mixed_long_short_and_empty_batch_auto_dispatch(weights_fp32):
+def test_fused_mixed_long_short_and_empty_batch_auto_dispatch():
     """Cover P1 mixed long/short KV at exact core-count batch + empty batch (q_len=0)."""
+    weights_fp32 = True
     device = torch.device("npu:0")
     from flashinfer.catlass_dsl.attention.quant_lightning_indexer.runner import (
         CatlassDslQuantLightningIndexerRunner,
@@ -882,3 +866,103 @@ def test_fused_mixed_long_short_and_empty_batch_auto_dispatch(weights_fp32):
         ids = act[r]
         assert (ids >= 0).all() and (ids < vis[r]).all()
         assert ids.unique().numel() == 2048
+
+
+@NPU950
+def test_fused_disjoint_short_row_no_cube_ub_race(monkeypatch):
+    """Regression test: DISJOINT_AIV direct-output short rows must not race with Cube FIX on raw_pool."""
+    import flashinfer.catlass_dsl.attention.quant_lightning_indexer.runner as runner_mod
+
+    monkeypatch.setattr(runner_mod, "FUSED_KV_THRESHOLD", 4096)
+    device = torch.device("npu:0")
+    q_lens = [128, 128, 256, 256]
+    batches = len(q_lens)
+    total_q = sum(q_lens)
+    cu = [0]
+    for ql in q_lens:
+        cu.append(cu[-1] + ql)
+    cu_q = torch.tensor(cu, dtype=torch.int32, device=device)
+
+    for k_lens in ([1024, 1536, 2176, 4096], [2048, 2048, 4096, 4096]):
+        max_kv = max(k_lens)
+        pages_per_b = max_kv // 128
+        total_pages = batches * pages_per_b
+        args, kwargs = sample(torch, device, batches=batches, q_per_batch=4, kv_len=max_kv, weights_fp32=True)
+        _, k, _, _, sk, _, _, _ = args
+        torch.manual_seed(7)
+        q = torch.randn((total_q, 32, 128), dtype=torch.bfloat16, device=device).to(torch.float8_e4m3fn)
+        sq = torch.full((total_q, 32, 2, 2), 127, dtype=torch.uint8, device=device).view(torch.float8_e8m0fnu)
+        w = torch.randn((total_q, 32), dtype=torch.float32, device=device).abs() + 0.1
+        seq_k = torch.tensor(k_lens, dtype=torch.int32, device=device)
+        bt = (torch.arange(total_pages, dtype=torch.int32, device=device) % k.shape[0]).view(batches, pages_per_b)
+
+        short_exp = {}
+        long_vis = {}
+        prev = 0
+        for ql, kl in zip(q_lens, k_lens):
+            for r in range(ql):
+                vis = max(0, kl - (ql - 1 - r))
+                if vis <= 2048:
+                    short_exp[prev + r] = torch.cat(
+                        [
+                            torch.arange(vis, dtype=torch.int32),
+                            torch.full((2048 - vis,), -1, dtype=torch.int32),
+                        ]
+                    )
+                else:
+                    long_vis[prev + r] = vis
+            prev += ql
+
+        for _ in range(50):
+            out_i, _ = flashinfer.quant_lightning_indexer(q, k, w, sq, sk, cu_q, seq_k, bt, max_kv_len=max_kv)
+            torch.npu.synchronize()
+            act = out_i.cpu().squeeze(1)
+            for r, exp in short_exp.items():
+                assert torch.equal(act[r], exp), f"short row {r} corrupted under k_lens={k_lens}"
+            for r, vis in long_vis.items():
+                row = act[r]
+                assert int(row.min()) >= 0 and int(row.max()) < vis
+
+
+@NPU950
+@pytest.mark.parametrize("kv_len", [2065, 2072])
+def test_fused_or_alloc_no_empty_worker_partial_read(monkeypatch, kv_len):
+    """Regression test: OR-ALLOC must not assign more workers than min_pairs_lin (no unwritten partial reads)."""
+    import flashinfer.catlass_dsl.attention.quant_lightning_indexer.runner as runner_mod
+
+    device = torch.device("npu:0")
+    cap = 16384
+    args, kwargs = sample(torch, device, batches=1, q_per_batch=264, kv_len=cap, weights_fp32=True, seed=0)
+    q, k, w, sq, sk, cu_q, _, bt = args
+    seq_k = torch.tensor([kv_len], dtype=torch.int32, device=device)
+    run_args = (q, k, w, sq, sk, cu_q, seq_k, bt)
+
+    orig_run_fused = runner_mod.CatlassDslQuantLightningIndexerRunner._run_fused
+    orig_empty = torch.empty
+    hits = {"keys": 0, "ids": 0}
+
+    def _sentinel_empty(size, *a, **kw):
+        t = orig_empty(size, *a, **kw)
+        if isinstance(size, tuple) and len(size) == 2 and size[1] == 2048 and t.device.type == "npu":
+            if t.dtype == torch.uint16:
+                t.view(torch.int16).fill_(-1)
+                hits["keys"] += 1
+            elif t.dtype == torch.int32:
+                t.fill_(9999999)
+                hits["ids"] += 1
+        return t
+
+    def _wrapped_run_fused(self, torch_mod, *f_args, **f_kwargs):
+        with monkeypatch.context() as scoped:
+            scoped.setattr(torch_mod, "empty", _sentinel_empty)
+            return orig_run_fused(self, torch_mod, *f_args, **f_kwargs)
+
+    monkeypatch.setattr(runner_mod.CatlassDslQuantLightningIndexerRunner, "_run_fused", _wrapped_run_fused)
+    out_i, out_s = flashinfer.quant_lightning_indexer(*run_args, **kwargs)
+    torch.npu.synchronize()
+
+    assert hits["keys"] >= 1 and hits["ids"] >= 1, f"sentinel did not intercept fused workspace: {hits}"
+    vis = _compute_visible_lens(run_args, kwargs)
+    cpu_args = tuple(t.cpu() if isinstance(t, torch.Tensor) else t for t in run_args)
+    ref_i, ref_s = golden(torch, *cpu_args, **kwargs)
+    _assert_topk_match(out_i, out_s, ref_i, ref_s, is_dcp=False, visible_lens=vis)

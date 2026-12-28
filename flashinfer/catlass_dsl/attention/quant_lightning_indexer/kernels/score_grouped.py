@@ -28,10 +28,10 @@ _MX_UNIT_FLAG = 3
 
 
 @tla.jit
-def _live_pairs_group(rows, kv, groups, REUSE_Q: tla.Constexpr[int]):
+def _live_pairs_group(rows, kv, groups, REUSE_Q: tla.Constexpr[int], MIN_KEYS: tla.Constexpr[int] = 1):
     """Exact prefix of flattened (query supergroup, live page pair) tasks."""
     full = _smin(groups, rows // REUSE_Q)
-    skip = _smin(full, _smax(tla.Int32(0), (rows - kv) // REUSE_Q))
+    skip = _smin(full, _smax(tla.Int32(0), (rows - kv + tla.Int32(MIN_KEYS - 1)) // REUSE_Q))
     count = full - skip
     prefix = tla.Int64(0)
     if count > 0:
@@ -73,12 +73,13 @@ def _mx_live_pairs_grouped(
     groups,
     FULL_PREFIX: tla.Constexpr[bool],
     REUSE_Q: tla.Constexpr[int],
+    MIN_KEYS: tla.Constexpr[int] = 1,
 ):
     count = tla.Int64(0)
     if FULL_PREFIX:
         count = groups.to(tla.Int64) * ((kv + TILE_N - 1) // TILE_N).to(tla.Int64)
     else:
-        count = _live_pairs_group(rows, kv, groups, REUSE_Q)
+        count = _live_pairs_group(rows, kv, groups, REUSE_Q, MIN_KEYS)
     return count
 
 
@@ -116,6 +117,33 @@ extern "C" __aicore__ __attribute__((always_inline)) void catlass_l0c2ub_bf16_re
 '''
 )
 def catlass_l0c2ub_bf16_relu_64x256_nobar(
+    dst: tla.Pointer[tla.BFloat16, tla.AddressSpace.ub],
+    src: tla.Pointer[tla.Float32, tla.AddressSpace.l0c],
+    owner: tla.Int32,
+) -> None: ...
+
+
+@tla.extern(
+    source=r'''
+#include "c_api/asc_cube.h"
+#include <cstdint>
+
+extern "C" __aicore__ __attribute__((always_inline)) void catlass_l0c2ub_bf16_relu_32x256_nobar(
+    uint64_t dst_addr, uint64_t src_addr, int32_t owner) {
+    asc_copy_l0c2ub(
+        reinterpret_cast<__ubuf__ bfloat16_t *>(dst_addr),
+        reinterpret_cast<__cc__ float *>(src_addr),
+        256, 32, 256, 32,
+        static_cast<int8_t>(owner),
+        asc_dual_dst_mode::DUAL_DST_DISABLE,
+        asc_unit_flag_mode::ENABLE_UPDATE,
+        QuantMode_t::F322BF16,
+        asc_relu_pre_mode::NORMAL,
+        false, true, false, false);
+}
+'''
+)
+def catlass_l0c2ub_bf16_relu_32x256_nobar(
     dst: tla.Pointer[tla.BFloat16, tla.AddressSpace.ub],
     src: tla.Pointer[tla.Float32, tla.AddressSpace.l0c],
     owner: tla.Int32,
@@ -328,6 +356,8 @@ def _send_mx_score_128_nobar(c_ptr, raw, ready, owner: tla.Constexpr[int], WIDTH
         catlass_l0c2ub_bf16_relu_128x256_nobar(raw, c_ptr, tla.Int32(owner))
     elif tla.const_expr(WIDTH == 3):
         catlass_l0c2ub_bf16_relu_96x256_nobar(raw, c_ptr, tla.Int32(owner))
+    elif tla.const_expr(WIDTH == 1):
+        catlass_l0c2ub_bf16_relu_32x256_nobar(raw, c_ptr, tla.Int32(owner))
     else:
         catlass_l0c2ub_bf16_relu_64x256_nobar(raw, c_ptr, tla.Int32(owner))
     tla.cross_core_set_flag(ready, tla.pipes.FIX, aiv_id=owner)
@@ -748,7 +778,7 @@ def qli_v4_score_mxfp8_splitn(
                 bp = ((check_kv + TILE_N - 1) // TILE_N).to(tla.Int64)
             else:
                 bp = _mx_live_pairs_grouped(
-                    check_rows, check_kv, (check_rows + REUSE_Q - 1) // REUSE_Q, use_full, REUSE_Q
+                    check_rows, check_kv, (check_rows + REUSE_Q - 1) // REUSE_Q, use_full, REUSE_Q, min_keys
                 )
             total = total + bp
         if first_pairs < tla.Int64(0):
@@ -819,7 +849,7 @@ def qli_v4_score_mxfp8_splitn(
                     batch_pairs = (
                         ((kv + TILE_N - 1) // TILE_N).to(tla.Int64)
                         if rows <= REUSE_Q
-                        else _mx_live_pairs_grouped(rows, kv, groups, use_full, REUSE_Q)
+                        else _mx_live_pairs_grouped(rows, kv, groups, use_full, REUSE_Q, min_keys)
                     )
                     batch_end = batch_begin + batch_pairs
                     if batch_end > work_begin and batch_end > batch_begin:
@@ -845,12 +875,15 @@ def qli_v4_score_mxfp8_splitn(
                             hi = groups
                             while lo < hi:
                                 mid = lo + (hi - lo) // 2
-                                if _mx_live_pairs_grouped(rows, kv, mid + 1, use_full, REUSE_Q) <= local_begin:
+                                if (
+                                    _mx_live_pairs_grouped(rows, kv, mid + 1, use_full, REUSE_Q, min_keys)
+                                    <= local_begin
+                                ):
                                     lo = mid + 1
                                 else:
                                     hi = mid
                             group = lo
-                            group_base = _mx_live_pairs_grouped(rows, kv, group, use_full, REUSE_Q)
+                            group_base = _mx_live_pairs_grouped(rows, kv, group, use_full, REUSE_Q, min_keys)
                         while (rr_mode != 0 and group < groups) or (rr_mode == 0 and group_base < local_end):
                             group_query = prev + group * REUSE_Q
                             group_rows = _smin(tla.Int32(REUSE_Q), end - group_query)
