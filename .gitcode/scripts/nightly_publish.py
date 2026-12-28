@@ -1,54 +1,38 @@
-"""Refresh only the two latest/ directories after both master wheels pass smoke tests."""
+"""Pass one complete master Version batch to Nightly without rebuilding the wheels."""
 
 import argparse
 import hashlib
+import json
 import os
 import re
+import shutil
+import subprocess
 import tarfile
 import tomllib
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import certifi
 from obs import ObsClient
 
+from nightly_cann import ARCHES, CHIPS, snapshot
+
 BUCKET = "ascend-artifcat-packages"
 ENDPOINT = "https://obs.cn-north-4.myhuaweicloud.com"
+STAGING = "ascend-ci-artifacts-staging"
+STAGING_ENDPOINT = "https://obs.cn-southwest-2.myhuaweicloud.com"
 PREFIX = "pypi/packages/ascend/repos/pypi/nightly/"
-ARCH = {"a2": "aarch64", "a5": "x86_64"}
+STAGE = PREFIX + "flashinfer-ascend/"
+SMOKE = ("a2-aarch64", "a5-aarch64")
+TARGETS = tuple(f"{chip}-{arch}" for chip in CHIPS for arch in ARCHES)
+READY = STAGE + "ci/ready.json"
 
 
-def wheel_date(name, family, version=r"\d+\.\d+\.\d+"):
-    match = re.fullmatch(
-        rf"flashinfer_ascend_{family}-{version}dev(\d{{8}})\+master-py3-none-linux_{ARCH[family]}\.whl",
-        name,
-    )
-    if not match:
-        raise ValueError(f"Unexpected {family} wheel: {name}")
-    return datetime.strptime(match[1], "%Y%m%d").date()
-
-
-def read_bundle(path, receipt, family, commit, base):
-    with path.open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    if receipt.read_text(encoding="utf-8").strip() != f"{digest}  incoming/{family}.tar.gz":
-        raise ValueError(f"Bundle differs from the one tested on {family}")
-    # Read regular files only. Never extract CI archives into the publishing job.
-    with tarfile.open(path, "r:gz") as bundle:
-        members = [m for m in bundle if m.name.startswith("dist/")]
-        if len(members) != 3 or not all(m.isfile() for m in members):
-            raise ValueError(f"Unexpected dist/ contents in {path}")
-        files = {m.name: bundle.extractfile(m).read() for m in members}
-    if files.pop("dist/commit.txt").decode().strip() != commit:
-        raise ValueError(f"Wrong commit in {path}")
-    checksum = files.pop("dist/SHA256SUMS").decode().strip()
-    key, data = files.popitem()
-    name = key.removeprefix("dist/")
-    day = wheel_date(name, family, re.escape(base))
-    if not data or checksum != f"{hashlib.sha256(data).hexdigest()}  {name}":
-        raise ValueError(f"Invalid SHA-256 in {path}")
-    print(f"Verified {commit}: {checksum}")
-    return name, data, day
+def git_path():
+    git = shutil.which("git")
+    if not git:
+        raise FileNotFoundError("Git is required to verify the Nightly checkout")
+    return str(Path(git).absolute())
 
 
 def check(response, operation):
@@ -56,86 +40,186 @@ def check(response, operation):
         raise RuntimeError(f"OBS {operation} failed: HTTP {response.status}, {response.errorCode}")
 
 
-def listing(client, prefix):
-    response = client.listObjects(BUCKET, prefix=prefix, max_keys=1000)
-    check(response, "list")
-    body = response.body
-    if body.is_truncated is not False or body.name != BUCKET or body.prefix != prefix:
-        raise RuntimeError(f"Unexpected or incomplete OBS listing: {prefix}")
-    return {o.key for o in body.contents or [] if o.key != prefix}
+def exists(client, bucket, key):
+    response = client.getObjectMetadata(bucket, key)
+    if response.status == 404:
+        return False
+    check(response, f"head {key}")
+    return True
 
 
-def previous_wheels(client, family, name, day):
-    prefix = os.environ[f"OBS_PREFIX_{family.upper()}"]
-    if prefix != f"{PREFIX}flashinfer-ascend-{family}/latest/":
-        raise ValueError(f"Unexpected OBS prefix for {family}")
-    previous = listing(client, prefix) - {prefix + name}
-    for key in previous:
-        if not key.startswith(prefix) or wheel_date(key[len(prefix) :], family) >= day:
-            raise ValueError(f"Refusing to replace {key}")
-    return prefix, previous
+def download(client, bucket, key, expected=None):
+    response = client.getObject(bucket, key, loadStreamInMemory=True)
+    check(response, f"download {key}")
+    data = response.body.buffer
+    if not data or (expected is not None and hashlib.sha256(data).hexdigest() != expected):
+        raise RuntimeError(f"Empty or corrupted object: {key}")
+    return data
 
 
-def verify_upload(client, key, data):
-    # obs-upload may use multipart transfers. The ETag alone cannot verify the wheel.
-    response = client.getObject(BUCKET, key, loadStreamInMemory=True)
-    check(response, f"read {key}")
-    if response.body.buffer != data:
-        raise RuntimeError(f"Uploaded bytes differ from the tested wheel: {key}")
-    print(f"Verified obs://{BUCKET}/{key}")
+def verify_upload(client, bucket, hashes):
+    for key, expected in hashes.items():
+        download(client, bucket, key, expected)
+        print(f"Verified obs://{bucket}/{key}", flush=True)
 
 
-def publish(client, wheels, phase):
-    if set(wheels) != set(ARCH) or len({day for _, _, day in wheels.values()}) != 1:
-        raise ValueError("Both tested wheels must be from the same nightly date")
-    plans = {}
-    for family, (name, data, day) in wheels.items():
-        prefix, previous = previous_wheels(client, family, name, day)
-        if phase == "prepare":
-            # Create a fresh directory so obs-upload's wildcard can only match this tested file.
-            folder = Path("dist") / family
-            folder.mkdir(parents=True)
-            (folder / name).write_bytes(data)
-        else:
-            verify_upload(client, prefix + name, data)
-            plans[prefix] = (prefix + name, previous)
+def today():
+    return datetime.now(timezone(timedelta(hours=8))).strftime("%Y%m%d")
 
-    # Leave both previous wheels intact until both uploads have been read back.
-    for prefix, (current, previous) in plans.items():
-        for key in previous:
-            check(client.deleteObject(BUCKET, key), f"delete {key}")
-        if listing(client, prefix) != {current}:
-            raise RuntimeError(f"Expected a single nightly wheel under {prefix}")
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def wheel(plan, target):
+    chip, arch = target.split("-", 1)
+    return f"flashinfer_ascend_{chip}-{plan['version']}-py3-none-linux_{arch}.whl"
+
+
+def validate(plan):
+    commit = plan["commit"]
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise ValueError("Invalid Version commit")
+    day = plan["day"]
+    datetime.strptime(day, "%Y%m%d")
+    if not re.fullmatch(rf"\d+\.\d+\.\d+\.dev{day}\+master(?:\.{commit[:7]})?", plan["version"]):
+        raise ValueError("Invalid master wheel version")
+
+
+def make_plan(client, commit, base):
+    day = today()
+    plan = dict(day=day, commit=commit, version=f"{base}.dev{day}+master")
+    if any(exists(client, STAGING, STAGE + wheel(plan, t)) for t in TARGETS):
+        plan["version"] += "." + commit[:7]
+    validate(plan)
+    plan["cann"] = snapshot()
+    print("Version batch", plan["version"], commit)
+    Path("plan.json").write_text(json.dumps(plan, sort_keys=True), encoding="utf-8")
+
+
+def support_prefix(plan):
+    return STAGE + f"ci/{plan['version']}/"
+
+
+def stage(client, commit):
+    plan = json.loads(Path("plan.json").read_text(encoding="utf-8"))
+    validate(plan)
+    if plan["commit"] != commit:
+        raise ValueError("Version jobs checked out different commits")
+    prefix = support_prefix(plan)
+    plan_hash = digest(Path("plan.json"))
+    hashes = {}
+    for target in TARGETS:
+        lines = download(client, STAGING, prefix + target + ".sha256").decode().splitlines()
+        files = {name: sha for sha, name in (line.split("  ", 1) for line in lines)}
+        if files["plan.json"] != plan_hash:
+            raise ValueError(f"Mixed Version batches: {target}")
+        name = wheel(plan, target)
+        hashes[STAGE + name] = files["dist/" + name]
+        if target in SMOKE:
+            hashes[prefix + target + ".tar.gz"] = files[f"ci/{target}.tar.gz"]
+    verify_upload(client, STAGING, hashes)
+    plan["sha256"] = hashes
+    Path("ready.json").write_text(json.dumps(plan, sort_keys=True), encoding="utf-8")
+
+
+def fetch(client, head):
+    day = today()
+    plan = json.loads(download(client, STAGING, READY))
+    validate(plan)
+    if plan["day"] != day:
+        raise ValueError("Missing today's Version batch")
+    subprocess.run([git_path(), "merge-base", "--is-ancestor", plan["commit"], head], check=True)
+    if snapshot() != plan["cann"]:
+        raise RuntimeError("CANN latest changed after Version. Rerun Version to use a consistent snapshot.")
+    print("Using Version commit", plan["commit"], "Nightly checkout", head)
+    output = Path("wheelset")
+    output.mkdir()
+    for target in TARGETS:
+        name = wheel(plan, target)
+        key = STAGE + name
+        (output / name).write_bytes(download(client, STAGING, key, plan["sha256"][key]))
+    plan["nightly"] = head
+    plan["receipts"] = {}
+    for target in SMOKE:
+        key = support_prefix(plan) + target + ".tar.gz"
+        support = Path(target + ".tar.gz")
+        support.write_bytes(download(client, STAGING, key, plan["sha256"][key]))
+        name = wheel(plan, target)
+        folder = Path(target)
+        folder.mkdir()
+        (folder / "commit.txt").write_text(plan["commit"], encoding="utf-8")
+        (folder / "SHA256SUMS").write_text(f"{plan['sha256'][STAGE + name]}  {name}\n", encoding="utf-8")
+        (folder / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+        bundle = folder / "run.tar.gz"
+        with tarfile.open(bundle, "w:gz", compresslevel=1) as archive:
+            archive.add(folder / "plan.json", "plan.json")
+            archive.add(support, "support.tar.gz")
+            archive.add(folder / "commit.txt", "dist/commit.txt")
+            archive.add(folder / "SHA256SUMS", "dist/SHA256SUMS")
+            archive.add(output / name, "dist/" + name)
+        plan["receipts"][target] = digest(bundle)
+        support.unlink()
+    (output / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+
+
+def publish(head, client=None):
+    folder = Path("wheelset")
+    plan = json.loads((folder / "plan.json").read_text(encoding="utf-8"))
+    validate(plan)
+    if plan["nightly"] != head:
+        raise ValueError("Unexpected Nightly checkout")
+    for target in SMOKE:
+        receipt = Path(f"receipts/tested-{target}.sha256")
+        if receipt.read_text(encoding="utf-8").strip() != plan["receipts"][target]:
+            raise ValueError(f"Unexpected smoke bundle: {target}")
+    expected = {wheel(plan, target) for target in TARGETS}
+    if {path.name for path in folder.glob("*.whl")} != expected:
+        raise ValueError("Unexpected Version wheel set")
+    hashes = {}
+    for target in TARGETS:
+        name = wheel(plan, target)
+        key = PREFIX + f"flashinfer-ascend-{target[:2]}/" + name
+        if digest(folder / name) != plan["sha256"][STAGE + name]:
+            raise ValueError(f"Changed wheel: {name}")
+        hashes[key] = plan["sha256"][STAGE + name]
+    if client is not None:
+        verify_upload(client, BUCKET, hashes)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("phase", choices=("prepare", "finalize"))
-    args = parser.parse_args()
-    if os.environ["OBS_BUCKET"] != BUCKET or os.environ["OBS_ENDPOINT"] != ENDPOINT:
-        raise ValueError("Unexpected nightly OBS destination")
-    commit = os.environ["EXPECTED_SHA"]
-    if os.environ["SOURCE_REF"] != "master" or not re.fullmatch("[0-9a-f]{40}", commit):
-        raise ValueError("Publishing requires a master commit")
-    version = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
-    base = version.split(".dev")[0]
-    wheels = {
-        f: read_bundle(Path(f"incoming/{f}.tar.gz"), Path(f"receipts/tested-{f}.sha256"), f, commit, base) for f in ARCH
-    }
-    ak, sk = os.environ["NIGHTLY_OBS_AK"], os.environ["NIGHTLY_OBS_SK"]
+    parser.add_argument("phase", choices=("plan", "stage", "fetch", "publish", "verify-publish"))
+    phase = parser.parse_args().phase
+    commit = subprocess.check_output([git_path(), "rev-parse", "HEAD"], text=True).strip()
+    if os.environ["SOURCE_REF"] != "master" or os.environ["EXPECTED_SHA"] != commit:
+        raise ValueError("Expected the triggering master commit")
+    if phase == "publish":
+        publish(commit)
+        return
+    public = phase == "verify-publish"
+    prefix = "NIGHTLY_OBS" if public else "CI_ARTIFACTS_STAGING"
+    ak, sk = os.environ[prefix + "_AK"], os.environ[prefix + "_SK"]
     if not ak or not sk:
-        raise RuntimeError("Missing nightly OBS credentials")
+        raise RuntimeError(f"Missing credentials for {prefix}")
     client = ObsClient(
         access_key_id=ak,
         secret_access_key=sk,
-        server=ENDPOINT,
+        server=ENDPOINT if public else STAGING_ENDPOINT,
         ssl_verify=certifi.where(),
-        timeout=120,
+        timeout=180,
         is_signature_negotiation=False,
     )
     try:
         client.context.check_hostname = True
-        publish(client, wheels, args.phase)
+        if phase == "plan":
+            base = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+            make_plan(client, commit, base.split(".dev")[0])
+        elif public:
+            publish(commit, client)
+        else:
+            {"stage": stage, "fetch": fetch}[phase](client, commit)
     finally:
         client.close()
 

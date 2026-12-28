@@ -3,7 +3,7 @@ name: Nightly-CI-pipeline_flashinfer
 on:
   workflow_dispatch: {}
   schedule:
-    - cron: '0 6 * * *'  # UTC+8
+    - cron: '0 3 * * *'  # UTC+8
 
 permissions:
   project: read
@@ -14,72 +14,51 @@ concurrency:
   max: 1
   exceed-action: QUEUE
 
-env:
-  CANN_VERSION: "9.3.0"
-  OBS_OPEN_BASE: "https://ascend-cann-open.obs.cn-north-4.myhuaweicloud.com"
-  WHL_RAW_ARTIFACT_A2: "flashinfer-ascend-a2-whl-raw"
-  WHL_RAW_ARTIFACT_A5: "flashinfer-ascend-a5-whl-raw"
-  OBS_ENDPOINT: "https://obs.cn-north-4.myhuaweicloud.com"
-  OBS_BUCKET: "ascend-artifcat-packages"
-  OBS_PREFIX_A2: "pypi/packages/ascend/repos/pypi/nightly/flashinfer-ascend-a2/latest/"
-  OBS_PREFIX_A5: "pypi/packages/ascend/repos/pypi/nightly/flashinfer-ascend-a5/latest/"
-
 stages:
-  stage_0:
-    name: 打包
+  fetch:
+    name: Download Version artifacts
     select: selected_by_default
     jobs:
-      Package_whl_a2:
-        name: Package_whl_a2
-        if: ${{ atomgit.ref_name == 'master' }}
-        runs-on: [ self-hosted, version, arm, "cpu=16" ]
-        container:
-          image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.3.0-beta.2-910b-ubuntu22.04-py3.12
-        env:
-          EXPECTED_SHA: ${{ atomgit.sha }}
-          SOC: Ascend910B
-          TORCH_DEVICE_BACKEND_AUTOLOAD: "0"
-        steps:
-          - name: checkout
-            uses: checkout
-            with:
-              fetch-depth: 1
-          - name: install latest CANN toolkit and 910B ops
-            run: python -B .gitcode/scripts/nightly_cann.py
-          - name: build whl
-            run: bash .gitcode/scripts/nightly_build.sh
-          - name: upload raw whl and metadata
-            uses: upload-artifact
-            with:
-              name: ${{ env.WHL_RAW_ARTIFACT_A2 }}
-              path: out/
-              if-no-files-found: error
-              overwrite: true
-
-      Package_whl_a5:
-        name: Package_whl_a5
+      Fetch_version:
+        name: Require today's complete master batch
         if: ${{ atomgit.ref_name == 'master' }}
         runs-on: [ self-hosted, version, x86, "cpu=16" ]
         container:
           image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.3.0-beta.2-950-ubuntu22.04-py3.12
         env:
           EXPECTED_SHA: ${{ atomgit.sha }}
-          SOC: Ascend950
-          TORCH_DEVICE_BACKEND_AUTOLOAD: "0"
+          SOURCE_REF: ${{ atomgit.ref_name }}
         steps:
           - name: checkout
             uses: checkout
             with:
-              fetch-depth: 1
-          - name: install latest CANN toolkit and 950 ops
-            run: python -B .gitcode/scripts/nightly_cann.py
-          - name: build whl
-            run: bash .gitcode/scripts/nightly_build.sh
-          - name: upload raw whl and metadata
+              fetch-depth: 0
+          - name: install OBS SDK
+            run: python -m pip install --no-cache-dir esdk-obs-python==3.26.6 certifi
+          - name: verify Version commit, CANN and wheel checksums
+            env:
+              CI_ARTIFACTS_STAGING_AK: ${{ secrets.CI_ARTIFACTS_STAGING_AK }}
+              CI_ARTIFACTS_STAGING_SK: ${{ secrets.CI_ARTIFACTS_STAGING_SK }}
+            run: python -B .gitcode/scripts/nightly_publish.py fetch
+          - name: retain exact Version wheels
             uses: upload-artifact
             with:
-              name: ${{ env.WHL_RAW_ARTIFACT_A5 }}
-              path: out/
+              name: version-wheels
+              path: wheelset/
+              if-no-files-found: error
+              overwrite: true
+          - name: retain runner inputs for a2-aarch64
+            uses: upload-artifact
+            with:
+              name: nightly-a2-aarch64
+              path: a2-aarch64/run.tar.gz
+              if-no-files-found: error
+              overwrite: true
+          - name: retain runner inputs for a5-aarch64
+            uses: upload-artifact
+            with:
+              name: nightly-a5-aarch64
+              path: a5-aarch64/run.tar.gz
               if-no-files-found: error
               overwrite: true
 
@@ -93,56 +72,79 @@ stages:
         runs-on: [ self-hosted, "os=ubuntu", smoke, a2 ]
         env:
           EXPECTED_SHA: ${{ atomgit.sha }}
-          SOURCE_REF: ${{ atomgit.ref_name }}
-          SMOKE_SCRIPT: /home/hzp/flashinfer-ascend/build/smoke-a2.sh
-          NPU_ID: "4"
+          NPU_ID: "auto"
         steps:
-          - name: download raw whl and metadata
+          - name: checkout
+            uses: checkout
+            with:
+              fetch-depth: 1
+          - name: download nightly-a2-aarch64
             uses: download-artifact
             with:
-              name: ${{ env.WHL_RAW_ARTIFACT_A2 }}
+              name: nightly-a2-aarch64
               path: incoming/
-          - name: run UT
+          - name: install pinned CANN and run UT
             run: |
               set -e
-              digest=$(sha256sum incoming/a2.tar.gz)
-              runuser -u ubuntu -- bash "$SMOKE_SCRIPT" artifact < incoming/a2.tar.gz
-              echo "$digest" > tested-a2.sha256
-          - name: record tested whl and metadata
+              test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+              digest=$(sha256sum incoming/run.tar.gz | cut -d' ' -f1)
+              version_sha=$(tar -xOzf incoming/run.tar.gz dist/commit.txt)
+              test -s .gitcode/scripts/nightly_ut.sh
+              runuser -u ubuntu -- env -i HOME=/home/ubuntu USER=ubuntu LANG=C.UTF-8 \
+                PATH=/usr/local/sbin:/usr/sbin:/usr/local/bin:/usr/bin:/bin \
+                bash -c "$(cat .gitcode/scripts/nightly_ut.sh)" -- a2 "$NPU_ID" "$version_sha" < incoming/run.tar.gz
+              echo "$digest" > tested-a2-aarch64.sha256
+          - name: record tested wheel and metadata
             uses: upload-artifact
             with:
-              name: ${{ env.WHL_RAW_ARTIFACT_A2 }}-tested
-              path: tested-a2.sha256
+              name: tested-a2-aarch64
+              path: tested-a2-aarch64.sha256
               if-no-files-found: error
               overwrite: true
 
       Smoke_ut_a5:
         name: Smoke_ut_a5
         if: ${{ atomgit.ref_name == 'master' }}
-        runs-on: [ self-hosted, "os=ubuntu", smoke, a5 ]
+        runs-on: [ self-hosted, smoke, a5 ]
         env:
           EXPECTED_SHA: ${{ atomgit.sha }}
-          SOURCE_REF: ${{ atomgit.ref_name }}
-          SMOKE_SCRIPT: /home/cann/flashinfer-ascend/build/smoke-a5.sh
+          NPU_ID: "auto"
         steps:
-          - name: download raw whl and metadata
+          - name: checkout
+            uses: checkout
+            with:
+              fetch-depth: 1
+          - name: download nightly-a5-aarch64
             uses: download-artifact
             with:
-              name: ${{ env.WHL_RAW_ARTIFACT_A5 }}
+              name: nightly-a5-aarch64
               path: incoming/
-          - name: run UT
+          - name: install pinned CANN and run UT
             run: |
               set -e
-              digest=$(sha256sum incoming/a5.tar.gz)
-              runuser -u cann -- bash "$SMOKE_SCRIPT" artifact < incoming/a5.tar.gz
-              echo "$digest" > tested-a5.sha256
-          - name: record tested whl and metadata
+              test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+              digest=$(sha256sum incoming/run.tar.gz | cut -d' ' -f1)
+              version_sha=$(tar -xOzf incoming/run.tar.gz dist/commit.txt)
+              test -s .gitcode/scripts/nightly_ut.sh
+              env -i PATH=/usr/local/sbin:/usr/sbin:/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 \
+                bash .gitcode/scripts/nightly_ut.sh a5 "$NPU_ID" "$version_sha" < incoming/run.tar.gz
+              echo "$digest" > tested-a5-aarch64.sha256
+          - name: record tested wheel and metadata
             uses: upload-artifact
             with:
-              name: ${{ env.WHL_RAW_ARTIFACT_A5 }}-tested
-              path: tested-a5.sha256
+              name: tested-a5-aarch64
+              path: tested-a5-aarch64.sha256
               if-no-files-found: error
               overwrite: true
+          - name: clean up A5 runner artifacts
+            if: ${{ always() }}
+            run: |
+              set -e
+              rm -f -- tested-a5-aarch64.sha256
+              if [ -d incoming ] && [ ! -L incoming ]; then
+                rm -f -- incoming/run.tar.gz
+                rmdir --ignore-fail-on-non-empty incoming
+              fi
 
   stage_publish_artifacts:
     name: 发布产物
@@ -162,59 +164,57 @@ stages:
             uses: checkout
             with:
               fetch-depth: 1
-          - name: download A2 bundle
+          - name: install OBS SDK
+            run: python -m pip install --no-cache-dir esdk-obs-python==3.26.6 certifi
+          - name: download the original Version wheels
             uses: download-artifact
             with:
-              name: ${{ env.WHL_RAW_ARTIFACT_A2 }}
-              path: incoming/
-          - name: download A5 bundle
+              name: version-wheels
+              path: wheelset/
+          - name: download tested-a2-aarch64
             uses: download-artifact
             with:
-              name: ${{ env.WHL_RAW_ARTIFACT_A5 }}
-              path: incoming/
-          - name: download A2 test receipt
-            uses: download-artifact
-            with:
-              name: ${{ env.WHL_RAW_ARTIFACT_A2 }}-tested
+              name: tested-a2-aarch64
               path: receipts/
-          - name: download A5 test receipt
+          - name: download tested-a5-aarch64
             uses: download-artifact
             with:
-              name: ${{ env.WHL_RAW_ARTIFACT_A5 }}-tested
+              name: tested-a5-aarch64
               path: receipts/
-          - name: check master revision and install OBS SDK
-            run: |
-              set -e
-              test "$SOURCE_REF" = master
-              test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
-              python -m pip install --no-cache-dir esdk-obs-python==3.26.6 certifi
-          - name: verify tested wheels and prepare dist
+          - name: verify both UT receipts and prepare six wheels
+            run: python -B .gitcode/scripts/nightly_publish.py publish
+          - name: publish A2 wheels to OBS
+            uses: obs-upload
+            with:
+              endpoint: https://obs.cn-north-4.myhuaweicloud.com
+              bucket: "ascend-artifcat-packages"
+              access-key: ${{ secrets.NIGHTLY_OBS_AK }}
+              secret-key: ${{ secrets.NIGHTLY_OBS_SK }}
+              artifact-path: wheelset/flashinfer_ascend_a2-*.whl
+              object-prefix: pypi/packages/ascend/repos/pypi/nightly/flashinfer-ascend-a2/
+              if-no-files-found: error
+          - name: publish A3 wheels to OBS
+            uses: obs-upload
+            with:
+              endpoint: https://obs.cn-north-4.myhuaweicloud.com
+              bucket: "ascend-artifcat-packages"
+              access-key: ${{ secrets.NIGHTLY_OBS_AK }}
+              secret-key: ${{ secrets.NIGHTLY_OBS_SK }}
+              artifact-path: wheelset/flashinfer_ascend_a3-*.whl
+              object-prefix: pypi/packages/ascend/repos/pypi/nightly/flashinfer-ascend-a3/
+              if-no-files-found: error
+          - name: publish A5 wheels to OBS
+            uses: obs-upload
+            with:
+              endpoint: https://obs.cn-north-4.myhuaweicloud.com
+              bucket: "ascend-artifcat-packages"
+              access-key: ${{ secrets.NIGHTLY_OBS_AK }}
+              secret-key: ${{ secrets.NIGHTLY_OBS_SK }}
+              artifact-path: wheelset/flashinfer_ascend_a5-*.whl
+              object-prefix: pypi/packages/ascend/repos/pypi/nightly/flashinfer-ascend-a5/
+              if-no-files-found: error
+          - name: verify six published wheels
             env:
               NIGHTLY_OBS_AK: ${{ secrets.NIGHTLY_OBS_AK }}
               NIGHTLY_OBS_SK: ${{ secrets.NIGHTLY_OBS_SK }}
-            run: python -B .gitcode/scripts/nightly_publish.py prepare
-          - name: publish A2 whl to OBS
-            uses: obs-upload
-            with:
-              endpoint: ${{ env.OBS_ENDPOINT }}
-              bucket: ${{ env.OBS_BUCKET }}
-              access-key: ${{ secrets.NIGHTLY_OBS_AK }}
-              secret-key: ${{ secrets.NIGHTLY_OBS_SK }}
-              artifact-path: dist/a2/*.whl
-              object-prefix: ${{ env.OBS_PREFIX_A2 }}
-              if-no-files-found: error
-          - name: publish A5 whl to OBS
-            uses: obs-upload
-            with:
-              endpoint: ${{ env.OBS_ENDPOINT }}
-              bucket: ${{ env.OBS_BUCKET }}
-              access-key: ${{ secrets.NIGHTLY_OBS_AK }}
-              secret-key: ${{ secrets.NIGHTLY_OBS_SK }}
-              artifact-path: dist/a5/*.whl
-              object-prefix: ${{ env.OBS_PREFIX_A5 }}
-              if-no-files-found: error
-          - name: verify both uploads and remove previous nightly wheels
-            env:
-              NIGHTLY_OBS_AK: ${{ secrets.NIGHTLY_OBS_AK }}
-              NIGHTLY_OBS_SK: ${{ secrets.NIGHTLY_OBS_SK }}
-            run: python -B .gitcode/scripts/nightly_publish.py finalize
+            run: python -B .gitcode/scripts/nightly_publish.py verify-publish

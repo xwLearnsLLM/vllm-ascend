@@ -40,6 +40,7 @@ jobs:
   build:
     name: build
     select: selected_by_default
+    if: ${{ inputs.wheel_path == '' || atomgit.ref_name == 'master' }}
     runs-on: [ self-hosted, "${{ inputs.runs_on_pool }}", "${{ inputs.runs_on_arch }}", "${{ inputs.runs_on_spec }}" ]
     container:
       image: ${{ inputs.docker_image }}
@@ -63,7 +64,21 @@ jobs:
           set -e
           git submodule update --init -- 3rdparty/catlass
           test -f 3rdparty/catlass/CMakeLists.txt
+      - name: download Version plan
+        if: ${{ inputs.wheel_path != '' }}
+        uses: download-artifact
+        with:
+          name: nightly-plan
+          path: .
+      - name: build Version wheel
+        id: version
+        if: ${{ inputs.wheel_path != '' }}
+        env:
+          SOC: ${{ inputs.soc }}
+          EXPECTED_SHA: ${{ atomgit.sha }}
+        run: bash .gitcode/scripts/nightly_build.sh
       - name: prepare python env
+        if: ${{ inputs.wheel_path == '' }}
         run: |
           set -e
           python -V
@@ -76,8 +91,8 @@ jobs:
             python -m pip install --no-cache-dir "torch-npu==2.10.0.post7"
           python -c "import torch; from importlib.metadata import version; print('torch', torch.__version__, 'torch-npu', version('torch-npu'))"
       - name: build
+        if: ${{ inputs.wheel_path == '' }}
         env:
-          WHEEL_PATH: ${{ inputs.wheel_path }}
           FLASHINFER_AOT_SOCS: ${{ inputs.soc }}
           FLASHINFER_NPU_BUILD_JOBS: ${{ inputs.build_jobs }}
         run: |
@@ -95,14 +110,7 @@ jobs:
             rm -f "$tmp_script"
             trap - EXIT
           fi
-          if [ -n "$WHEEL_PATH" ]; then
-            FLASHINFER_BUILD_DATE=$(TZ=Asia/Shanghai date +%Y%m%d)
-            export FLASHINFER_BUILD_DATE
-            set -- python -B -m flashinfer.aot.wheels --soc "$FLASHINFER_AOT_SOCS" --output-dir dist
-          else
-            set -- python setup.py build
-          fi
-          "$@" || {
+          python setup.py build || {
             status=$?
             log_dir="${FLASHINFER_NPU_CACHE_DIR:-$HOME/.cache/flashinfer}/jit/.logs"
             echo "Build failed (exit $status). Checking $log_dir"
@@ -131,4 +139,15 @@ jobs:
           secret-key: ${{ secrets.CI_ARTIFACTS_STAGING_SK }}
           artifact-path: ${{ inputs.wheel_path }}
           object-prefix: pypi/packages/ascend/repos/pypi/nightly/flashinfer-ascend/
+          if-no-files-found: error
+      - name: Upload Version checksums and UT dependencies
+        if: ${{ inputs.wheel_path != '' }}
+        uses: obs-upload
+        with:
+          endpoint: https://obs.cn-southwest-2.myhuaweicloud.com
+          bucket: ascend-ci-artifacts-staging
+          access-key: ${{ secrets.CI_ARTIFACTS_STAGING_AK }}
+          secret-key: ${{ secrets.CI_ARTIFACTS_STAGING_SK }}
+          artifact-path: ci/*
+          object-prefix: pypi/packages/ascend/repos/pypi/nightly/flashinfer-ascend/ci/${{ steps.version.outputs.version }}/
           if-no-files-found: error

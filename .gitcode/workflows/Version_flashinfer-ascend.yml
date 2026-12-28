@@ -11,9 +11,43 @@ concurrency:
   enable: true
 
 permissions:
+  project: read
   repository: read
 
 stages:
+  plan:
+    name: Plan Version batch
+    select: selected_by_default
+    jobs:
+      Plan_version:
+        name: Plan Version wheels
+        if: ${{ atomgit.ref_name == 'master' }}
+        runs-on: [ self-hosted, version, x86, "cpu=16" ]
+        container:
+          image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.3.0-beta.2-950-ubuntu22.04-py3.12
+        env:
+          EXPECTED_SHA: ${{ atomgit.sha }}
+          SOURCE_REF: ${{ atomgit.ref_name }}
+        steps:
+          - name: checkout
+            uses: checkout
+            with:
+              fetch-depth: 1
+          - name: install OBS SDK
+            run: python -m pip install --no-cache-dir esdk-obs-python==3.26.6 certifi
+          - name: select wheel version and CANN snapshot
+            env:
+              CI_ARTIFACTS_STAGING_AK: ${{ secrets.CI_ARTIFACTS_STAGING_AK }}
+              CI_ARTIFACTS_STAGING_SK: ${{ secrets.CI_ARTIFACTS_STAGING_SK }}
+            run: python -B .gitcode/scripts/nightly_publish.py plan
+          - name: share build plan
+            uses: upload-artifact
+            with:
+              name: nightly-plan
+              path: plan.json
+              if-no-files-found: error
+              overwrite: true
+
   stage_1:
     name: Package
     select: selected_by_default
@@ -24,7 +58,7 @@ stages:
         with:
           runs_on_pool: "version"
           runs_on_arch: "arm"
-          docker_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.2.2-910b-ubuntu22.04-py3.12
+          docker_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.3.0-beta.2-910b-ubuntu22.04-py3.12
           soc: "Ascend910B"
           wheel_path: dist/flashinfer_ascend_a2-*_aarch64.whl
 
@@ -44,7 +78,7 @@ stages:
         with:
           runs_on_pool: "version"
           runs_on_arch: "arm"
-          docker_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.2.2-950-ubuntu22.04-py3.12
+          docker_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.3.0-beta.2-950-ubuntu22.04-py3.12
           soc: "Ascend950"
           wheel_path: dist/flashinfer_ascend_a5-*_aarch64.whl
 
@@ -54,7 +88,7 @@ stages:
         with:
           runs_on_pool: "version"
           runs_on_arch: "x86"
-          docker_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.2.2-910b-ubuntu22.04-py3.12
+          docker_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.3.0-beta.2-910b-ubuntu22.04-py3.12
           soc: "Ascend910B"
           wheel_path: dist/flashinfer_ascend_a2-*_x86_64.whl
 
@@ -74,6 +108,47 @@ stages:
         with:
           runs_on_pool: "version"
           runs_on_arch: "x86"
-          docker_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.2.2-950-ubuntu22.04-py3.12
+          docker_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.3.0-beta.2-950-ubuntu22.04-py3.12
           soc: "Ascend950"
           wheel_path: dist/flashinfer_ascend_a5-*_x86_64.whl
+
+  stage:
+    name: Stage complete Version batch
+    select: selected_by_default
+    jobs:
+      Stage_version:
+        name: Verify and stage wheels
+        if: ${{ atomgit.ref_name == 'master' }}
+        runs-on: [ self-hosted, version, x86, "cpu=16" ]
+        container:
+          image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.3.0-beta.2-950-ubuntu22.04-py3.12
+        env:
+          EXPECTED_SHA: ${{ atomgit.sha }}
+          SOURCE_REF: ${{ atomgit.ref_name }}
+        steps:
+          - name: checkout
+            uses: checkout
+            with:
+              fetch-depth: 1
+          - name: install OBS SDK
+            run: python -m pip install --no-cache-dir esdk-obs-python==3.26.6 certifi
+          - name: download Version plan
+            uses: download-artifact
+            with:
+              name: nightly-plan
+              path: .
+          - name: verify all staged files and prepare ready.json
+            env:
+              CI_ARTIFACTS_STAGING_AK: ${{ secrets.CI_ARTIFACTS_STAGING_AK }}
+              CI_ARTIFACTS_STAGING_SK: ${{ secrets.CI_ARTIFACTS_STAGING_SK }}
+            run: python -B .gitcode/scripts/nightly_publish.py stage
+          - name: mark the verified batch ready
+            uses: obs-upload
+            with:
+              endpoint: https://obs.cn-southwest-2.myhuaweicloud.com
+              bucket: ascend-ci-artifacts-staging
+              access-key: ${{ secrets.CI_ARTIFACTS_STAGING_AK }}
+              secret-key: ${{ secrets.CI_ARTIFACTS_STAGING_SK }}
+              artifact-path: ready.json
+              object-prefix: pypi/packages/ascend/repos/pypi/nightly/flashinfer-ascend/ci/
+              if-no-files-found: error
