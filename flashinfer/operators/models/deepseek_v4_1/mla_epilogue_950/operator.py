@@ -95,6 +95,18 @@ def infer(arguments, layouts):
     if layouts is not None:
         for name in INPUT_NAMES:
             if name in layouts and layouts[name] != "ND":
+                # Continuous FP32 rope tables may retain an NCHW physical descriptor
+                # after the caller flattens them to [T, 64].  Cast only these two
+                # tables so the kernel receives ND without changing the API or data.
+                if name in ("rope_sin", "rope_cos") and x.device.type == "npu":
+                    import torch_npu
+
+                    src = arguments[name]
+                    if torch_npu.get_npu_format(src) == 0:
+                        dense = torch_npu.npu_format_cast(src, 2)
+                        if torch_npu.get_npu_format(dense) == 2:
+                            arguments[name] = dense
+                            continue
                 raise ValueError("%s requires ND physical layout" % name)
 
     return Invocation(

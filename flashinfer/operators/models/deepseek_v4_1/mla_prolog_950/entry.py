@@ -4,13 +4,47 @@ from flashinfer.operators.models.deepseek_v4_1.mla_prolog_950.operator import (
     DEFAULT_NORM_EPS,
     INPUT_NAMES,
     OP,
+    _input_specs,
     _validate_norm_eps,
 )
 from flashinfer.operators.models.deepseek_v4_1.mla_prolog_950.operator import (
     infer as _infer,
 )
 
-__all__ = ["mla_prolog_950"]
+__all__ = ["mla_prolog_950", "prepare_mla_prolog_950_weights"]
+
+
+def prepare_mla_prolog_950_weights(wqa, wqb, wkv, descale_wqa, descale_wqb, descale_wkv):
+    """Prepare the six ND tensors once at model load, in mla_prolog_950 argument order.
+
+    Accept logical FP8 tensors or their uint8 byte representations on one CPU or NPU.
+    Scales may also be flattened to [out, in // 32]. Reuse canonical storage and
+    materialize only strided or offset views. No quantization or weight cache.
+    """
+    import torch
+
+    sources = (wqa, wqb, wkv, descale_wqa, descale_wqb, descale_wkv)
+    prepared = []
+    for name, value, (shape, dtype_name) in zip(INPUT_NAMES[2:8], sources, _input_specs(1)[2:8], strict=True):
+        dtype = getattr(torch, dtype_name)
+        if not isinstance(value, torch.Tensor) or value.dtype not in (dtype, torch.uint8):
+            raise TypeError(f"{name} must be {dtype} or its uint8 byte representation")
+        if value.device != wqa.device or value.device.type not in ("cpu", "npu", "privateuseone"):
+            raise ValueError("all six tensors must be on the same CPU or NPU")
+        if tuple(value.shape) != shape and not (len(shape) == 3 and tuple(value.shape) == (shape[0], shape[1] * 2)):
+            raise ValueError(f"{name} must have shape {shape} or equivalent flattened scale pairs")
+        if value.device.type != "cpu":
+            import torch_npu
+
+            if torch_npu.get_npu_format(value) not in (0, 2):
+                value = torch_npu.npu_format_cast(value, 2)
+        if not value.is_contiguous() or value.storage_offset():
+            # Preserve every E4M3/E8M0 bit, including non-finite encodings.
+            value = value.view(torch.uint8).clone(memory_format=torch.contiguous_format)
+        if value.dtype != dtype:
+            value = value.view(dtype)
+        prepared.append(value if tuple(value.shape) == shape else value.view(shape))
+    return tuple(prepared)
 
 
 def _arguments(
@@ -188,7 +222,7 @@ def mla_prolog_950(
 ):
     """Return (q_out, qr_out, descale_qr_out) and update the addressed paged KV cache rows in place.
 
-    ``q_out`` is BF16 ``[T, 64, 512]``, ``qr_out`` is BF16 ``[T, 1280]`` and
+    ``q_out`` is BF16 ``[T, 64, 512]``, ``qr_out`` is float8_e4m3fn ``[T, 1280]`` and
     ``descale_qr_out`` is float8_e8m0fnu ``[T, 40]`` carrying the E8M0 QR scales.
     ``cache_index[T]`` holds flattened cache slot numbers; negative and
     out-of-range values skip that token's cache write. ``norm_eps`` defaults to ``1e-6`` and must be finite and positive.

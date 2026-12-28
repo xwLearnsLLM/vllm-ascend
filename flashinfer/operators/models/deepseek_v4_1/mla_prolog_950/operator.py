@@ -51,6 +51,7 @@ INPUT_DTYPES = (
     "int64",
     _FP8,
 )
+INPUT_DTYPES_I32 = (*INPUT_DTYPES[:-2], "int32", _FP8)
 
 
 def valid_kv_cache_shape(shape):
@@ -111,8 +112,10 @@ def _validate_inputs(arguments, *, require_npu=False):
     if require_npu and x.device.type not in ("npu", "privateuseone"):
         raise ValueError("mla_prolog_950 requires an Ascend NPU tensor")
     for name, tensor, (shape, dtype) in zip(INPUT_NAMES, tensors, _input_specs(tokens)):
-        if not isinstance(tensor, torch.Tensor) or tensor.dtype != getattr(torch, dtype):
-            raise TypeError(f"{name} must be a {dtype} tensor")
+        allowed = (torch.int32, torch.int64) if name == "cache_index" else (getattr(torch, dtype),)
+        if not isinstance(tensor, torch.Tensor) or tensor.dtype not in allowed:
+            expected = "int32 or int64" if name == "cache_index" else dtype
+            raise TypeError(f"{name} must be a {expected} tensor")
         valid_shape = valid_kv_cache_shape(tensor.shape) if shape is None else tuple(tensor.shape) == shape
         if not valid_shape or tensor.device != x.device:
             expected = f"[P,B,1,{KV_CACHE_ROW_BYTES}] with P and B positive" if shape is None else shape
@@ -149,7 +152,7 @@ def infer(arguments, layouts):
         tensors,
         (
             OutputSpec((tokens, Q_HEADS, HEAD_DIM), "bfloat16", x.device),
-            OutputSpec((tokens, Q_LORA), "bfloat16", x.device),
+            OutputSpec((tokens, Q_LORA), _FP8, x.device),
             OutputSpec((tokens, Q_LORA // 32), "float8_e8m0fnu", x.device),
         ),
         {"norm_eps": float(norm_eps)},
@@ -187,7 +190,7 @@ OPERATOR = OperatorDefinition(
     description=(
         "DeepSeek V4.1 MLA prolog 950: computes MXFP8 QA, KV and QB projections from prequantized "
         "activations with RMSNorm, MXFP8 QR dynamic quantization, interleaved tail RoPE and paged "
-        "KV cache updates. Returns BF16 q_out, BF16 qr_out and E8M0 descale_qr_out. Valid cache "
+        "KV cache updates. Returns BF16 q_out, E4M3FN qr_out and E8M0 descale_qr_out. Valid cache "
         "indices must be unique; negative and out-of-range indices skip the cache write. "
         "Model dimensions are H=5120, R=1280, N=64 and D=512."
     ),

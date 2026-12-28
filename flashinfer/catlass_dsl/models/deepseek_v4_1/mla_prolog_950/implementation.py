@@ -3,6 +3,7 @@
 from flashinfer.operators.author_api import CatlassDslImplementation, PythonKernel, Support
 from flashinfer.operators.models.deepseek_v4_1.mla_prolog_950.operator import (
     INPUT_DTYPES,
+    INPUT_DTYPES_I32,
     KV_CACHE_ROW_BYTES,
     OPERATOR,
     OUTPUT_NAMES,
@@ -14,7 +15,7 @@ from flashinfer.runtime.schema import GraphReplaySpec
 from .runner import CatlassDslMlaProlog950Runner
 
 _KERNEL_ID = "catlass_dsl/deepseek_v4_1/mla_prolog_950/Ascend950"
-_OUTPUT_DTYPES = ("bfloat16", "bfloat16", "float8_e8m0fnu")
+_OUTPUT_DTYPES = ("bfloat16", "float8_e4m3fn", "float8_e8m0fnu")
 _GRAPH_REPLAY = GraphReplaySpec(
     validated_kernel_id=_KERNEL_ID,
     validation_tests=(
@@ -35,7 +36,7 @@ def _admit_model(signature):
         return ("mla_prolog_950 requires its complete fixed Tensor signature",)
     if any(layout not in ("ND", "") for layout in signature.physical_layouts):
         return ("mla_prolog_950 requires ND inputs",)
-    if tuple(signature.dtypes[: len(INPUT_DTYPES)]) != INPUT_DTYPES:
+    if tuple(signature.dtypes[: len(INPUT_DTYPES)]) not in (INPUT_DTYPES, INPUT_DTYPES_I32):
         return ("mla_prolog_950 requires the fixed MXFP8 model dtypes",)
     shapes = tuple(signature.shapes[: len(INPUT_DTYPES)])
     tokens = shapes[0][0] if shapes and shapes[0] else 0
@@ -73,7 +74,7 @@ IMPLEMENTATION = CatlassDslImplementation(
     kernel_id=_KERNEL_ID,
     target_soc="Ascend950",
     support=Support(
-        dtypes=tuple(dict.fromkeys(INPUT_DTYPES)),
+        dtypes=(*dict.fromkeys(INPUT_DTYPES), "int32"),
         soc_models=("Ascend950",),
         specializations=(("tensor_contract", ("supported",)),),
         cases=(

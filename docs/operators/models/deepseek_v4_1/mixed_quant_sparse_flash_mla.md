@@ -33,6 +33,7 @@ out, lse = mixed_quant_sparse_flash_mla(
     seqused_cmp_kv=None,
     cmp_topk_length=None,
     sinks=None,
+    ori_topk_length=None,
     *,
     cmp_ratio=1,
     ori_mask_mode=0,
@@ -73,11 +74,12 @@ $$
 \begin{cases}
 l=0,\ h_r=K, & \texttt{ori\_mask\_mode}=0,\\
 l=0,\ h_r=\min(K,\max(0,h)), & \texttt{ori\_mask\_mode}=3,\\
-l=\max(0,h-(W_l+1)),\ h_r=\min(K,h+\max(0,W_r)), & \texttt{ori\_mask\_mode}=4,
+l=\max(0,h-(W_l+1)),\ h_r=\min(K,h+\max(0,W_r)), & \texttt{ori\_mask\_mode}=4,\\
+l=\max(0,K-Q-W_l),\ h_r=K, & \texttt{ori\_mask\_mode}=5.
 \end{cases}
 $$
 
-其中 $W_l=\texttt{ori\_win\_left}$、$W_r=\texttt{ori\_win\_right}$。
+其中 $W_l=\texttt{ori\_win\_left}$、$W_r=\texttt{ori\_win\_right}$。传入 `ori_topk_length` 时，记第 $t$ 个 query 行对应值为 $L_t\ge0$，在上述区间基础上进一步将左边界收紧为 $l\leftarrow\max(l,\ h_r-\max(0,L_t))$，即该行原始分支最多保留从右边界 $h_r$ 向左数 $L_t$ 条 KV（$L_t=0$ 时该行原始分支为空）。该可选输入仅支持 `layout_q="TND"`、`layout_kv="PA_BBND"`、`ori_mask_mode=4`、`ori_win_right=0`、$0\le\texttt{ori\_win\_left}<128$、$H=64$；为 `None` 时行为与不传一致。
 
 当传入 `cmp_kv` 时，第 $t$ 个 query token 从 `cmp_sparse_indices[t]` 取前 $k_t$ 项（$k_t$ 取 `cmp_topk_length[t]` 与 topk 宽度的较小值，未提供 `cmp_topk_length` 时取 topk 宽度），忽略负索引；索引按压缩侧分页表换算为物理记录位置。`cmp_mask_mode=3` 时进一步保留满足 $0\le j<\max(0,\lfloor h/\texttt{cmp\_ratio}\rfloor)$ 的索引。
 
@@ -90,22 +92,26 @@ D^{-1/2}, & \texttt{softmax\_scale}\text{ 为 }\mathtt{None}\text{ 或 }0.0,\\
 \end{cases}
 $$
 
-注意力分数为 $s_{t,h,j}=\lambda\langle q_{t,h},k_j\rangle$。设有 `sinks` 时 $g_h=\texttt{sinks}[h]$，否则不引入 sink 项；令
+注意力分数为 $s_{t,h,j}=\lambda\langle q_{t,h},k_j\rangle$。设有 `sinks` 时 $g_h=\texttt{sinks}[h]$；令
 
 $$
 m_{t,h}=\max_{j\in\mathcal V_t}s_{t,h,j},\qquad
-d_{t,h}=\sum_{j\in\mathcal V_t}\exp(s_{t,h,j}-m_{t,h}),
+d_{t,h}=\sum_{j\in\mathcal V_t}\exp(s_{t,h,j}-m_{t,h}),\qquad
+\mathrm{lse}_{t,h}=m_{t,h}+\ln d_{t,h}.
 $$
 
-有 `sinks` 时取 $m_{t,h}=\max\left(\max_{j\in\mathcal V_t}s_{t,h,j},g_h\right)$、
-$d_{t,h}=\sum_{j\in\mathcal V_t}\exp(s_{t,h,j}-m_{t,h})+\exp(g_h-m_{t,h})$。则
+`attn_sink` 只缩放输出，不参与 $\mathrm{lse}_{t,h}$ 与 `max_logits`：
 
 $$
-p_{t,h,j}=\frac{\exp(s_{t,h,j}-m_{t,h})}{d_{t,h}},\qquad
-o_{t,h}=\operatorname{cast}_q\left(\sum_{j\in\mathcal V_t}p_{t,h,j}k_j\right).
+o_{t,h}=\operatorname{cast}_q\left(
+\frac{1}{1+\exp(g_h-\mathrm{lse}_{t,h})}
+\sum_{j\in\mathcal V_t}\frac{\exp(s_{t,h,j}-m_{t,h})}{d_{t,h}}k_j
+\right)
 $$
 
-`return_softmax_lse=True` 时返回 $\mathrm{lse}_{t,h}=m_{t,h}+\ln d_{t,h}$；否则 `lse` 为形状 `(0,)` 的空 FP32 张量。
+（无 `sinks` 时省略缩放因子）。当行内可见 KV 集合 $\mathcal V_t$ 为空（如 `cmp_topk_length=0`、稀疏索引全无效或原始可见窗口为空）时，输出为 0、$\mathrm{lse}_{t,h}=+\infty$、`max_logits` 为 $-\infty$。
+
+`return_softmax_lse=True` 时返回 $\mathrm{lse}_{t,h}$；否则 `lse` 为形状 `(0,)` 的空 FP32 张量。若调用方通过 `out=(out_buf, lse_stats)` 预分配形状为 `[2, T, H]` 的 `lse_stats`，则 `lse_stats[0]` 写回可见 logits 逐行最大值 `max_logits`、`lse_stats[1]` 写回 $\mathrm{lse}$（与 FlashMLA prefill 返回顺序一致）；`lse_stats` 为 `[T, H]` 时行为不变。
 
 **伪代码如下：**
 
@@ -115,7 +121,8 @@ def mixed_quant_sparse_flash_mla(q, ori_kv, cmp_kv=None, cmp_sparse_indices=None
                                  cu_seqlens_q=None, cu_seqlens_ori_kv=None,
                                  cu_seqlens_cmp_kv=None, seqused_q=None,
                                  seqused_ori_kv=None, seqused_cmp_kv=None,
-                                 cmp_topk_length=None, sinks=None, *,
+                                 cmp_topk_length=None, sinks=None,
+                                 ori_topk_length=None, *,
                                  cmp_ratio=1, ori_mask_mode=0,
                                  cmp_mask_mode=0, ori_win_left=-1, ori_win_right=-1,
                                  layout_q="TND", layout_kv="PA_BBND",
@@ -126,12 +133,14 @@ def mixed_quant_sparse_flash_mla(q, ori_kv, cmp_kv=None, cmp_sparse_indices=None
     kv_all = concat(k_ori, k_cmp) if k_cmp is not None else k_ori
     lse = empty_like(out, dtype=float32) if return_softmax_lse else empty
     for each query row t and head h:
-        visible = visible_ori(t, ori_mask_mode, ori_win_left, ori_win_right)
+        visible = visible_ori(t, ori_mask_mode, ori_win_left, ori_win_right, ori_topk_length)
         if k_cmp is not None:
             visible = visible + visible_cmp(t, cmp_sparse_indices,
                                             cmp_topk_length, cmp_ratio, cmp_mask_mode)
         scores = scale(softmax_scale) * q[t, h] @ kv_all[visible].T
-        probs, lse[t, h] = softmax_with_sinks(scores, sinks)
+        probs, lse[t, h] = softmax(scores)  # max_logits[t,h] / lse[t,h] 仅基于可见 KV
+        if sinks is not None:
+            probs = probs * sigmoid(lse[t, h] - sinks[h])  # sink 只缩放输出
         out[t, h] = sum(probs * kv_all[visible])
     return out, lse
 ```
@@ -180,28 +189,29 @@ def mixed_quant_sparse_flash_mla(q, ori_kv, cmp_kv=None, cmp_sparse_indices=None
 | `seqused_cmp_kv` | `[B]` | int32 | ND | `layout_kv="PA_BBND"` 且传入 `cmp_kv` 时必选 |
 | `cmp_topk_length` | `[T]` | int32 | ND | 可选，每个 query token 的有效 top-k 长度 |
 | `sinks` | `[H]` | float32 | ND | 可选，逐 head attention sink 偏置 |
+| `ori_topk_length` | `[T, 1]` | int32 | ND | 可选，逐 query 行限制原始分支从右边界向左可见的 KV 条数（$L_t$）；仅支持 `layout_q="TND"`、`layout_kv="PA_BBND"`、`ori_mask_mode=4`、`ori_win_right=0`、`0 ≤ ori_win_left < 128` 且 `H=64`；默认 `None` 时保持原窗口语义 |
 
 ### 输出
 
 | 参数 | 形状 | 数据类型 | 格式 | 说明 |
 | --- | --- | --- | :---: | --- |
 | `out` | 与 `q` 同形状 | 与 `q` 相同（bfloat16 / float16） | ND | 注意力输出 |
-| `lse` | `[T, H]`（`return_softmax_lse=True`）或 `(0,)` | float32 | ND | 标准 log-sum-exp（含 sink）；为假时为空张量 |
+| `lse` | `[T, H]`（`return_softmax_lse=True`）或 `(0,)` | float32 | ND | 可见 logits 的标准 log-sum-exp（不含 sink）；为假时为空张量。若 `out=(out, lse_stats)` 传入 `[2, T, H]` 缓冲，则返回该缓冲且 `[0]=max_logits, [1]=lse` |
 
 ### 属性
 
 | 属性 | 类型 | 默认值 | 约束 |
 | --- | --- | --- | --- |
 | `cmp_ratio` | int64 | `1` | `1` 或 `2` |
-| `ori_mask_mode` | int64 | `0` | `0`、`3` 或 `4` |
-| `cmp_mask_mode` | int64 | `0` | `0` 或 `3`；未传 `cmp_kv` 时须为 `0`；`3` 要求 `ori_mask_mode` 为 `3` 或 `4` |
-| `ori_win_left` | int64 | `-1` | `ori_mask_mode=4` 时须为非负；其他模式忽略 |
+| `ori_mask_mode` | int64 | `0` | `0`、`3`、`4` 或 `5`（`5` 为请求级固定后缀窗口） |
+| `cmp_mask_mode` | int64 | `0` | `0` 或 `3`；未传 `cmp_kv` 时须为 `0`；`3` 要求 `ori_mask_mode` 为 `3`、`4` 或 `5` |
+| `ori_win_left` | int64 | `-1` | `ori_mask_mode=4` 或 `5` 时须为非负；其他模式忽略 |
 | `ori_win_right` | int64 | `-1` | `ori_mask_mode=4` 时须为非负；其他模式忽略 |
 | `layout_q` | str | `"TND"` | `"TND"` 或 `"BSND"` |
 | `layout_kv` | str | `"PA_BBND"` | `"PA_BBND"`、`"TND"` 或 `"BSND"`；非分页布局时须与 `layout_q` 相同 |
 | `softmax_scale` | float64 | `0.0` | `None` 或 `0.0` 时取 $D^{-1/2}$，其余须为正数 |
 | `return_softmax_lse` | bool | `False` | 是否返回 `lse` |
-| `out` | tuple[Tensor] / None | `None` | 按 `(out, lse)` 顺序提供预分配输出 |
+| `out` | tuple[Tensor] / None | `None` | 按 `(out, lse)` 顺序提供预分配输出；`return_softmax_lse=True` 且 `lse` 缓冲形状为 `[2, T, H]` 时，`[0]` 写 `max_logits`、`[1]` 写 `lse` |
 | `backend` | str | `None` | 指定执行后端 |
 | `kernel_id` | str | `None` | 指定具体 kernel ID |
 
@@ -213,7 +223,8 @@ def mixed_quant_sparse_flash_mla(q, ori_kv, cmp_kv=None, cmp_sparse_indices=None
 - `layout_q` 取 `"TND"` 或 `"BSND"`；`layout_kv` 取 `"PA_BBND"`、`"TND"` 或 `"BSND"`；非分页布局时 `layout_q == layout_kv`。
 - `layout_kv="PA_BBND"` 时必须提供对应 block table 与 `seqused_*`；`layout_kv="TND"` 时必须提供对应 `cu_seqlens_*` 或 `seqused_*`。
 - 传入 `cmp_kv` 时必须提供 `cmp_sparse_indices`（CSA 路径）；省略 `cmp_kv` 时 `cmp_sparse_indices` 须为 `None` 且 `cmp_mask_mode=0`（SWA 路径）。
-- `cmp_ratio` 只能为 `1` 或 `2`；`cmp_mask_mode` 只能为 `0` 或 `3`；`ori_mask_mode=4` 时必须提供非负的 `ori_win_left`/`ori_win_right`；`softmax_scale` 除 `None`/`0.0` 外必须为正数。
+- `cmp_ratio` 只能为 `1` 或 `2`；`cmp_mask_mode` 只能为 `0` 或 `3`；`ori_mask_mode=4` 时必须提供非负的 `ori_win_left`/`ori_win_right`；`ori_mask_mode=5` 时必须提供非负的 `ori_win_left`（`ori_win_right` 忽略）；`softmax_scale` 除 `None`/`0.0` 外必须为正数。
+- `ori_topk_length` 非空时必须为连续 int32 `[T, 1]`（`T` 为 query 行总数）且与 `q` 同设备，并满足 `layout_q="TND"`、`layout_kv="PA_BBND"`、`ori_mask_mode=4`、`ori_win_right=0`、`0 ≤ ori_win_left < 128`、`H=64`；其值非负，`0` 表示该 query 行原始 KV 可见集合为空（无压缩分支可见项时该行输出 0、`lse=+inf`、`max_logits=-inf`）。该输入为新增可选参数，默认 `None`，不传时与旧接口行为一致。
 - `cmp_sparse_indices` 必须为 int32、每个 query token 一行且 `topk ≥ 1`；`cmp_topk_length` 非空时每个 query token 一个长度。
 - `ori_kv` 必须为 `ORI=528` 字节记录，`cmp_kv` 必须为 `CMP=288` 字节记录；分页记录要求 token 页大小至少为 1。
 - `cmp_topk_length` 必须为 int32 且元素数等于 query token 总数；`sinks` 形状必须为 `[H]`。

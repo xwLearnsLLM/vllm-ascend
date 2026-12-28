@@ -13,8 +13,6 @@ class CatlassMixedQuantSparseFlashMlaRunner:
 
     def __init__(self, _descriptor):
         self._lock = Lock()
-        self._prepared = None
-        self._signature = None
 
     @staticmethod
     def _inputs(
@@ -32,6 +30,7 @@ class CatlassMixedQuantSparseFlashMlaRunner:
         seqused_cmp_kv,
         cmp_topk_length,
         sinks,
+        ori_topk_length,
     ):
         return (
             q,
@@ -48,6 +47,7 @@ class CatlassMixedQuantSparseFlashMlaRunner:
             seqused_cmp_kv,
             cmp_topk_length,
             sinks,
+            ori_topk_length,
         )
 
     @staticmethod
@@ -76,16 +76,13 @@ class CatlassMixedQuantSparseFlashMlaRunner:
             "return_softmax_lse": bool(return_softmax_lse),
         }
 
-    def _matching(self, inputs, options, out):
-        return (
-            self._signature is not None
-            and self._prepared.on_current_stream()
-            and self._signature[2] is out
-            and all(left is right for left, right in zip(self._signature[0], inputs))
-            and self._signature[1] == options
-        )
+    @staticmethod
+    def _lse_with_max(return_softmax_lse, lse):
+        """扩展 lse 输出约定：预分配 [2, T, H] 缓冲时同时写回 max_logits 与 lse。"""
+        return bool(return_softmax_lse and lse is not None and lse.dim() == 3 and int(lse.shape[0]) == 2)
 
-    def _prepare(self, inputs, options, out):
+    @staticmethod
+    def _prepare(inputs, options, out, lse_with_max):
         q, *rest = inputs
         ori_kv = inputs[1]
         if ori_kv is None or int(ori_kv.shape[-1]) != 528:
@@ -93,9 +90,8 @@ class CatlassMixedQuantSparseFlashMlaRunner:
         from .kernels import prepare_run_records
 
         run_options = dict(options)
-        # lse 开关由调用方经 options 传入（纳入 signature 以区分 plan 缓存）。
         want_lse = bool(run_options.pop("return_softmax_lse", False))
-        self._prepared = prepare_run_records(
+        return prepare_run_records(
             q,
             out=out,
             **dict(
@@ -114,15 +110,15 @@ class CatlassMixedQuantSparseFlashMlaRunner:
                         "seqused_cmp_kv",
                         "cmp_topk_length",
                         "sinks",
+                        "ori_topk_length",
                     ),
                     rest,
                 ),
                 **run_options,
                 return_softmax_lse=want_lse,
+                lse_with_max=bool(want_lse and lse_with_max),
             ),
         )
-        self._signature = (inputs, options, out)
-        return self._prepared
 
     def __call__(
         self,
@@ -140,6 +136,7 @@ class CatlassMixedQuantSparseFlashMlaRunner:
         seqused_cmp_kv,
         cmp_topk_length,
         sinks,
+        ori_topk_length=None,
         out=None,
         lse=None,
         *,
@@ -178,6 +175,7 @@ class CatlassMixedQuantSparseFlashMlaRunner:
             seqused_cmp_kv,
             cmp_topk_length,
             sinks,
+            ori_topk_length,
         )
         options = self._options(
             cmp_ratio,
@@ -191,10 +189,16 @@ class CatlassMixedQuantSparseFlashMlaRunner:
             topk_value_mode=topk_value_mode,
             return_softmax_lse=return_softmax_lse,
         )
+        lse_with_max = self._lse_with_max(return_softmax_lse, lse)
 
         def _result(prepared):
             if return_softmax_lse and lse is not None and lse.numel() > 0:
-                lse.copy_(prepared.lse)
+                if lse_with_max:
+                    # 扩展契约：[2, T, H]，[0]=max_logits，[1]=lse，与 FlashMLA prefill 返回顺序一致。
+                    lse[0].copy_(prepared.max_logits)
+                    lse[1].copy_(prepared.lse)
+                else:
+                    lse.copy_(prepared.lse)
             if out is not None:
                 return (out, lse) if return_softmax_lse else out
             if return_softmax_lse:
@@ -203,9 +207,6 @@ class CatlassMixedQuantSparseFlashMlaRunner:
 
         with torch.npu.device(q.device):
             with self._lock:
-                matching = self._matching(inputs, options, out)
-                if not matching:
-                    prepared = self._prepare(inputs, dict(options), out)
-                    return _result(prepared)
-                self._prepared.run()
-                return _result(self._prepared)
+                # Preparing already launches once. Keep the plan local so the
+                # registry's long-lived runner cannot pin the previous layer.
+                return _result(self._prepare(inputs, options, out, lse_with_max))

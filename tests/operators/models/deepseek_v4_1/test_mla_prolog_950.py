@@ -1,5 +1,6 @@
 """Acceptance for deepseek_v4_1.mla_prolog_950: public namespace, numerical cases and graph capture."""
 
+from contextlib import nullcontext
 from dataclasses import replace
 
 import pytest
@@ -29,7 +30,9 @@ KERNEL_ID = "catlass_dsl/deepseek_v4_1/mla_prolog_950/Ascend950"
 
 
 def _equal(torch, actual, expected):
-    if actual.dtype == torch.float8_e8m0fnu or expected.dtype == torch.float8_e8m0fnu:
+    if actual.dtype != expected.dtype:
+        return False
+    if actual.dtype in (torch.float8_e4m3fn, torch.float8_e8m0fnu):
         return torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
     return torch.equal(actual, expected)
 
@@ -78,6 +81,23 @@ def test_public_namespace_and_catalog():
     assert graph_requirements(KERNEL_ID) == (GraphCapability.CAPTURE_SAFE, ())
     assert descriptor.graph_replay.validated_kernel_id == KERNEL_ID
     assert descriptor.source.locator == "catlass_dsl/models/deepseek_v4_1/mla_prolog_950/kernels.py"
+
+
+@pytest.mark.parametrize("fake", (False, True))
+def test_qr_output_meta(fake):
+    import torch
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    spec = _smoke_signature(tokens=2, cache_shape=(1, 8, 1, 528))
+    with FakeTensorMode() if fake else nullcontext():
+        inputs = [
+            torch.empty(shape, device="meta", dtype=getattr(torch, dtype))
+            for shape, dtype in zip(spec.shapes, spec.dtypes, strict=True)
+        ]
+        q, qr, scale = flashinfer.deepseek_v4_1.mla_prolog_950(*inputs)
+        assert q.shape == (2, 64, 512) and q.dtype == torch.bfloat16
+        assert qr.shape == (2, 1280) and qr.dtype == torch.float8_e4m3fn
+        assert scale.shape == (2, 40) and scale.dtype == torch.float8_e8m0fnu
 
 
 def test_admission_and_dispatch(monkeypatch):
@@ -172,9 +192,11 @@ def test_norm_eps_is_applied(npu_runtime, tokens):
 
 
 @pytest.mark.requires_soc("Ascend950")
-def test_kv_cache_update_skip(npu_runtime):
+@pytest.mark.parametrize("index_dtype", ["int32", "int64"])
+def test_kv_cache_update_skip(npu_runtime, index_dtype):
     torch, torch_npu = npu_runtime
     args, options, expected, expected_cache = cases.sample_with_cache(torch, torch_npu, tokens=32)
+    args = (*args[:-2], args[-2].to(getattr(torch, index_dtype)), args[-1])
     outputs = flashinfer.deepseek_v4_1.mla_prolog_950(*args, **options)
     torch.npu.synchronize()
     for actual, reference, (atol, rtol) in zip(outputs, expected, cases.TOLERANCES, strict=True):
@@ -259,7 +281,7 @@ def test_kv_cache_contiguous_storage_offset(npu_runtime):
 
 @pytest.mark.real_compile
 @pytest.mark.requires_soc("Ascend950")
-@pytest.mark.parametrize("tokens,cube_limit", ((32, None), (129, None), (257, None), (32, 28)))
+@pytest.mark.parametrize("tokens,cube_limit", ((3, None), (32, None), (129, None), (257, None), (32, 28)))
 def test_strided_padded_kv_cache(monkeypatch, npu_runtime, tokens, cube_limit):
     torch, _ = npu_runtime
     from flashinfer.catlass_dsl.models.deepseek_v4_1.mla_prolog_950 import kernels as operator
@@ -360,29 +382,69 @@ def test_strided_padded_kv_cache_graph_replay(npu_runtime):
 
 @pytest.mark.real_compile
 @pytest.mark.requires_soc("Ascend950")
-def test_packed_weight_cache_keeps_multiple_weight_sets(npu_runtime):
+def test_weight_storage_across_prefill_and_decode(monkeypatch, npu_runtime):
     torch, _ = npu_runtime
     from flashinfer.catlass_dsl.models.deepseek_v4_1.mla_prolog_950 import kernels as operator
 
     device = torch.device("npu", torch.npu.current_device())
-    inputs_a = list(_make_constant_inputs(device, 32))
-    inputs_b = list(inputs_a)
-    for index in (2, 3, 4, 5, 6, 7):
-        inputs_b[index] = inputs_a[index].clone()
-    weight_indices = (2, 3, 4, 5, 7)
-    key_a = tuple(id(inputs_a[index]) for index in weight_indices)
-    key_b = tuple(id(inputs_b[index]) for index in weight_indices)
+    prepare = flashinfer.deepseek_v4_1.prepare_mla_prolog_950_weights
+    weights = _make_constant_inputs(device, 2)[2:8]
+    prepared = prepare(*weights)
+    assert all(a is b for a, b in zip(prepared, weights, strict=True))
+    expected = tuple(t.data_ptr() for t in weights)
+    observed = []
+    submit = operator._submit_raw
 
-    flashinfer.deepseek_v4_1.mla_prolog_950(*inputs_a)
-    entries = operator._PACKED_WEIGHTS[device.index]
-    entry_a = entries[key_a]
-    flashinfer.deepseek_v4_1.mla_prolog_950(*inputs_b)
-    entry_b = entries[key_b]
-    assert entry_a is not entry_b
-    flashinfer.deepseek_v4_1.mla_prolog_950(*inputs_a)
-    assert operator._PACKED_WEIGHTS[device.index] is entries
-    assert entries[key_a] is entry_a
-    assert entries[key_b] is entry_b
+    def check_storage(compiled, payload, tensors, *, block_num):
+        observed.append(tuple(tensors[i].data_ptr() for i in (1, 5, 18, 3, 7, 19)))
+        return submit(compiled, payload, tensors, block_num=block_num)
+
+    monkeypatch.setattr(operator, "_submit_raw", check_storage)
+    for tokens in (552, 438, 2, 552):
+        data = _make_constant_inputs(device, tokens)
+        flashinfer.deepseek_v4_1.mla_prolog_950(*data[:2], *prepared, *data[8:])
+    torch.npu.synchronize()
+    assert observed == [expected] * 4
+
+
+@pytest.mark.real_compile
+@pytest.mark.requires_soc("Ascend950")
+def test_weight_replacement_and_inplace_updates(npu_runtime):
+    torch, _ = npu_runtime
+    device = torch.device("npu", torch.npu.current_device())
+    inputs = list(_make_constant_inputs(device, 32))
+    original = inputs[3]
+    expected = flashinfer.deepseek_v4_1.mla_prolog_950(*inputs)[0]
+    assert torch.count_nonzero(expected.cpu()).item() > 0
+    inputs[3] = torch.zeros_like(original.view(torch.uint8)).view(torch.float8_e4m3fn)
+    assert torch.count_nonzero(flashinfer.deepseek_v4_1.mla_prolog_950(*inputs)[0].cpu()).item() == 0
+    inputs[3] = original
+    assert torch.equal(flashinfer.deepseek_v4_1.mla_prolog_950(*inputs)[0], expected)
+    inputs[2].view(torch.uint8).zero_()
+    assert torch.count_nonzero(flashinfer.deepseek_v4_1.mla_prolog_950(*inputs)[1].cpu().float()).item() == 0
+
+
+@pytest.mark.requires_soc("Ascend950")
+def test_prepare_mla_weights_preserves_bytes(npu_runtime):
+    torch, _ = npu_runtime
+    device = torch.device("npu", torch.npu.current_device())
+    prepare = flashinfer.deepseek_v4_1.prepare_mla_prolog_950_weights
+    weights = list(_make_constant_inputs(device, 2)[2:8])
+    raw = torch.arange(256, dtype=torch.uint8).repeat(512 * 20).view(5120, 512).to(device)
+    # Make a non-contiguous view on the target device, plus a flat scale view with an offset.
+    weights[2] = raw.t()
+    weights[3] = torch.full((1281, 160), 0x7F, device=device, dtype=torch.uint8)[1:]
+    prepared = prepare(*weights)
+    assert prepared[2].dtype == torch.float8_e4m3fn
+    assert prepared[3].dtype == torch.float8_e8m0fnu and prepared[3].shape == (1280, 80, 2)
+    for original, value in zip(weights, prepared, strict=True):
+        assert value.is_contiguous() and not value.storage_offset()
+        assert torch.equal(original.view(torch.uint8).cpu(), value.view(torch.uint8).cpu().view(original.shape))
+    assert all(a is b for a, b in zip(prepare(*prepared), prepared, strict=True))
+    with pytest.raises(ValueError, match="wqa"):
+        prepare(weights[0][:12], *weights[1:])
+    with pytest.raises(TypeError, match="descale_wkv"):
+        prepare(*weights[:5], weights[5].view(torch.uint8).float())
 
 
 @pytest.mark.real_compile
@@ -391,6 +453,9 @@ def test_packed_weight_cache_keeps_multiple_weight_sets(npu_runtime):
     "tokens,cores,dt_kernel",
     (
         (1, None, "_mla_prolog_950_dt_single"),
+        (3, None, "_mla_prolog_950_dt_single"),
+        (16, None, "_mla_prolog_950_dt_single"),
+        (17, None, "_mla_prolog_950_dt_single"),
         (32, None, "_mla_prolog_950_dt_single"),
         (64, None, "_mla_prolog_950_dt_single"),
         (96, None, "_mla_prolog_950_dt_single"),
@@ -443,6 +508,9 @@ def test_on_nondefault_stream(monkeypatch, npu_runtime, tokens, cores, dt_kernel
     original_submit_raw = operator._submit_raw
 
     def record_launch(compiled, payload, tensors, *, block_num):
+        # All weights and scales must alias their inputs, including the 96-token tail path.
+        for index, source in zip((1, 5, 18, 3, 7, 19), inputs[2:8], strict=True):
+            assert tensors[index].data_ptr() == source.data_ptr()
         launched.append((compiled.entrypoint, block_num))
         return original_submit_raw(compiled, payload, tensors, block_num=block_num)
 
@@ -461,16 +529,11 @@ def test_on_nondefault_stream(monkeypatch, npu_runtime, tokens, cores, dt_kernel
         assert launched[-1] == (expected_kernel, cube)
         q_rows = (tokens + 15) // 16 * 16
         assert first[0].untyped_storage().nbytes() == q_rows * 64 * 512 * first[0].element_size()
-        weight_cache = operator._PACKED_WEIGHTS[device.index]
-        cached_entries = tuple(weight_cache.values())
-        assert cached_entries
         first_q_plus_one = first[0][0, 0, 0] + 1
         cache = inputs[-1].view(torch.uint8).view(-1, 528)[: 2 * tokens]
         first_cache = cache.clone()
         cache.fill_(0xA4)
         q_out, qr_out, descale_qr_out = flashinfer.deepseek_v4_1.mla_prolog_950(*inputs)
-        assert operator._PACKED_WEIGHTS[device.index] is weight_cache
-        assert tuple(weight_cache.values()) == cached_entries
         assert first[0].data_ptr() != q_out.data_ptr()
     stream.synchronize()
 
@@ -480,7 +543,9 @@ def test_on_nondefault_stream(monkeypatch, npu_runtime, tokens, cores, dt_kernel
     for earlier, repeated in zip(first, (q_out, qr_out, descale_qr_out), strict=True):
         assert _equal(torch, earlier, repeated)
     torch.testing.assert_close(q_out.cpu(), expected_q, rtol=0, atol=0)
-    torch.testing.assert_close(qr_out.cpu(), torch.ones((tokens, 1280), dtype=torch.bfloat16), rtol=0, atol=0)
+    # A normalized value of one has E4M3 payload 256 and E8M0 scale 2**-8.
+    assert qr_out.dtype == torch.float8_e4m3fn and descale_qr_out.dtype == torch.float8_e8m0fnu
+    torch.testing.assert_close(qr_out.cpu().float(), torch.full((tokens, 1280), 256.0), rtol=0, atol=0)
     assert torch.equal(
         descale_qr_out.cpu().view(torch.uint8),
         torch.full((tokens, 40), 119, dtype=torch.uint8),
@@ -556,9 +621,13 @@ def test_kv_cache_capacity_is_bound_at_launch(monkeypatch, npu_runtime, tokens, 
 @pytest.mark.parametrize(
     "tokens,cube_limit",
     (
+        (2, None),
+        (3, None),
         (96, None),
         (256, None),
+        (438, None),
         (512, None),
+        (552, None),
         (768, None),
         (1024, None),
         (128, 28),
@@ -586,7 +655,8 @@ def test_graph_capture_replay_matches_eager(monkeypatch, npu_runtime, tokens, cu
             captured = flashinfer.deepseek_v4_1.mla_prolog_950(*inputs)
 
         cache = inputs[-1].view(torch.uint8).view(-1, 528)[: 2 * tokens]
-        inputs[0].view(torch.uint8).fill_(0x20)
+        # Flip the input sign so replay must refresh the normalized QR payload.
+        inputs[0].view(torch.uint8).fill_(0xA0)
         cache.fill_(0xA4)
         expected = flashinfer.deepseek_v4_1.mla_prolog_950(*inputs)
         assert all(a.data_ptr() != b.data_ptr() for a, b in zip(captured, expected, strict=True))
@@ -595,6 +665,9 @@ def test_graph_capture_replay_matches_eager(monkeypatch, npu_runtime, tokens, cu
         graph.replay()
         stream.synchronize()
 
+    assert captured[1].dtype == torch.float8_e4m3fn
+    assert captured[2].dtype == torch.float8_e8m0fnu
+    torch.testing.assert_close(captured[1].cpu().float(), torch.full((tokens, 1280), -256.0), rtol=0, atol=0)
     assert all(_equal(torch, a, b) for a, b in zip(captured, expected, strict=True))
     assert torch.equal(cache, expected_cache)
     graph.reset()

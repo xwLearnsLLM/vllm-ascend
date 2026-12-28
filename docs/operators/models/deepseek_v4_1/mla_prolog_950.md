@@ -33,12 +33,35 @@ q_out, qr_out, descale_qr_out = mla_prolog_950(
     rope_cos,
     cache_index,
     kv_cache,
-    *,
     norm_eps=1e-6,
     backend=None,
     kernel_id=None,
 )
 ```
+
+### 加载时准备权重
+
+所有 T 和核数共用同一套连续 ND 权重与缩放因子。已有输入满足下方的形状、类型和存储要求时，可以沿用原调用。需要整理检查点张量时，在加载每一层时调用一次以下接口。
+
+```python
+from flashinfer.deepseek_v4_1 import mla_prolog_950, prepare_mla_prolog_950_weights
+
+# 在加载阶段保存返回的六个张量。已符合要求的张量会原样返回。
+weights = prepare_mla_prolog_950_weights(
+    wqa, wqb, wkv, descale_wqa, descale_wqb, descale_wkv
+)
+
+# 在每次前向计算中复用同一个 weights。这里假定权重已经位于目标 NPU。
+q_out, qr_out, descale_qr_out = mla_prolog_950(
+    x, descale_x, *weights, norm_weight_qr, norm_weight_kv,
+    rope_sin, rope_cos, cache_index, kv_cache,
+)
+```
+
+- 六个输入应位于同一个 CPU 或同一张 NPU 上。接口返回同设备、按传参顺序排列的六个张量。若在 CPU 上整理，加载阶段还需把结果移到目标 NPU。
+- 可传入参数表中的 FP8 类型或已量化的原始 `uint8` 字节。缩放因子还可传入二维的 `[输出通道数, 输入通道数 // 32]`。接口按字节解释数据，保留逻辑顺序，不做量化。旧内核私有的 NZ 分块缓存不能当作 ND 输入。
+- 非连续、有存储偏移或需要格式转换的输入可能在加载时分配新存储。模型应持有转换结果，及时释放用不到的旧引用。
+- 前向调用直接读取这六个张量，在 L1 内按计算分块排布。运行时不会拼接、重排或缓存整层权重。图回放期间须保持六个输入的地址有效，替换底层存储后需重新捕获。
 
 ## 功能说明
 
@@ -72,7 +95,7 @@ V_0=b\left(\tilde X\tilde W_{kv}^{T}\right),\qquad
 V=\operatorname{RMSNorm}(V_0;\mathrm{norm\_weight\_kv},\epsilon).
 $$
 
-两路 RMSNorm 共用 `norm_eps` 给出的 $\epsilon$。`qr_out` 输出即 $Q_r\in\mathbb{R}^{T\times R}$。
+两路 RMSNorm 共用 `norm_eps` 给出的 $\epsilon$。RMSNorm 后的 BF16 中间值仅用于量化。
 
 **QR 的动态 MXFP8 量化与 Q-B 投影。** 对 $Q_r$ 的第 $t$ 行按每 $MX$ 通道分组，第 $g$ 组峰值 $p_{t,g}=\max_{j\in g}|Q_{r,t,j}|$，E8M0 指数与量化值定义为：
 
@@ -84,7 +107,7 @@ $$
 Q^q_{r,t,j}=\operatorname{cast}_{\mathrm{e4m3}}\left(\operatorname{clip}\left(Q_{r,t,j}\cdot 2^{E8B-e^{qr}_{t,\lfloor j/MX\rfloor}},-F8,F8\right)\right).
 $$
 
-`descale_qr_out` 输出为 $e^{qr}$ 对应的 E8M0 字节张量。按上述规则反量化 $Q^q_r$ 与 $W_{qb}$ 后完成 Q-B 投影：
+`qr_out` 返回 Q-B 投影使用的 $Q^q_r$，`descale_qr_out` 输出为 $e^{qr}$ 对应的 E8M0 字节张量。按上述规则反量化 $Q^q_r$ 与 $W_{qb}$ 后完成 Q-B 投影：
 
 $$
 Q_0=b\left(\tilde Q_r\tilde W_{qb}^{T}\right)\in\mathbb{R}^{T\times U},
@@ -120,14 +143,14 @@ def mla_prolog_950(x, descale_x, wqa, wqb, wkv, descale_wqa, descale_wqb, descal
     xd = dequant_mxfp8(x, descale_x)
     qa = b(xd @ dequant_mxfp8(wqa, descale_wqa).T)
     kv = b(xd @ dequant_mxfp8(wkv, descale_wkv).T)
-    qr_out = rmsnorm(qa, norm_weight_qr, norm_eps)
-    qr8, descale_qr_out = quant_mxfp8(qr_out)
+    qr = rmsnorm(qa, norm_weight_qr, norm_eps)
+    qr8, descale_qr_out = quant_mxfp8(qr)
     q_out = b(dequant_mxfp8(qr8, descale_qr_out) @ dequant_mxfp8(wqb, descale_wqb).T)
     q_out = rope(q_out, rope_sin, rope_cos)
     kv = rope(rmsnorm(kv, norm_weight_kv, norm_eps), rope_sin, rope_cos)
     kv8, kv_scale = quant_mxfp8(kv)
     write_cache(kv_cache, cache_index, kv8, kv_scale)
-    return q_out, qr_out, descale_qr_out
+    return q_out, qr8, descale_qr_out
 ```
 
 ## 符号与常量
@@ -176,7 +199,7 @@ def mla_prolog_950(x, descale_x, wqa, wqb, wkv, descale_wqa, descale_wqb, descal
 | 参数 | 形状 | 数据类型 | 格式 | 说明 |
 | --- | --- | --- | :---: | --- |
 | `q_out` | `[T, N, D]` | bfloat16 | ND | 尾部完成 RoPE 的 Q；底层缓冲按 16 行对齐，返回切片只包含有效行 |
-| `qr_out` | `[T, R]` | bfloat16 | ND | QA 投影经 RMSNorm 后的公开输出 |
+| `qr_out` | `[T, R]` | float8_e4m3fn | ND | Q-B 投影使用的量化 QR，配合下方 scale 直接用于融合 Indexer |
 | `descale_qr_out` | `[T, R/MX]` | float8_e8m0fnu | ND | 每 `MX` 通道一个 E8M0 QR scale |
 
 ### 属性

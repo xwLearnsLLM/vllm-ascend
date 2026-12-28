@@ -20,7 +20,7 @@ TENSOR_SHAPES = (
     ("CmpPages", "Page", "KvHeads", "CmpRecordBytes"),
 )
 
-MASK_MODES = (0, 3, 4)
+MASK_MODES = (0, 3, 4, 5)
 ORI_RECORD_BYTES = (528,)
 CMP_RECORD_BYTES = (288,)
 MAX_HEADS = 128
@@ -40,6 +40,7 @@ INPUT_NAMES = (
     "seqused_cmp_kv",
     "cmp_topk_length",
     "sinks",
+    "ori_topk_length",
 )
 
 ATTRIBUTE_NAMES = (
@@ -207,10 +208,12 @@ def _contract(
         return "unsupported original/compressed mask mode"
     # 压缩侧 causal(3) 同时适用于全量/causal 原始侧(3)与滑窗原始侧(4)：稀疏 topk
     # 已决定参与列，kernel 的批量记录路径对两者等价。
-    if cmp_mask_mode == 3 and ori_mask_mode not in (3, 4):
-        return "cmp_mask_mode=3 requires ori_mask_mode=3 or 4"
+    if cmp_mask_mode == 3 and ori_mask_mode not in (3, 4, 5):
+        return "cmp_mask_mode=3 requires ori_mask_mode=3, 4 or 5"
     if ori_mask_mode == 4 and (ori_win_left < 0 or ori_win_right < 0):
         return "ori_mask_mode=4 requires non-negative window bounds"
+    if ori_mask_mode == 5 and ori_win_left < 0:
+        return "ori_mask_mode=5 requires non-negative ori_win_left"
     scale = softmax_scale
     if scale is not None and not scale > 0:
         return "softmax_scale must be positive"
@@ -308,11 +311,31 @@ def metadata_reason(
 
 
 def infer(arguments, layouts):
-    inputs = tuple(arguments[name] for name in INPUT_NAMES)
+    inputs = tuple(arguments[name] for name in INPUT_NAMES[:-1]) + (arguments.get("ori_topk_length"),)
     attrs = {name: arguments[name] for name in ATTRIBUTE_NAMES}
     q = inputs[0]
     total_rows = _query_rows(q, attrs["layout_q"])
     cmp_sparse_indices = _flatten_query_indices(inputs[3], total_rows)
+    # A replayed request can drop part of its sliding window without
+    # changing its absolute KV positions or the captured query shape.
+    limit = inputs[14]
+    if limit is not None:
+        if (
+            attrs["layout_q"] != "TND"
+            or attrs["layout_kv"] != "PA_BBND"
+            or int(attrs["ori_mask_mode"]) != 4
+            or int(attrs["ori_win_right"]) != 0
+            or not 0 <= int(attrs["ori_win_left"]) < 128
+            or int(q.shape[1]) != 64
+        ):
+            raise ValueError("ori_topk_length requires 64-head TND/PA_BBND causal SWA with a window of up to 128")
+        if (
+            _dtype(limit) != "int32"
+            or tuple(limit.shape) != (total_rows, 1)
+            or limit.device != q.device
+            or not limit.is_contiguous()
+        ):
+            raise ValueError("ori_topk_length requires contiguous int32 [T, 1] on the query device")
     reason = metadata_reason(
         inputs[0],
         inputs[1],
@@ -341,6 +364,20 @@ def infer(arguments, layouts):
         raise ValueError(reason)
     heads = int(q.shape[1] if len(q.shape) == 3 else q.shape[2])
     lse_shape = (total_rows, heads) if attrs["return_softmax_lse"] else (0,)
+    if attrs["return_softmax_lse"]:
+        # 复用 lse 输出缓冲的扩展约定：调用方通过 out=(out, lse_stats) 预分配
+        # [2, total_rows, heads] 时，[0] 写 max_logits、[1] 写 lse（与 FlashMLA
+        # prefill 返回顺序一致）；未提供扩展缓冲时维持 [total_rows, heads]。
+        supplied = arguments.get("out")
+        if isinstance(supplied, (tuple, list)) and len(supplied) == 2:
+            lse_shape_out = tuple(int(d) for d in supplied[1].shape)
+            if lse_shape_out == (2, total_rows, heads):
+                lse_shape = lse_shape_out
+            elif lse_shape_out != (total_rows, heads):
+                raise ValueError(
+                    "lse output requires shape [%d, %d] or [2, %d, %d] (max_logits, lse)"
+                    % (total_rows, heads, total_rows, heads)
+                )
     return Invocation(
         inputs=inputs,
         attributes=attrs,
@@ -369,7 +406,7 @@ OPERATOR = OperatorDefinition(
         "Tensor? cu_seqlens_q=None, Tensor? cu_seqlens_ori_kv=None, "
         "Tensor? cu_seqlens_cmp_kv=None, Tensor? seqused_q=None, "
         "Tensor? seqused_ori_kv=None, Tensor? seqused_cmp_kv=None, "
-        "Tensor? cmp_topk_length=None, Tensor? sinks=None, "
+        "Tensor? cmp_topk_length=None, Tensor? sinks=None, Tensor? ori_topk_length=None, "
         "*, int cmp_ratio=1, int ori_mask_mode=0, "
         "int cmp_mask_mode=0, int ori_win_left=-1, int ori_win_right=-1, "
         'str layout_q="TND", str layout_kv="PA_BBND", float softmax_scale=0.0, '
@@ -382,6 +419,8 @@ OPERATOR = OperatorDefinition(
     description=(
         "DeepSeek V4.1 mixed-quantized sparse MLA with paged 528B FP8 original KV "
         "and optional 288B FP4 compressed KV. Returns (out, lse); lse is empty (0,) "
-        "unless return_softmax_lse=True."
+        "unless return_softmax_lse=True. With a caller-preallocated [2, T, H] lse "
+        "buffer via out=(out, lse_stats), [0] receives max_logits and [1] receives "
+        "lse (prefill statistics extension)."
     ),
 )

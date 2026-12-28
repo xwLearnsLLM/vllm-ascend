@@ -57,7 +57,6 @@ STORE_SCALE = tla.params.UnalignStoreParams()
 
 @dataclass(frozen=True)
 class Tiles:
-    rows: int
     m: int
     m_tiles: int
     groups: int
@@ -92,6 +91,22 @@ class Tiles:
     early_input_groups: int = 0
     early_w2: bool = False
     group_major_x: bool = False
+    warm_w1: bool = False
+    tall_tile: bool = False
+    warm_medium: bool = False
+    warm_medium_deep: bool = False
+    long_group_major: bool = False
+    exact_256_flat: bool = False
+    stream_row_pipe_32: bool = False
+    warm_output_mid: bool = False
+    short_grouped: bool = False
+    packed_y: bool = False
+    grouped_input_mid: bool = False
+    group_prefix_32_large: bool = False
+    prefetch_limit_3: bool = False
+    async_mid: bool = False
+    group_prefix_32_256: bool = False
+    bypass_w2_weights: bool = False
 
 
 @tla.jit
@@ -333,6 +348,7 @@ def _prepare_x(
     wave: tla.Constexpr[int],
     first_group: tla.Constexpr[int],
     group_count: tla.Constexpr[int],
+    actual_rows: tla.Int32,
 ):
     rows = points.rope_rows
     if tla.const_expr(points.prefix_bands):
@@ -350,12 +366,7 @@ def _prepare_x(
         col_tiles = slab_width // width
     # Four-row batches fit a single pass over both slots. The same group
     # count in each slab and half keeps the row assigned to each slot fixed.
-    reuse_angles = (
-        points.balance_first
-        and points.early_input_groups == 0
-        and 60 <= points.rows <= 112
-        and (slab > 0 or first_group > 0)
-    )
+    reuse_angles = points.async_mid and points.early_input_groups == 0 and (slab > 0 or first_group > 0)
     groups = group_count * col_tiles
     elems = rows * width
     capacity = rows * points.rope_heads * HEAD_DIM
@@ -377,7 +388,7 @@ def _prepare_x(
                 r = wave * wave_height + task // groups * rows
                 group = first_group + task % groups // col_tiles
                 c = group * K1 + slab_offset + task % col_tiles * width
-                valid = _valid_rows(points.rows, r, rows)
+                valid = _valid_rows(actual_rows, r, rows)
                 src = _row(original + slot * capacity, rows, width, width)
                 s = _row(sine + slot * rows * 64, rows, 64, 64)
                 co = _row(cosine + slot * rows * 64, rows, 64, 64)
@@ -400,16 +411,15 @@ def _prepare_x(
 
                 in_mutexes[slot].lock(pipe=tla.pipes.VECTOR)
                 out_mutexes[slot].lock(pipe=tla.pipes.VECTOR)
-                if tla.const_expr(points.rows == points.m * points.m_tiles):
+                if valid == rows:
                     _rope_ub(src, s, co, rows, heads)
                     _quantize_activations(src.ptr, q.ptr, sc.ptr, elems, points.paired_quant)
+                elif valid == 0:
+                    _zero_quantized(q.ptr, sc.ptr, elems)
                 else:
-                    if valid == 0:
-                        _zero_quantized(q.ptr, sc.ptr, elems)
-                    else:
-                        _zero_x_tail(src, valid, rows, width)
-                        _rope_ub(src, s, co, valid, heads)
-                        _quantize_activations(src.ptr, q.ptr, sc.ptr, elems, points.paired_quant)
+                    _zero_x_tail(src, valid, rows, width)
+                    _rope_ub(src, s, co, valid, heads)
+                    _quantize_activations(src.ptr, q.ptr, sc.ptr, elems, points.paired_quant)
                 out_mutexes[slot].unlock(pipe=tla.pipes.VECTOR)
                 in_mutexes[slot].unlock(pipe=tla.pipes.VECTOR)
 
@@ -513,7 +523,7 @@ def _quantize_local_batch(src, payload, scales, rows: tla.Constexpr[int], width:
 
 
 @tla.jit
-def _prepare_batch_local_x(x, sin, cos, l1, scratch, group, ready, p: tla.Constexpr[Tiles]):
+def _prepare_batch_local_x(x, sin, cos, l1, scratch, group, ready, p: tla.Constexpr[Tiles], actual_rows: tla.Int32):
     rows = p.m
     bands = p.suffix_bands
     capacity = rows * max(bands) // 2 * HEAD_DIM
@@ -538,16 +548,16 @@ def _prepare_batch_local_x(x, sin, cos, l1, scratch, group, ready, p: tla.Conste
         col = sum(bands[:band]) * HEAD_DIM + sub * width
         src = _row(original + slot * capacity, rows, width, width)
         read.lock(pipe=tla.pipes.MTE2)
-        tla.copy(_sub(src, 0, 0, p.rows, width), _sub(x, 0, group * K1 + col, p.rows, width))
+        tla.copy(_sub(src, 0, 0, actual_rows, width), _sub(x, 0, group * K1 + col, actual_rows, width))
         if tla.const_expr(band == 0):
-            tla.copy(_sub(sine, 0, 0, p.rows, 64), sin)
-            tla.copy(_sub(cosine, 0, 0, p.rows, 64), cos)
+            tla.copy(_sub(sine, 0, 0, actual_rows, 64), _sub(sin, 0, 0, actual_rows, 64))
+            tla.copy(_sub(cosine, 0, 0, actual_rows, 64), _sub(cos, 0, 0, actual_rows, 64))
         read.unlock(pipe=tla.pipes.MTE2)
         read.lock(pipe=tla.pipes.VECTOR)
         wrote.lock(pipe=tla.pipes.VECTOR)
-        if tla.const_expr(p.rows < rows):
-            _zero_x_tail(src, p.rows, rows, width)
-        _rope_ub(src, sine, cosine, p.rows, heads)
+        if actual_rows < rows:
+            _zero_x_tail(src, actual_rows, rows, width)
+        _rope_ub(src, sine, cosine, actual_rows, heads)
         _quantize_local_batch(src, payload, scale, rows, width)
         wrote.unlock(pipe=tla.pipes.VECTOR)
         read.unlock(pipe=tla.pipes.VECTOR)
@@ -1172,11 +1182,11 @@ def _project_intermediate(
     acc_free=None,
 ):
     result = _tile(acc, m, n, tla.arch.L0Clayout)
-    warm_w1 = p.balance_first and 33 <= p.rows <= 128
-    tall_tile = p.balanced_large and p.rows >= 305
+    warm_w1 = p.warm_w1
+    tall_tile = p.tall_tile
     warm_first_band = (tall_tile or p.early_w2) and input_bands == p.prefix_bands
     stream_last_groups = tall_tile and input_bands == p.suffix_bands
-    warm_medium = p.balance_first and 129 <= p.rows <= 176
+    warm_medium = p.warm_medium
     preload = (
         warm_w1
         or warm_medium
@@ -1184,7 +1194,7 @@ def _project_intermediate(
         or p.overlap_projections
         or (p.local_x and m > 1)
         or p.row_pipeline
-        or (p.rows >= 256 and p.group_major_x)
+        or p.long_group_major
         or p.row_pipeline_32
         or p.group_prefix_32
     )
@@ -1193,10 +1203,10 @@ def _project_intermediate(
         if warm_w1
         or warm_first_band
         or p.overlap_projections
-        or (warm_medium and p.rows <= 144)
+        or p.warm_medium_deep
         or (p.row_pipeline_32 and p.x_wave)
         or p.group_prefix_32
-        or (p.rows == 256 and p.m == 256 and not p.large_m_prefix)
+        or p.exact_256_flat
         else 2
     )
     input_pitch = K1 if p.local_x or p.group_major_x else p.groups * K1
@@ -1229,9 +1239,7 @@ def _project_intermediate(
         0,
         input_bands,
         preload,
-        stream_last_groups
-        or (p.row_pipeline_32 and p.rows >= 384)
-        or (p.rows == 256 and p.m == 256 and not p.large_m_prefix),
+        stream_last_groups or p.early_w2 or p.stream_row_pipe_32 or p.exact_256_flat,
         next_weights,
         local_input=p.local_x,
         preload_limit=preload_limit,
@@ -1273,8 +1281,8 @@ class MlaEpilogue:
         self.tiles = tiles
 
     @tla.jit
-    def __call__(self, x, sin, cos, w1, s1, w2, s2, aq, asc, yq, ysc, out):
-        self.kernel(x, sin, cos, w1, s1, w2, s2, aq, asc, yq, ysc, out)
+    def __call__(self, x, sin, cos, w1, s1, w2, s2, aq, asc, yq, ysc, out, actual_rows: tla.Int32):
+        self.kernel(x, sin, cos, w1, s1, w2, s2, aq, asc, yq, ysc, out, actual_rows)
 
     @tla.kernel(core_ratio=tla.arch.C1V2)
     def kernel(
@@ -1291,6 +1299,7 @@ class MlaEpilogue:
         yq: tla.Tensor,
         ysc: tla.Tensor,
         out: tla.Tensor,
+        actual_rows: tla.Int32,
     ):
         p = self.tiles
         m = p.m
@@ -1300,32 +1309,31 @@ class MlaEpilogue:
         n1 = p.n1
         n2 = p.n2
         wide_rows = p.row_pipeline and not p.row_pipeline_32
-        warm_output = (
-            wide_rows
-            or p.row_pipeline_32
-            or p.group_prefix_32
-            or (p.balance_first and 48 <= p.rows <= 144)
-            or (p.rows == 256 and p.m == 256 and not p.large_m_prefix)
-        )
+        warm_output = wide_rows or p.row_pipeline_32 or p.group_prefix_32 or p.warm_output_mid or p.exact_256_flat
         # Eight cores cover W2 columns for both slabs with one weight scan each.
         full_row_output = wide_rows and m >= 192
         row_y_parts = 2 if full_row_output else 1
         row_y_prefix = 4 * N1 if full_row_output else 0
-        short_grouped = p.balance_first and 1 < p.rows <= 32
-        medium_grouped = p.balance_first and 129 <= p.rows <= 176
+        short_grouped = p.short_grouped
+        medium_grouped = p.warm_medium
         single_row = p.local_x and m == 1
         local_batch = p.local_x and not single_row
-        packed_y = (p.balance_first and 2 <= p.rows <= 176) or (p.overlap_projections and m <= 192)
+        packed_y = p.packed_y
         grouped_input = (
             p.group_prefix_32
             or p.large_m_prefix
             or p.overlap_projections
             or (short_grouped and not local_batch)
             or medium_grouped
-            or (p.balance_first and 48 <= p.rows <= 128)
+            or p.grouped_input_mid
         )
         k2 = p.groups * N1
         width = p.groups * K1
+        out_rows = p.m * p.m_tiles if p.row_pipeline_32 else actual_rows
+        x_view = _row(x.ptr, actual_rows, width, width)
+        sin_view = _row(sin.ptr, actual_rows, ROPE_DIM, ROPE_DIM)
+        cos_view = _row(cos.ptr, actual_rows, ROPE_DIM, ROPE_DIM)
+        out_view = _row(out.ptr, out_rows, N2, N2)
         if tla.const_expr(p.balanced_large):
             tiles1 = 56
             widths = (160, 128)
@@ -1394,10 +1402,17 @@ class MlaEpilogue:
             wide_slack = L1_BYTES - _l1_bytes(m, n1, K1, p.k1, p.resident_scales, p.resident_a_scales1, p.l1_slots1)
             prefetch_slack = (narrow_slack, narrow_slack, wide_slack)
             prefetch_limit = 3
-        elif tla.const_expr(p.balanced_large or p.early_w2 or (p.group_prefix_32 and p.rows >= 48)):
+        elif tla.const_expr(p.early_w2):
+            prefetch_slack = (
+                L1_BYTES - _l1_bytes(m, 224, K1, p.k1, p.resident_scales, p.resident_a_scales1, p.l1_slots1),
+                L1_BYTES - _l1_bytes(m, 192, K1, p.k1, p.resident_scales, p.resident_a_scales1, p.l1_slots1),
+                L1_BYTES - _l1_bytes(m, 256, K1, p.k1, p.resident_scales, p.resident_a_scales1, p.l1_slots1),
+            )
+            prefetch_limit = 3
+        elif tla.const_expr(p.balanced_large or p.group_prefix_32_large):
             free_after_w1 = L1_BYTES - _l1_bytes(m, n1, K1, p.k1, p.resident_scales, p.resident_a_scales1, p.l1_slots1)
             prefetch_slack = (free_after_w1,) * len(widths2)
-            prefetch_limit = 3 if p.rows == 192 else W2_PREFETCH_PANELS
+            prefetch_limit = 3 if p.prefetch_limit_3 else W2_PREFETCH_PANELS
         else:
             prefetch_slack = (0,) * len(widths2)
             prefetch_limit = 0
@@ -1450,7 +1465,7 @@ class MlaEpilogue:
             or p.group_prefix_32
             or short_grouped
             or medium_grouped
-            or (p.balance_first and 60 <= p.rows <= 112)
+            or p.async_mid
             or split_middle
         )
         short_y_prefix = grouped_input and p.balance_first and (80 <= m <= 112 or medium_grouped and m <= 144)
@@ -1478,7 +1493,7 @@ class MlaEpilogue:
                 or single_row
                 or p.early_w2
                 or p.group_prefix_32
-                or (p.rows >= 256 and p.group_major_x)
+                or p.long_group_major
                 or p.row_pipeline_32
             )
             else l1_bytes,
@@ -1492,41 +1507,86 @@ class MlaEpilogue:
             if tla.const_expr(p.local_x):
                 _, local_group, _, unused_kind = _first_coords(core, tiles1, widths, p)
                 if tla.const_expr(single_row):
-                    _prepare_local_x(x, sin, cos, l1, scratch, local_group, ready_x[0], p.suffix_bands)
+                    _prepare_local_x(x_view, sin_view, cos_view, l1, scratch, local_group, ready_x[0], p.suffix_bands)
                 else:
-                    _prepare_batch_local_x(x, sin, cos, l1, scratch, local_group, ready_x[0], p)
+                    _prepare_batch_local_x(
+                        x_view, sin_view, cos_view, l1, scratch, local_group, ready_x[0], p, actual_rows
+                    )
             elif tla.const_expr(wide_rows):
                 for x_wave in tla.range_constexpr(waves):
                     for slab_id in tla.range_constexpr(p.x_slabs):
-                        _prepare_x(x, sin, cos, aq, asc, scratch, p, slab_id, x_wave, 0, 2)
+                        _prepare_x(x_view, sin_view, cos_view, aq, asc, scratch, p, slab_id, x_wave, 0, 2, actual_rows)
                         _publish(ready_x_prefix_by_row[x_wave % ring_x][slab_id], async_publish, core < 8)
-                        _prepare_x(x, sin, cos, aq, asc, scratch, p, slab_id, x_wave, 2, 6)
+                        _prepare_x(x_view, sin_view, cos_view, aq, asc, scratch, p, slab_id, x_wave, 2, 6, actual_rows)
                         _publish(ready_x[x_wave % ring_x][slab_id], async_publish, core >= 8 or core // 4 == x_wave)
             elif tla.const_expr(p.large_m_prefix or p.group_prefix_32):
-                if tla.const_expr(p.group_prefix_32 and p.rows == 256):
+                if tla.const_expr(p.group_prefix_32_256):
                     for slab_id in tla.range_constexpr(p.x_slabs):
-                        _prepare_x(x, sin, cos, aq, asc, scratch, p, slab_id, 0, 0, p.groups // 2)
+                        _prepare_x(
+                            x_view, sin_view, cos_view, aq, asc, scratch, p, slab_id, 0, 0, p.groups // 2, actual_rows
+                        )
                         _publish(ready_x_prefix[slab_id], async_publish)
-                        _prepare_x(x, sin, cos, aq, asc, scratch, p, slab_id, 0, p.groups // 2, p.groups // 2)
+                        _prepare_x(
+                            x_view,
+                            sin_view,
+                            cos_view,
+                            aq,
+                            asc,
+                            scratch,
+                            p,
+                            slab_id,
+                            0,
+                            p.groups // 2,
+                            p.groups // 2,
+                            actual_rows,
+                        )
                         _publish(ready_x[0][slab_id], async_publish)
                 else:
                     for slab_id in tla.range_constexpr(p.x_slabs):
-                        _prepare_x(x, sin, cos, aq, asc, scratch, p, slab_id, 0, 0, p.groups // 2)
+                        _prepare_x(
+                            x_view, sin_view, cos_view, aq, asc, scratch, p, slab_id, 0, 0, p.groups // 2, actual_rows
+                        )
                         _publish(ready_x_prefix[slab_id], async_publish)
                     for slab_id in tla.range_constexpr(p.x_slabs):
-                        _prepare_x(x, sin, cos, aq, asc, scratch, p, slab_id, 0, p.groups // 2, p.groups // 2)
+                        _prepare_x(
+                            x_view,
+                            sin_view,
+                            cos_view,
+                            aq,
+                            asc,
+                            scratch,
+                            p,
+                            slab_id,
+                            0,
+                            p.groups // 2,
+                            p.groups // 2,
+                            actual_rows,
+                        )
                         _publish(ready_x[0][slab_id], async_publish)
             else:
                 for x_wave in tla.range_constexpr(1 if stagger_vec else waves):
                     for slab_id in tla.range_constexpr(p.x_slabs):
                         if tla.const_expr(grouped_input):
                             # Feed the groups that publish the first half of the Y reduction first.
-                            _prepare_x(x, sin, cos, aq, asc, scratch, p, slab_id, x_wave, 0, early_x_groups)
+                            _prepare_x(
+                                x_view,
+                                sin_view,
+                                cos_view,
+                                aq,
+                                asc,
+                                scratch,
+                                p,
+                                slab_id,
+                                x_wave,
+                                0,
+                                early_x_groups,
+                                actual_rows,
+                            )
                             _publish(ready_x_prefix[slab_id], async_publish)
                             _prepare_x(
-                                x,
-                                sin,
-                                cos,
+                                x_view,
+                                sin_view,
+                                cos_view,
                                 aq,
                                 asc,
                                 scratch,
@@ -1535,9 +1595,23 @@ class MlaEpilogue:
                                 x_wave,
                                 early_x_groups,
                                 p.groups - early_x_groups,
+                                actual_rows,
                             )
                         else:
-                            _prepare_x(x, sin, cos, aq, asc, scratch, p, slab_id, x_wave, 0, p.groups)
+                            _prepare_x(
+                                x_view,
+                                sin_view,
+                                cos_view,
+                                aq,
+                                asc,
+                                scratch,
+                                p,
+                                slab_id,
+                                x_wave,
+                                0,
+                                p.groups,
+                                actual_rows,
+                            )
                         _publish(ready_x[x_wave % ring_x][slab_id], async_publish)
 
             f8 = tla.recast_ptr(scratch_y + accumulator_bytes, dtype=FP8)
@@ -1549,7 +1623,9 @@ class MlaEpilogue:
             for part in tla.range_constexpr(y_parts):
                 if tla.const_expr(stagger_vec and part + 1 < waves):
                     for slab_id in tla.range_constexpr(p.x_slabs):
-                        _prepare_x(x, sin, cos, aq, asc, scratch, p, slab_id, part + 1, 0, p.groups)
+                        _prepare_x(
+                            x_view, sin_view, cos_view, aq, asc, scratch, p, slab_id, part + 1, 0, p.groups, actual_rows
+                        )
                         _publish(ready_x[(part + 1) % ring_x][slab_id], async_publish)
                 first_wave = part // row_y_parts if p.row_pipeline else 0
                 last_wave = first_wave + 1 if p.row_pipeline else waves
@@ -1839,7 +1915,7 @@ class MlaEpilogue:
             if not p.row_pipeline and not p.group_prefix_32 and p.x_wave and core < tasks_per_wave:
                 tla.cross_core_wait_flag(ub_free, tla.pipes.FIX)
 
-            if tla.const_expr(p.group_prefix_32 and p.rows >= 48):
+            if tla.const_expr(p.group_prefix_32_large):
                 next_col, next_kind = _output_coords(core, widths2, p)
                 _preload_second(
                     l1,
@@ -1861,9 +1937,7 @@ class MlaEpilogue:
                 tla.cross_core_wait_flag(ready_y[0], tla.pipes.MTE2)
             for out_wave in tla.range_constexpr(p.m_tiles if p.row_pipeline else 1):
                 # Leave L2 capacity for X and Y when W2 streams the widest row tiles.
-                bypass_weights = (
-                    p.large_m_prefix or (p.rows in (384, 512)) or (p.group_prefix_32 and p.rows > 240 and p.rows != 256)
-                )
+                bypass_weights = p.bypass_w2_weights
                 ready_out = (
                     [ready_y[(out_wave * row_y_parts + part) % ring_y] for part in tla.range_constexpr(row_y_parts)]
                     if p.row_pipeline
@@ -1888,7 +1962,7 @@ class MlaEpilogue:
                     yr = (out_wave if p.row_pipeline else second_task // count2) * m
                     tile_index = second_task % count2
                     yc, kind = _output_coords(tile_index, widths2, p)
-                    valid = m if p.row_pipeline_32 else _valid_rows(p.rows, yr, m)
+                    valid = m if p.row_pipeline_32 else _valid_rows(actual_rows, yr, m)
                     y = yq.ptr + yr * k2
                     ys = ysc.ptr + yr * k2 // MX
                     reuse_scales = False
@@ -1901,7 +1975,7 @@ class MlaEpilogue:
                         if len(widths2) == 1 or kind == out_variant:
                             _project_out(
                                 acc,
-                                out,
+                                out_view,
                                 y,
                                 ys,
                                 w2,
@@ -1947,7 +2021,7 @@ class MlaEpilogue:
                     tla.wait_flag(acc_free)
                     _project_out(
                         acc,
-                        out,
+                        out_view,
                         yq.ptr,
                         ysc.ptr,
                         w2,
@@ -1959,7 +2033,7 @@ class MlaEpilogue:
                         tla.as_numeric(True),
                         0,
                         core * full_n,
-                        p.rows,
+                        actual_rows,
                         full_m,
                         full_n,
                         k2,
@@ -2157,7 +2231,48 @@ def _cores(device):
     return int(torch_npu.npu.get_device_properties(device).cube_core_num)
 
 
-@lru_cache(maxsize=128)
+def _make_tiles(t, m, m_tiles, groups, n1, n2, k1, k2, l0k, rope_rows, rope_heads, **kwargs):
+    balance_first = kwargs.get("balance_first", False)
+    balanced_large = kwargs.get("balanced_large", False)
+    group_major_x = kwargs.get("group_major_x", False)
+    large_m_prefix = kwargs.get("large_m_prefix", False)
+    row_pipeline_32 = kwargs.get("row_pipeline_32", False)
+    overlap_projections = kwargs.get("overlap_projections", False)
+    group_prefix_32 = kwargs.get("group_prefix_32", False)
+    warm_medium = balance_first and 129 <= t <= 176
+    group_prefix_32_large = group_prefix_32 and t >= 48
+    return Tiles(
+        m,
+        m_tiles,
+        groups,
+        n1,
+        n2,
+        k1,
+        k2,
+        l0k,
+        rope_rows,
+        rope_heads,
+        warm_w1=balance_first and 33 <= t <= 128,
+        tall_tile=balanced_large and t >= 305,
+        warm_medium=warm_medium,
+        warm_medium_deep=warm_medium and t <= 144,
+        long_group_major=t >= 256 and group_major_x,
+        exact_256_flat=t == 256 and m == 256 and not large_m_prefix,
+        stream_row_pipe_32=row_pipeline_32 and t >= 384,
+        warm_output_mid=balance_first and 48 <= t <= 144,
+        short_grouped=balance_first and 1 < t <= 32,
+        packed_y=(balance_first and 2 <= t <= 176) or (overlap_projections and m <= 192),
+        grouped_input_mid=balance_first and 48 <= t <= 128,
+        group_prefix_32_large=group_prefix_32_large,
+        prefetch_limit_3=(balanced_large or group_prefix_32_large) and t == 192,
+        async_mid=balance_first and 60 <= t <= 112,
+        group_prefix_32_256=group_prefix_32 and t == 256,
+        bypass_w2_weights=large_m_prefix or (t in (384, 512)) or (group_prefix_32 and t > 240 and t != 256),
+        **kwargs,
+    )
+
+
+@lru_cache(maxsize=256)
 def _tiles(t, groups, cores):
     group8_on_32 = groups == 8 and cores == 32
     bypass_raw_x = groups == 8 and (
@@ -2165,9 +2280,9 @@ def _tiles(t, groups, cores):
     )
     short_bands = (1, 3, 4) if 1 < t <= 16 else ((2, 6) if 16 < t <= 32 else ())
     if group8_on_32 and t == 1:
-        return Tiles(t, 1, 1, groups, 256, 160, 512, 256, 64, 1, 2, x_slabs=1, l1_slots2=4)
+        return _make_tiles(t, 1, 1, groups, 256, 160, 512, 256, 64, 1, 2, x_slabs=1, l1_slots2=4)
     if group8_on_32 and t == 256:
-        return Tiles(
+        return _make_tiles(
             t,
             256,
             1,
@@ -2194,7 +2309,7 @@ def _tiles(t, groups, cores):
     if group8_on_32 and short_bands:
         m = (t + 15) // 16 * 16
         rope_rows, rope_heads = (1, 4) if m == 16 else (2, 3)
-        return Tiles(
+        return _make_tiles(
             t,
             m,
             1,
@@ -2216,7 +2331,7 @@ def _tiles(t, groups, cores):
         )
     if groups == 8 and cores == 28 and t == 1:
         bands = (2, 2, 4)
-        return Tiles(
+        return _make_tiles(
             t,
             1,
             1,
@@ -2242,7 +2357,7 @@ def _tiles(t, groups, cores):
         # The activation tile stays in each Cube's own L1.
         local_m = 16 if t <= 16 else 32
         bands = (2, 2, 4) if local_m == 16 else (2, 2, 2, 2)
-        return Tiles(
+        return _make_tiles(
             t,
             local_m,
             1,
@@ -2305,7 +2420,7 @@ def _tiles(t, groups, cores):
             # Three W1 panels leave room for the complete activation scales.
             l1_slots1 = 3
             resident_a_scales1 = True
-        return Tiles(
+        return _make_tiles(
             t,
             m,
             1,
@@ -2366,8 +2481,9 @@ def _tiles(t, groups, cores):
     while _l1_bytes(m, n2, groups * N1, panel2, True) > L1_BYTES:
         panel2 //= 2
     if groups == 8 and (m >= 256 or overlap_projections and t > 208) and panel2 > 256:
-        # A shorter K panel leaves room for the full second-projection A scales.
-        panel2 = 256
+        # A shorter K panel leaves room for the full second-projection A scales;
+        # early_w2 benefits from K=128 panels paired with deeper L1 ring slots.
+        panel2 = 128 if early_w2 else 256
     if row_pipeline and _l1_bytes(m, n2, groups * N1, panel2, True, True) > L1_BYTES:
         panel2 = 256
     if wide_rows:
@@ -2427,8 +2543,13 @@ def _tiles(t, groups, cores):
         if _l1_bytes(m, n1, K1, panel1, True, resident_a_scales1, 3) <= L1_BYTES:
             l1_slots1 = 3
     if large_m_prefix:
-        if _l1_bytes(m, n2, groups * N1, panel2, True, resident_a_scales2, 3) <= L1_BYTES:
-            l1_slots2 = 3
+        target_slots2 = 7 if early_w2 else 3
+        while (
+            target_slots2 > 2
+            and _l1_bytes(m, n2, groups * N1, panel2, True, resident_a_scales2, target_slots2) > L1_BYTES
+        ):
+            target_slots2 -= 1
+        l1_slots2 = target_slots2
     group_prefix_32 = group8_on_32 and 48 <= t <= 240
     rope_rows = (
         1
@@ -2456,7 +2577,7 @@ def _tiles(t, groups, cores):
         else ((1, 1, 2, 4) if (group8_on_32 and row_pipeline and m_tiles == 2 and m >= 224) else ())
     )
     rope_heads = 2 if t <= 16 or (group8_on_32 and row_pipeline and m_tiles == 2) else 4
-    return Tiles(
+    return _make_tiles(
         t,
         m,
         m_tiles,
@@ -2497,17 +2618,18 @@ def _tiles(t, groups, cores):
     )
 
 
-_ARTIFACT_CACHE_MAX = 32
+_ARTIFACT_CACHE_MAX = 128
 _ARTIFACTS: OrderedDict[tuple[str, int, Tiles], object] = OrderedDict()
 _ARTIFACT_LOCK = Lock()
-_WORKSPACE_CACHE_MAX = 8
+_WORKSPACE_CACHE_MAX = 32
 _WORKSPACES: OrderedDict[tuple[str, int, int, int], tuple] = OrderedDict()
 
 
-def _bind(tensor, tag=tla.arch.RowMajor, shape=None, dtype=None):
+def _bind(tensor, tag=tla.arch.RowMajor, shape=None, dtype=None, dynamic=False):
     if dtype is not None:
         tensor = tensor.view(torch.uint8)
-    return from_dlpack(tensor, layout_tag=tag, origin_shape=shape, element_type=dtype)
+    bound = from_dlpack(tensor, layout_tag=tag, origin_shape=shape, element_type=dtype)
+    return bound.mark_layout_dynamic() if dynamic else bound
 
 
 def _workspace(device, padded, width, k2):
@@ -2519,7 +2641,10 @@ def _workspace(device, padded, width, k2):
     its source tensor and would otherwise delay that tensor's release.
     """
     key = (str(device), padded, width, k2)
-    cached = _WORKSPACES.get(key)
+    # Captured pointers must outlive eviction from the eager LRU. Allocate
+    # scratch in the graph pool so that its lifetime follows the graph.
+    capturing = torch.npu.is_current_stream_capturing()
+    cached = None if capturing else _WORKSPACES.get(key)
     if cached is not None:
         _WORKSPACES.move_to_end(key)
         return cached
@@ -2538,13 +2663,15 @@ def _workspace(device, padded, width, k2):
         _bind(yq, dtype=FP8),
         _bind(ysc, dtype=E8),
     )
+    if capturing:
+        return cached
     _WORKSPACES[key] = cached
     while len(_WORKSPACES) > _WORKSPACE_CACHE_MAX:
         _WORKSPACES.popitem(last=False)
     return cached
 
 
-def _artifact(device, cores, tiles, tensors):
+def _artifact(device, cores, tiles, tensors, actual_rows):
     key = (str(device), cores, tiles)
     artifact = _ARTIFACTS.get(key)
     if artifact is not None:
@@ -2553,7 +2680,7 @@ def _artifact(device, cores, tiles, tensors):
     with _ARTIFACT_LOCK:
         artifact = _ARTIFACTS.get(key)
         if artifact is None:
-            artifact = tla.compile(MlaEpilogue(tiles), *tensors, options="--npu-arch 3510")
+            artifact = tla.compile(MlaEpilogue(tiles), *tensors, tla.Int32(actual_rows), options="--npu-arch 3510")
             _ARTIFACTS[key] = artifact
             while len(_ARTIFACTS) > _ARTIFACT_CACHE_MAX:
                 _ARTIFACTS.popitem(last=False)
@@ -2630,15 +2757,16 @@ def run(x, woa, wob, descale_woa, descale_wob, rope_sin, rope_cos, out=None):
             p_c = _tiles(chunk_t, groups, cores)
             padded_c = p_c.m * p_c.m_tiles
             out_rows_c = padded_c if p_c.row_pipeline_32 else chunk_t
-            if out_rows_c == chunk_t:
-                chunk_out = result[start:end]
-            else:
-                chunk_out = torch.empty((out_rows_c, N2), dtype=torch.bfloat16, device=x.device)
+            chunk_out = (
+                result[start:end]
+                if out_rows_c == chunk_t
+                else torch.empty((out_rows_c, N2), dtype=torch.bfloat16, device=x.device)
+            )
             aq, asc, yq, ysc, aq_tensor, asc_tensor, yq_tensor, ysc_tensor = _workspace(x.device, padded_c, width, k2)
             chunk_tensors = (
-                _bind(x_flat[start:end]),
-                _bind(rope_sin[start:end]),
-                _bind(rope_cos[start:end]),
+                _bind(x_flat[start:end], dynamic=True),
+                _bind(rope_sin[start:end], dynamic=True),
+                _bind(rope_cos[start:end], dynamic=True),
                 woa_t,
                 sa_t,
                 wob_t,
@@ -2647,11 +2775,11 @@ def run(x, woa, wob, descale_woa, descale_wob, rope_sin, rope_cos, out=None):
                 asc_tensor,
                 yq_tensor,
                 ysc_tensor,
-                _bind(chunk_out),
+                _bind(chunk_out, dynamic=True),
             )
-            art = _artifact(x.device, cores, p_c, chunk_tensors)
+            art = _artifact(x.device, cores, p_c, chunk_tensors, chunk_t)
             if art is not None:
-                art(*chunk_tensors, block_num=cores)
+                art(*chunk_tensors, tla.Int32(chunk_t), block_num=cores)
             if out_rows_c != chunk_t:
                 result[start:end].copy_(chunk_out[:chunk_t])
         return result
@@ -2660,14 +2788,14 @@ def run(x, woa, wob, descale_woa, descale_wob, rope_sin, rope_cos, out=None):
     # Use full height Fixpipe stores for the two-row-tile schedule on 32 cores.
     out_rows = padded if p.row_pipeline_32 else t
     if out is None:
-        result = torch.empty((out_rows, N2), dtype=torch.bfloat16, device=x.device)
+        run_out = torch.empty((out_rows, N2), dtype=torch.bfloat16, device=x.device)
     else:
-        result = out if out_rows == t else torch.empty((out_rows, N2), dtype=torch.bfloat16, device=x.device)
+        run_out = out if out_rows == t else torch.empty((out_rows, N2), dtype=torch.bfloat16, device=x.device)
     aq, asc, yq, ysc, aq_tensor, asc_tensor, yq_tensor, ysc_tensor = _workspace(x.device, padded, width, k2)
     tensors = (
-        _bind(x.view(t, width)),
-        _bind(rope_sin),
-        _bind(rope_cos),
+        _bind(x.view(t, width), dynamic=True),
+        _bind(rope_sin, dynamic=True),
+        _bind(rope_cos, dynamic=True),
         _bind(woa.view(k2, K1), tla.arch.ColumnMajor, (K1, k2), FP8),
         _bind(descale_woa.view(k2, K1 // MX), dtype=E8),
         _bind(wob, tla.arch.ColumnMajor, (k2, N2), FP8),
@@ -2676,12 +2804,12 @@ def run(x, woa, wob, descale_woa, descale_wob, rope_sin, rope_cos, out=None):
         asc_tensor,
         yq_tensor,
         ysc_tensor,
-        _bind(result),
+        _bind(run_out, dynamic=True),
     )
-    art = _artifact(x.device, cores, p, tensors)
+    art = _artifact(x.device, cores, p, tensors, t)
     if art is not None:
-        art(*tensors, block_num=cores)
+        art(*tensors, tla.Int32(t), block_num=cores)
     if out is None:
-        return result[:t] if out_rows != t else result
-    if result is not out:
-        out.copy_(result[:t])
+        return run_out[:t] if out_rows != t else run_out
+    if run_out is not out:
+        out.copy_(run_out[:t])

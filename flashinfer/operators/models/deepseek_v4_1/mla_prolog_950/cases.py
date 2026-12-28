@@ -7,7 +7,7 @@ kernel's exponent rounding, interleaved tail RoPE and the packed KV row.  All
 arithmetic is on CPU and never calls the device kernel.
 """
 
-TOLERANCES = ((0.02, 0.01), (0.02, 0.01), (0, 0))
+TOLERANCES = ((0.02, 0.01), (0, 0), (0, 0))
 
 CASE_PARAMETERS = (
     {"tokens": 32},
@@ -81,10 +81,10 @@ def _reference(
     qa = (xd @ _dequantize(torch, wqa, descale_wqa).T).bfloat16()
     kv = (xd @ _dequantize(torch, wkv, descale_wkv).T).bfloat16()
 
-    qr_out = _rms_norm(torch, qa, norm_weight_qr, norm_eps).bfloat16()
-    qr_fp8, qr_exponent = _quantize_mxfp8(torch, qr_out.float())
+    qr_bf16 = _rms_norm(torch, qa, norm_weight_qr, norm_eps).bfloat16()
+    qr_out, qr_exponent = _quantize_mxfp8(torch, qr_bf16.float())
     q_out = (
-        _dequantize(torch, qr_fp8, qr_exponent.contiguous().view(torch.float8_e8m0fnu))
+        _dequantize(torch, qr_out, qr_exponent.contiguous().view(torch.float8_e8m0fnu))
         @ _dequantize(torch, wqb, descale_wqb).T
     ).bfloat16()
     q_out = q_out.view(tokens, Q_HEADS, HEAD_DIM)
