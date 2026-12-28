@@ -3,6 +3,7 @@
 from dataclasses import replace
 
 from flashinfer import config
+from flashinfer.operators.fastpath import _catlass_allocator, _catlass_metadata, _output_specs
 from flashinfer.runtime import Backend, current_hardware, dispatch, get_global_registry
 from flashinfer.runtime.dispatch import admit_operator_profile, operator_runner_profiles, remember_operator_runner
 from flashinfer.runtime.runner import selected_runner
@@ -29,16 +30,6 @@ def _torch_declaration(contract, out):
         return invoke
 
     return AscendCOp(contract.torch_name + ("_out" if out else ""), schema, wrap(execute), wrap(fake), outputs)
-
-
-def _empty(spec):
-    import torch
-    import torch_npu
-
-    # Our 1D/3D outputs normally already have ND storage. Do not perform a
-    # redundant format cast, or retain a previous call's writable buffers.
-    tensor = torch.empty(spec.shape, dtype=getattr(torch, spec.dtype), device=spec.device)
-    return tensor if torch_npu.get_npu_format(tensor) == 2 else torch_npu.npu_format_cast(tensor, 2)
 
 
 class SparseAttention:
@@ -108,26 +99,16 @@ class SparseAttention:
             return None
         # Position, not identity, defines the ABI: ORI and CMP may alias at
         # warmup and come from independent tensors on the very next call.
-        metadata = []
-        for t in tensors:
-            if t is None:
-                if len(metadata) < self.required:
-                    return None
-                metadata.append(None)
-            elif (
-                type(t) is not torch.Tensor
-                or t.device != device
-                or t.layout != torch.strided
-                or t.requires_grad
-                or t.dtype == torch.int8
-            ):
-                return None
-            else:
-                metadata.append((t.dtype, t.shape, t.stride(), torch_npu.get_npu_format(t)))
+        metadata = _catlass_metadata(torch, torch_npu, tensors, device)
+        if metadata is None or any(
+            i < self.required if slot is None else slot[0] == torch.int8 or slot[-1] is None
+            for i, slot in enumerate(metadata)
+        ):
+            return None
         profile = (
             "glm_paged",
             device,
-            tuple(metadata),
+            metadata,
             attrs["softmax_scale"].hex(),
             attrs.get("sparse_mode"),
             attrs["return_softmax_lse"],
@@ -137,6 +118,7 @@ class SparseAttention:
         selector = (self.contract.op, backend, kernel_id)
         profiles = operator_runner_profiles(registry, selector, hardware)
         plan = profiles.get(profile) if profiles is not None else None
+        specs = None
         if plan is None:
             from flashinfer.operators.runtime import signature
 
@@ -148,13 +130,17 @@ class SparseAttention:
                 return None
             profiles = admit_operator_profile(registry, selector, hardware, request, decision)
             runner = selected_runner(decision.kernel_id, registry, prepare=True)
-            specs = invocation.outputs
+            # Probe the ND allocation strategy once per admitted profile.
+            # Only the recipe is cached, never the writable output buffers.
+            outputs = []
+            specs = _output_specs(torch, torch_npu, invocation.outputs, outputs)
         else:
-            runner, specs = plan
-        outputs = (_empty(specs[0]), _empty(specs[1]))
+            runner, allocate = plan
+            outputs = allocate()
         # The normal Runner rechecks live query offsets and stream quotas and
         # binds current pointers, page pitches and scale on every invocation.
         runner(*tensors, *outputs, **attrs)
         if plan is None and profiles is not None:
-            remember_operator_runner(profiles, profile, (runner, specs))
-        return outputs
+            allocate = _catlass_allocator(torch, torch_npu, specs)
+            remember_operator_runner(profiles, profile, (runner, allocate))
+        return tuple(outputs)

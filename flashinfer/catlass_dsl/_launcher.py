@@ -1,19 +1,19 @@
 """Submit CATLASS DSL kernels through TorchNPU's native task queue."""
 
-from functools import lru_cache
 import hashlib
 import importlib.util
 import os
-from pathlib import Path
 import shutil
 import subprocess
+import sys
 import sysconfig
+from pathlib import Path
 from threading import Lock
-
 
 _MODULE = "_flashinfer_catlass_dsl_launcher"
 _SOURCE = "csrc/catlass_dsl/launcher.cpp"
 _launcher_lock = Lock()
+_launcher = None
 
 
 class _LauncherBuild:
@@ -101,18 +101,44 @@ class _LauncherBuild:
             raise RuntimeError("CATLASS DSL launcher compilation failed")
 
 
-@lru_cache(maxsize=1)
-def _load_launcher():
+def _launcher_path(*, cached_only):
     from flashinfer.jit.build import _build_record
     from flashinfer.jit.cache import DiskJitBuildStore
+    from flashinfer.jit.env import JitCompilationPolicy
 
     builder = _LauncherBuild()
     store = DiskJitBuildStore()
-    record = _build_record(builder.declare(), backend=builder, store=store)
-    spec = importlib.util.spec_from_file_location(_MODULE, store.artifact_path(record))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    policy = JitCompilationPolicy.CACHE_ONLY if cached_only else None
+    record = _build_record(builder.declare(), backend=builder, store=store, policy=policy)
+    return store.artifact_path(record)
+
+
+def _load_launcher(*, cached_only=False):
+    global _launcher
+    with _launcher_lock:
+        if _launcher is None:
+            path = _launcher_path(cached_only=cached_only)
+            spec = importlib.util.spec_from_file_location(_MODULE, path)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            _launcher = module
+        return _launcher
+
+
+def tensor_ops(*, probe=False):
+    """Reuse the host extension without compiling anything for metadata alone.
+
+    Probe the verified disk cache once when admitting a new profile. A miss
+    leaves the Python path in place until a queued launch loads the extension.
+    """
+    if _launcher is not None or not probe or not os.environ.get("ASCEND_HOME_PATH"):
+        return _launcher
+    if not hasattr(sys.modules.get("torch"), "compiled_with_cxx11_abi"):
+        return None
+    try:
+        return _load_launcher(cached_only=True)
+    except (ImportError, OSError, RuntimeError):
+        return None
 
 
 class PreparedLaunch:
@@ -129,8 +155,7 @@ class PreparedLaunch:
             or config.print_argument_layout
         ):
             raise RuntimeError("CATLASS DSL queued launch requires static UB and no device printing")
-        with _launcher_lock:
-            self._launch = _load_launcher().launch
+        self._launch = _load_launcher().launch
         # The pinned CATLASS DSL runtime lazily loads the binary per device.
         self._executor = compiled._get_executor()
         self._pack = compiled.execution_args.generate_launch_payload
@@ -138,3 +163,9 @@ class PreparedLaunch:
 
     def __call__(self, arguments, tensors, *, block_num):
         self._launch(self._name, self._executor.function_handle, block_num, self._pack(arguments), tensors)
+
+
+if __name__ == "__main__":
+    # Prebuild the host extension for workloads without a queued DSL launch.
+    os.environ.setdefault("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
+    print(_launcher_path(cached_only=False))

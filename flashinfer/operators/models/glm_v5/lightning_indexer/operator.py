@@ -190,6 +190,8 @@ OPERATOR = OperatorDefinition(
     ),
     output_names=("sparse_indices", "sparse_values"),
     infer=infer,
+    # TND prefix sums become Python runner attributes. Read them on every call.
+    fastpath_guard=lambda args: args["actual_seq_lengths_query"] is None and args["actual_seq_lengths_key"] is None,
     description=(
         "Full-visible (sparse_mode=0) or right-aligned causal (sparse_mode=1) TopK of the "
         "head-weighted sum of ReLU(QK). "

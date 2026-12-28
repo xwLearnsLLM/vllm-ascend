@@ -56,9 +56,13 @@ def _check_kv(arguments, batch, seq):
     return (key.shape[0], 128, 1, 512)
 
 
+def _shared_kv(k, v):
+    return k is v or (k.stride() == v.stride() and k.data_ptr() == v.data_ptr())
+
+
 def _model_case(q, k, v, paged):
     # Keep storage and device access out of fake/meta calls.
-    if q.device.type != "npu" or (k is not v and (k.stride() != v.stride() or k.data_ptr() != v.data_ptr())):
+    if q.device.type != "npu" or not _shared_kv(k, v):
         return None
     import torch
 
@@ -128,6 +132,7 @@ OPERATOR = OperatorDefinition(
     output_names=("attention_out", "softmax_max", "softmax_sum"),
     infer=infer,
     validate_values=validate_values,
+    fastpath_guard=lambda args: _shared_kv(args["key"], args["value"]),
     description=(
         "GLM V5 sparse attention on Ascend 950 with shared latent KV and separate RoPE. "
         "Returns attention_out, softmax_max and softmax_sum. The last two are empty for paged KV."

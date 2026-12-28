@@ -157,15 +157,12 @@ def batch_format_codes(tensors):
 
 def _physical_layouts(tensors, known=None):
     if known is not None and tensors:
-        layouts = []
-        for tensor in tensors:
-            code = known.get(id(tensor))
-            if code is None:
-                layouts = None
-                break
-            layouts.append(_NPU_LAYOUTS.get(code, ""))
-        if layouts is not None:
-            return tuple(layouts)
+        # Optional and Host operands have no NPU format. A missing slot
+        # must not force us to query every known NPU operand a second time.
+        return tuple(
+            _NPU_LAYOUTS.get(code, "") if (code := known.get(id(t))) is not None else _tensor_physical_layout(t)
+            for t in tensors
+        )
     codes = batch_format_codes(tensors)
     if codes is not None:
         return tuple(_NPU_LAYOUTS.get(code, "") for code in codes)

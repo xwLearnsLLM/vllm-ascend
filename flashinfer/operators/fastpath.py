@@ -7,7 +7,7 @@ import threading
 from enum import IntEnum
 
 from .. import config
-from ..runtime.schema import GraphCapability
+from ..runtime.schema import Backend, GraphCapability
 
 _MAX_ENTRIES = 64
 
@@ -215,7 +215,7 @@ def _reason_with_policy(policy, detail):
 
 
 def _sole_implementation(registry, op, hardware):
-    from ..runtime.schema import Backend, CompileMode
+    from ..runtime.schema import CompileMode
     from ..runtime.dispatch import _backend_policy
     from ..runtime import DispatchError
 
@@ -692,6 +692,181 @@ def _restore_diagnostic(entry, tensors):
         return
 
 
+def _catlass_metadata(torch, torch_npu, tensors, device):
+    """Read current Tensor slots in one call, or use the same key without a launcher."""
+    from flashinfer.catlass_dsl import _launcher
+
+    native = _launcher.tensor_ops()
+    if native is not None:
+        return native.tensor_metadata(tensors, device.index)
+
+    metadata = []
+    formats = {}
+    for tensor in tensors:
+        if tensor is None:
+            metadata.append(None)
+            continue
+        if type(tensor) is not torch.Tensor or tensor.layout is not torch.strided or tensor.requires_grad:
+            return None
+        dev = tensor.device
+        if dev == device:
+            code = formats.get(id(tensor))
+            if code is None:
+                code = formats[id(tensor)] = torch_npu.get_npu_format(tensor)
+        elif dev.type == "cpu":
+            # A Host slot must never hit a device slot's entry. The contract
+            # checks invocation.host_input_indices on each new key.
+            code = None
+        else:
+            return None
+        metadata.append((tensor.dtype, tensor.shape, tensor.stride(), code))
+    return tuple(metadata)
+
+
+def _catlass_allocator(torch, torch_npu, specs):
+    """Prepare once after a successful launch, without retaining output tensors."""
+    from flashinfer.catlass_dsl import _launcher
+
+    native = _launcher.tensor_ops(probe=True)
+    if native is not None:
+        return native.output_allocator(specs)
+
+    # An operator without a queued launch may warm up before another operator
+    # loads the shared launcher. Upgrade its allocator on the next cache hit.
+    allocate = None
+
+    def allocate_outputs():
+        nonlocal allocate
+        if allocate is None:
+            module = _launcher.tensor_ops()
+            if module is None:
+                return _allocate(torch, torch_npu, specs)
+            allocate = module.output_allocator(specs)
+        return allocate()
+
+    return allocate_outputs
+
+
+def _build_catlass_hot(plan, torch, torch_npu, context, hardware):
+    """Cache exact, validated functional calls to a sole CATLASS implementation.
+
+    No native package or ACLNN format adapter is required. Keep live tensors
+    out of entries, including Host inputs. Only the declared tensor slots may
+    be forwarded to the runner, in order, with absent trailing slots omitted.
+    """
+    from ..runtime import dispatch
+    from ..runtime.runner import selected_runner, selection_options
+    from .catalog import definition
+    from .runtime import signature
+
+    operator = definition(plan.op)
+    registry, revision, env = context
+    env_matches = _make_env_matcher(env)
+    guard = operator.fastpath_guard
+    validate = operator.validate_values
+    declarations = operator.arguments
+    types = {"int": int, "float": float, "bool": bool, "str": str, "Tensor": torch.Tensor}
+    fields = tuple((types[kind.rstrip("?")], kind.endswith("?")) for kind, *_ in declarations)
+    entries = plan.entries
+    bind = plan.bind
+    tracing = getattr(getattr(torch, "jit", None), "is_tracing", None)
+    identity = plan.sole_identity
+    current_device = torch.npu.current_device
+    capturing = torch_npu.npu.is_current_stream_capturing
+    in_dispatch_mode = torch.utils._python_dispatch.is_in_torch_dispatch_mode
+    has_torch_function = torch.overrides.has_torch_function
+    Tensor = torch.Tensor
+
+    def hot(args, kwargs):
+        if _is_compiling is not None and _is_compiling():
+            return MISS
+        if _get_registry() is not registry or registry._revision != revision or not env_matches():
+            return _SLOW
+        if kwargs.get("out") is not None or (tracing is not None and tracing()) or in_dispatch_mode():
+            return MISS
+        backend = kwargs.get("backend")
+        kernel_id = kwargs.get("kernel_id")
+        if (
+            (backend is not None and type(backend) not in (str, Backend))
+            or (kernel_id is not None and type(kernel_id) is not str)
+            or (backend == "auto" and config.default_backend() != "auto")
+        ):
+            return MISS
+        try:
+            values, _ = bind(args, kwargs)
+        except _Ineligible:
+            return MISS
+
+        # Exact schema types keep e.g. False, 0 and 0.0 from sharing an
+        # entry. Let Torch handle conversions and report schema errors.
+        tensors = []
+        scalars = []
+        for value, (expected, optional) in zip(values, fields):
+            if type(value) is not expected and not (optional and value is None):
+                return MISS
+            if expected is Tensor:
+                tensors.append(value)
+            else:
+                if type(value) is int and not -(1 << 63) <= value < (1 << 63):
+                    return MISS
+                scalars.append(value.hex() if type(value) is float else value)
+        if not tensors or tensors[0] is None or has_torch_function(tensors):
+            return MISS
+        device = tensors[0].device
+        if device.type not in ("npu", "privateuseone") or device.index != current_device() or capturing():
+            return MISS
+        metadata = _catlass_metadata(torch, torch_npu, tensors, device)
+        if metadata is None:
+            return MISS
+        key = (device, metadata, tuple(scalars))
+        entry = entries.get(key)
+        # A scoped registry in another thread may have replaced the plan
+        # while this call was querying metadata.
+        if plan.hot is not hot:
+            return MISS
+        if guard is not None or validate is not None or entry is None:
+            arguments = dict(zip(plan.names, values), out=None, backend=backend, kernel_id=kernel_id)
+            if guard is not None and not guard(arguments):
+                return MISS
+
+        if entry is None:
+            formats = {id(t): m[-1] for t, m in zip(tensors, metadata) if m is not None}
+            request, _, invocation = signature(plan.op, arguments, formats=formats)
+            inputs = invocation.inputs
+            if (
+                len(inputs) > len(tensors)
+                or any(t is not arg for t, arg in zip(inputs, tensors))
+                or any(t is not None for t in tensors[len(inputs) :])
+                or selection_options(invocation.attributes.items()) is None
+            ):
+                return MISS
+            decision = dispatch(request, hardware, backend=backend, kernel_id=kernel_id, registry=registry)
+            if decision.kernel_id != identity[1]:
+                return MISS
+            runner = selected_runner(decision.kernel_id, registry)
+            # Match execute(): contract and admission before value checks.
+            if validate is not None:
+                validate(arguments)
+            outputs = []
+            specs = _output_specs(torch, torch_npu, invocation.outputs, outputs)
+            runner(*inputs, *outputs, **invocation.attributes)
+            allocate = _catlass_allocator(torch, torch_npu, specs)
+            with _lock:
+                if plan.hot is hot:
+                    _put_bounded(entries, key, (runner, len(inputs), invocation.attributes, allocate))
+            _counters[1] += 1
+        else:
+            runner, count, attributes, allocate = entry
+            if validate is not None:
+                validate(arguments)
+            outputs = allocate()
+            runner(*tensors[:count], *outputs, **attributes)
+            _counters[0] += 1
+        return outputs[0] if len(outputs) == 1 else tuple(outputs)
+
+    return hot
+
+
 def _build_hot(plan, torch, torch_npu, context, query, format_free):
     torch_module = torch
     Tensor = torch.Tensor
@@ -927,6 +1102,14 @@ def fast_call(op, args, kwargs):
                 raise _Ineligible(reason, sticky=True)
             plan.sole_identity = identity
             plan.sole = sole
+        if plan.sole_identity[0] == Backend.CATLASS_DSL.value:
+            hot = _build_catlass_hot(plan, torch, torch_npu, context, hardware)
+            with _lock:
+                if plan.context != context:
+                    return MISS
+                plan.hot = hot
+            result = hot(args, kwargs)
+            return MISS if result is _SLOW else result
         values, out = plan.bind(args, kwargs)
         tensors, device = _guard(values, plan, torch)
         query = _format_query()

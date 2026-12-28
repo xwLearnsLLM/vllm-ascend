@@ -95,6 +95,9 @@ class OperatorDefinition:
     description: str = ""
     tensor_shapes: tuple = ()
     torch_declarations: object = None
+    # Return False when metadata alone cannot establish that a cached
+    # invocation is valid (e.g. live storage aliases or tensor-derived attrs).
+    fastpath_guard: object = None
 
     def __post_init__(self):
         if (
@@ -106,6 +109,8 @@ class OperatorDefinition:
             or not self.op
             or self.infer is not None
             and not callable(self.infer)
+            or self.fastpath_guard is not None
+            and not callable(self.fastpath_guard)
             or self.validate_values is not None
             and not callable(self.validate_values)
         ):
