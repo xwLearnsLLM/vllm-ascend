@@ -220,6 +220,9 @@ def test_disabled_hisparse_short_circuits_before_runtime_probe():
 def test_non_a5_disables_collocated_prefetch():
     config = SimpleNamespace(
         attention_config=SimpleNamespace(hisparse_config=SimpleNamespace()),
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=1, decode_context_parallel_size=1, pipeline_parallel_size=1
+        ),
         model_config=SimpleNamespace(enforce_eager=False),
         compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY),
         kv_transfer_config=None,

@@ -23,6 +23,7 @@ from vllm_ascend.hisparse.backend import AscendHiSparseBackend
 def local_pool(monkeypatch):
     cfg = NS(
         attention_config=NS(hisparse_config=NS()),
+        parallel_config=NS(prefill_context_parallel_size=1, decode_context_parallel_size=1, pipeline_parallel_size=1),
         model_config=NS(enforce_eager=False),
         compilation_config=NS(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY),
         kv_transfer_config=None,
@@ -129,7 +130,7 @@ def test_invalid_request_does_not_fall_back(local_pool):
 @pytest.mark.parametrize("tp", [1, 8])
 def test_collocated_uses_one_shared_arena_per_worker(local_pool, monkeypatch, tp):
     pool, arena, _, mapped = local_pool
-    pool.vllm_config.parallel_config = NS(tensor_parallel_size=tp)
+    pool.vllm_config.parallel_config.tensor_parallel_size = tp
     storage = ctypes.create_string_buffer(4 * host_pool.mmap.PAGESIZE)
     arena.malloc.return_value = ctypes.addressof(storage)
     arena.get_dva.side_effect = lambda ptr: ptr + 8192
@@ -245,3 +246,53 @@ def test_collocated_skips_aicpu_pool_when_profiled_zero_groups(local_pool):
     arena.initialize.assert_not_called()
     check.assert_called_once_with(31)
     mapped.assert_called_once_with((31,), torch.int8, memfabric=False)
+
+
+@pytest.mark.parametrize("fused", [True, False])
+def test_private_pool_placement_restores_affinity(local_pool, monkeypatch, fused):
+    pool, arena, _, mapped = local_pool
+    pool.vllm_config.additional_config = {"hisparse_host_numa_nodes": [2]}
+    monkeypatch.setattr("vllm_ascend.hisparse.fused_ops.fused_ops_enabled", lambda config=None: fused)
+    if not fused:
+        # The baseline still selects URMA when available.
+        monkeypatch.setattr(urma_group, "_urma_runtime_error", lambda: "no arena")
+    monkeypatch.setattr(host_pool, "_local_pool_cpus", lambda nodes: (0, [1, 2]))
+    monkeypatch.setattr(host_pool.os, "sched_getaffinity", lambda pid: {0, 1})
+    bind = Mock()
+    monkeypatch.setattr(host_pool.os, "sched_setaffinity", bind)
+    mapped.side_effect = MemoryError("allocation failed")
+    with pytest.raises(MemoryError, match="allocation failed"):
+        pool.allocate(31)
+    assert bind.call_args_list == [call(0, {1}), call(0, {0, 1})]
+    arena.initialize.assert_not_called()
+
+
+def test_memfabric_pd_decode_keeps_manager_with_fused_path(local_pool, monkeypatch):
+    pool, arena, _, mapped = local_pool
+    monkeypatch.setattr("vllm_ascend.hisparse.fused_ops.fused_ops_enabled", lambda config=None: True)
+    pool.vllm_config.kv_transfer_config = NS(
+        kv_connector="MultiConnector",
+        kv_connector_extra_config={
+            "connectors": [
+                {"kv_connector": "HiSparseConnector", "kv_role": "kv_both"},
+                {
+                    "kv_connector": "MooncakeConnectorV2",
+                    "kv_role": "kv_consumer",
+                    "kv_connector_extra_config": {"transfer_backend": "memfabric"},
+                },
+            ]
+        },
+    )
+    backing = torch.full((64,), 3, dtype=torch.int8)
+    backing._hisparse_registration = NS(tensor=backing, _urma_pool=None, device_ptr=0x4000)
+    mte = Mock(return_value=NS(base_tensor=backing))
+    monkeypatch.setattr(host_pool, "MemFabricSharedHostRegion", mte)
+
+    payload = pool.allocate(31)
+
+    mte.assert_called_once_with([31], group=None)
+    assert pool.registered._hisparse_registration.offload_manager.is_host_writer
+    assert pool.shared_region is None
+    assert payload.numel() == 31
+    mapped.assert_not_called()
+    arena.initialize.assert_not_called()

@@ -194,6 +194,8 @@ def test_core_pool_plan_selects_memfabric_allocator(
     # Keep private allocator cases independent of the host's optional URMA SDK.
     monkeypatch.setattr(urma_group, "_select_urma_mode", unwrap(urma_group._select_urma_mode))
     monkeypatch.setattr(urma_group, "_urma_runtime_error", lambda: "no SDK")
+    # The default HiSparse decode; host_pool.py covers the fused one.
+    monkeypatch.setattr("vllm_ascend.hisparse.fused_ops.fused_ops_enabled", lambda config=None: False)
     monkeypatch.setattr(core_config, "get_current_vllm_config_or_none", lambda: config)
     monkeypatch.setattr(core_hisparse_backend, "current_platform", NPUPlatform)
     private_backend = core_hisparse_backend.get_hisparse_backend()

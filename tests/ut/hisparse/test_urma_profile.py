@@ -10,6 +10,7 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 import torch
+from vllm.config import KVTransferConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.workspace import WorkspaceManager
 
@@ -42,6 +43,9 @@ class TestUrmaProfile(TestCase):
         self.manager = WorkspaceManager(torch.device("cpu"))
         self.config = NS(
             attention_config=NS(hisparse_config=NS()),
+            parallel_config=NS(
+                prefill_context_parallel_size=1, decode_context_parallel_size=1, pipeline_parallel_size=1
+            ),
             model_config=NS(enforce_eager=False),
             compilation_config=NS(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY),
             kv_transfer_config=None,
@@ -164,8 +168,8 @@ class TestUrmaProfile(TestCase):
             "kv_role": role,
             "kv_connector_extra_config": extra,
         }
-        self.config.kv_transfer_config = NS(
-            kv_connector="MultiConnector", kv_connector_extra_config={"connectors": [child]}
+        self.config.kv_transfer_config = KVTransferConfig(
+            kv_connector="MultiConnector", kv_role=role, kv_connector_extra_config={"connectors": [child]}
         )
         self.config.parallel_config = NS(
             tensor_parallel_size=1,
