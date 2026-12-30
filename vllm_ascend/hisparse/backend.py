@@ -13,6 +13,7 @@ import torch
 from vllm.logger import logger
 from vllm.v1.hisparse.backend import HiSparseBackend
 
+from vllm_ascend.hisparse.fused_ops import fused_ops_enabled
 from vllm_ascend.utils import get_aux_stream
 
 if TYPE_CHECKING:
@@ -99,12 +100,20 @@ def prepare_hisparse_workspaces(forward_context: dict[str, Any], *, vllm_config:
 
     prefetch_groups: dict[torch.device, list[HiSparseIndexGroup]] = {}
     leaders = []
+    fused = fused_ops_enabled()
     for layer in forward_context.values():
         cache = getattr(layer, "hisparse_cache", None)
         if cache is None:
             continue
         runtime = cache.runtime
         group = runtime.index_group
+        if fused:
+            from vllm_ascend.hisparse.fused_ops import create_fused_ops
+
+            if getattr(group, "_ascend_profiled_fused", None) is None:
+                group._ascend_profiled_fused = create_fused_ops(runtime=group.leader, leader_ops=None)
+            runtime._ascend_profiled_cache_ops = None, _allocate_attention_lengths(runtime)
+            continue
         if runtime is group.leader:
             # Re-profiling may disable FULL graphs or switch the workspace manager.
             # Restore the SyncLaunch producer in case an earlier fallback switched copy_stream.
@@ -212,7 +221,8 @@ class AscendHiSparseBackend(HiSparseBackend):
                 raise RuntimeError("Ascend HiSparse requires the compiled Ascend DMA extension.") from error
             if not hasattr(torch.ops._C_ascend, "swap_blocks_batch"):
                 raise RuntimeError("Ascend HiSparse requires the Ascend swap_blocks_batch operator.")
-        _load_resolver()
+        if not fused_ops_enabled():
+            _load_resolver()
 
     def pin_tensor(self, tensor: torch.Tensor) -> None:
         from vllm_ascend.hisparse.host_pool import MappedHostTensor
@@ -229,8 +239,12 @@ class AscendHiSparseBackend(HiSparseBackend):
 
         group = runtime.index_group
         prepared = getattr(runtime, "_ascend_profiled_cache_ops", None)
+        leader_ops = None
+        fused = fused_ops_enabled()
         if runtime is group.leader:
-            workspace = prepared[0] if prepared is not None else _allocate_resolver_workspace(runtime)
+            workspace = None
+            if not fused:
+                workspace = prepared[0] if prepared is not None else _allocate_resolver_workspace(runtime)
         else:
             leader_ops = group.leader.cache_ops
             if not isinstance(leader_ops, HiSparseNPUOps):
@@ -283,11 +297,20 @@ class AscendHiSparseBackend(HiSparseBackend):
             attention_block_stride=attention_block_stride,
             attention_lengths=attention_lengths,
         )
-        if is_c8:
+        if fused:
+            from vllm_ascend.hisparse.fused_ops import create_fused_ops
+
+            if not is_c8:
+                raise ValueError("HiSparse QLIH requires C8 cache storage")
+            state = getattr(group, "_ascend_profiled_fused", None)
+            if state is not None and runtime is group.leader:
+                state.on_rebind()
+            ops.fused = state or create_fused_ops(runtime=runtime, leader_ops=leader_ops)
+        elif is_c8:
             _bind_overlap_host_cache(runtime, ops)
         if prepared is not None:
             del runtime._ascend_profiled_cache_ops
-        if getattr(ops.host_mapping, "_urma_pool", None) is not None:
+        if not fused and getattr(ops.host_mapping, "_urma_pool", None) is not None:
             from vllm_ascend.hisparse.urma_group import bind_urma_group
 
             bind_urma_group(runtime, ops)

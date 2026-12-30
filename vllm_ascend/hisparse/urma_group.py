@@ -40,9 +40,11 @@ class UrmaMode(Enum):
 
 def resolve_urma_mode(config) -> UrmaMode:
     """Share the deployment decision across layer construction, profiling and allocation."""
+    from .fused_ops import fused_ops_enabled
     from .host_pool import memfabric_pd_options
 
-    if config is None:
+    # CopySFA reads mapped host pages directly and never consumes the URMA follower bank.
+    if config is None or fused_ops_enabled(config):
         return UrmaMode.DISABLED
     transfer = getattr(config, "kv_transfer_config", None)
     pd, extra = memfabric_pd_options(transfer)
