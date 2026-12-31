@@ -617,7 +617,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void map_selected_rows(Para
   const int pages = (rows == 1 || rows > 4) ? MergeScratch : MergedPairs;
   asc_syncthreads();
   if (scratch[ScanTmp + 3]) {
-    if (params[RefillPlan]) __trap();
+    if (params[RefillPlan] || params[CopySources]) __trap();
     if (!rank && params[Errors] && tid < rows * 8) {
       ((GlobalRows)params[Errors])[first * 8 + tid] = tid == 0 ? -1 : 0;
     }
@@ -677,7 +677,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void map_selected_rows(Para
   const int rowValidFlag = scratch[RowValid + row];
   const int64_t nullBlock = int64_t(params[ResidentNullBlock]);
   const int nullBlock32 = (nullBlock >= 0 && nullBlock <= 0x7fffffff) ? int(nullBlock) : -1;
-  const bool hasOverlap = params[RefillPlan] != 0;
+  const bool hasOverlap = params[RefillPlan] != 0 || params[CopySources] != 0;
   const int mergeDstBase = (rows == 1 || rows > 4 ? MergedPairs : MergeScratch) + 2 * (offset - begin);
   if (ubTablesOnly) {
     LocalWords resTbl = scratch + resOff;
@@ -727,7 +727,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void map_selected_rows(Para
         scratch[AboveCutoff + (pos >> 5)] = strong;
         scratch[CutoffTies + (pos >> 5)] = tie;
       }
-      if (c >= begin && c < stop) scratch[pos] = needsHost ? -2 - token : (present ? physical : -1);
+      if (c >= begin && c < stop) scratch[pos] = needsHost ? -2 - token : (present ? (params[CopySources] ? token : physical) : -1);
       hostReferences += int(needsHost);
       if (useSortedMerge && c >= begin && c < end) {
         const int dst = mergeDstBase + 2 * c;
@@ -771,7 +771,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void map_selected_rows(Para
         scratch[AboveCutoff + (pos >> 5)] = strong;
         scratch[CutoffTies + (pos >> 5)] = tie;
       }
-      if (c >= begin && c < stop) scratch[pos] = needsHost ? -2 - token : (present ? physical : -1);
+      if (c >= begin && c < stop) scratch[pos] = needsHost ? -2 - token : (present ? (params[CopySources] ? token : physical) : -1);
       hostReferences += int(needsHost);
       if (useSortedMerge && c >= begin && c < end) {
         int dst = mergeDstBase + 2 * c;
@@ -1560,6 +1560,9 @@ __simt_callee__ inline void emit_commit_outputs(const BlockGeom<Mode>& geom, Par
     }
   }
   asc_syncthreads();
+  const bool copySfa = params[CopySources] != 0;
+  const int64_t copyBase = int64_t(request) * 32768;
+  if (copySfa && !rank && !tid) asc_stcg((GlobalRows)params[CopyCounts] + request, totalMisses);
   const int uniqueTokens = params[UniqueCount];
   const bool useCachedTokens =
       params[TokenLimit] - params[FirstToken] <= CompactTokenLimit && uniqueTokens <= MaxCachedTokens;
@@ -1576,14 +1579,19 @@ __simt_callee__ inline void emit_commit_outputs(const BlockGeom<Mode>& geom, Par
       } else {
         slot = a < 0 ? int(victims[j]) : (snapshot[a] & SlotMask);
       }
-      int value = hot_physical_row<Mode, LargeHot>(geom, scratch, hotTable, hotPageCount, slot);
+      int value = copySfa ? slot : hot_physical_row<Mode, LargeHot>(geom, scratch, hotTable, hotPageCount, slot);
       // Preserve the miss bit until each query has emitted its signed route.
       tokenOwner[i] = a < 0 ? ~value : value;
       if (a < 0) {
         int token = scratch[UniqueTokens + i];
         int pages = rows <= MaxRowsWithHostPages ? RetainedPages : CachedHostPages;
         int host = physical_row(geom, scratch + pages, source, columns, token, MaxRetainedPages);
-        scratch[UniqueTokens + i] = host;
+        if (copySfa) {
+          asc_stcg((GlobalRows)params[CopySources] + copyBase + j, token);
+          asc_stcg((GlobalRows)params[CopySlots] + copyBase + j, slot);
+        } else {
+          scratch[UniqueTokens + i] = host;
+        }
         asc_stcg(cachedTokens + slot, token);
         asc_stcg(hostRows + slot, host);
         if (hasSwaps) {
@@ -1611,11 +1619,14 @@ __simt_callee__ inline void emit_commit_outputs(const BlockGeom<Mode>& geom, Par
       for (int col = colInit; col < end; col += colStep) {
         const int i = row * kMaxTopK + col;
         int value = scratch[i];
+        // Preserve the logical token through the inverse two-segment permutation.
+        int tokenId = value;
         int route = -1;
         if (value < -1) {
           const int taggedId = -2 - value;
           const int id = taggedId & SlotMask;
           value = tokenOwner[id];
+          if (copySfa) tokenId = scratch[UniqueTokens + id];
           if (value < 0) {
             value = ~value;
             const int host = scratch[UniqueTokens + id];
@@ -1629,6 +1640,12 @@ __simt_callee__ inline void emit_commit_outputs(const BlockGeom<Mode>& geom, Par
         const int tieRank = (p & 65535) + count_prior_bits(tie, col);
         const int dest = value < 0 ? topk - 1 - col + aboveRank + tieRank
                                    : ((tie >> (col & 31)) & 1U ? aboveCount + tieRank : aboveRank);
+        if (copySfa) {
+          int code = scratch[i] < -1 ? value + (route != -1 ? 65536 : 0) : 32768;
+          asc_stcg(physical + dest, value < 0 ? -1 : code);
+          asc_stcg((GlobalRows)params[QuerySources] + (first + row) * topk + dest, value < 0 ? -1 : tokenId);
+          continue;
+        }
         int packed = -1;
         if (value >= 0) {
           const unsigned blk = geom.div(unsigned(value));
@@ -1651,6 +1668,8 @@ __simt_callee__ inline void emit_commit_outputs(const BlockGeom<Mode>& geom, Par
       for (int col = colInit; col < end; col += colStep) {
         const int i = row * kMaxTopK + col;
         int value = scratch[i];
+        // Preserve the logical token through the inverse two-segment permutation.
+        int tokenId = value;
         int route = -1;
         if (value < -1) {
           const int taggedId = -2 - value;
@@ -1663,12 +1682,17 @@ __simt_callee__ inline void emit_commit_outputs(const BlockGeom<Mode>& geom, Par
           } else {
             slot = assignment < 0 ? int(victims[j]) : (snapshot[assignment] & SlotMask);
           }
-          value = hot_physical_row<Mode, LargeHot>(geom, scratch, hotTable, hotPageCount, slot);
-          if (assignment < 0 && (hasPlan || (taggedId & SlotFlag))) {
+          value = copySfa ? slot : hot_physical_row<Mode, LargeHot>(geom, scratch, hotTable, hotPageCount, slot);
+          if (copySfa) tokenId = asc_ldcg(exchangeTokens + id);
+          if (assignment < 0 && (hasPlan || copySfa || (taggedId & SlotFlag))) {
             const int token = asc_ldcg(exchangeTokens + id);
             const int host = global_physical_row(geom, source, params[SourceCols], token);
             route = (taggedId & SlotFlag) ? host : -2 - host;
             if (taggedId & SlotFlag) {
+              if (copySfa) {
+                asc_stcg((GlobalRows)params[CopySources] + copyBase + j, token);
+                asc_stcg((GlobalRows)params[CopySlots] + copyBase + j, slot);
+              }
               asc_stcg(cachedTokens + slot, token);
               asc_stcg(hostRows + slot, host);
               if (hasSwaps) {
@@ -1686,6 +1710,12 @@ __simt_callee__ inline void emit_commit_outputs(const BlockGeom<Mode>& geom, Par
         const int tieRank = (p & 65535) + count_prior_bits(tie, col);
         const int dest = value < 0 ? topk - 1 - col + aboveRank + tieRank
                                    : ((tie >> (col & 31)) & 1U ? aboveCount + tieRank : aboveRank);
+        if (copySfa) {
+          int code = scratch[i] < -1 ? value + (route != -1 ? 65536 : 0) : 32768;
+          asc_stcg(physical + dest, value < 0 ? -1 : code);
+          asc_stcg((GlobalRows)params[QuerySources] + (first + row) * topk + dest, value < 0 ? -1 : tokenId);
+          continue;
+        }
         int packed = -1;
         if (value >= 0) {
           const unsigned blk = geom.div(unsigned(value));
@@ -1705,6 +1735,7 @@ __simt_callee__ inline void emit_commit_outputs(const BlockGeom<Mode>& geom, Par
       }
     }
   }
+  if (copySfa) asc_threadfence();
   if (params[RefillPlan]) {
     // Reconverge before shuffle, including lanes outside the last tile.
 #pragma unroll
@@ -1772,7 +1803,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void commit_refills(Params 
   // Fail closed for an invalid LRU slot. All peers have joined by
   // this point and the previous Hot state has not yet been modified.
   if (invalid) {
-    if (params[RefillPlan]) __trap();
+    if (params[RefillPlan] || params[CopySources]) __trap();
     if (!rank && !tid && params[Errors]) ((GlobalRows)params[Errors])[first * 8] = -1;
     if (!tid) params[StateIndex] = uint64_t(-2);
     return;
@@ -1804,7 +1835,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void commit_refills(Params 
   const int available = unmatched + reclaims;
   const int usedSlots = (totalHits - totalDuplicates) + totalMisses;
   if (totalMisses > available || usedSlots > int(params[MaxUnionRows])) {
-    if (params[RefillPlan]) __trap();
+    if (params[RefillPlan] || params[CopySources]) __trap();
     if (!rank && !tid && params[Errors]) ((GlobalRows)params[Errors])[first * 8] = usedSlots;
     if (!tid) params[StateIndex] = uint64_t(-2);
     return;
@@ -1827,7 +1858,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void commit_refills(Params 
     if (bad) asc_atomic_max(scratch + Summary + InvalidSlot, 1);
     asc_syncthreads();
     if (scratch[Summary + InvalidSlot]) {
-      if (params[RefillPlan]) __trap();
+      if (params[RefillPlan] || params[CopySources]) __trap();
       if (!rank && !tid && params[Errors]) ((GlobalRows)params[Errors])[first * 8] = -1;
       if (!tid) params[StateIndex] = uint64_t(-2);
       return;
@@ -1941,7 +1972,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void commit_refills_32k(Par
     ((GlobalRows)params[Errors])[first * 8 + tid] = 0;
   }
   if (invalid) {
-    if (params[RefillPlan]) __trap();
+    if (params[RefillPlan] || params[CopySources]) __trap();
     if (!rank && !tid && params[Errors]) ((GlobalRows)params[Errors])[first * 8] = -1;
     if (!tid) params[StateIndex] = uint64_t(-2);
     return;
@@ -1988,7 +2019,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void commit_refills_32k(Par
   const int available = unmatched + reclaims;
   const int usedSlots = (totalHits - totalDuplicates) + totalMisses;
   if (totalMisses > available || usedSlots > int(params[MaxUnionRows])) {
-    if (params[RefillPlan]) __trap();
+    if (params[RefillPlan] || params[CopySources]) __trap();
     if (!rank && !tid && params[Errors]) ((GlobalRows)params[Errors])[first * 8] = usedSlots;
     if (!tid) params[StateIndex] = uint64_t(-2);
     return;
@@ -2010,7 +2041,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void commit_refills_32k(Par
     if (bad) asc_atomic_max(scratch + Summary + InvalidSlot, 1);
     asc_syncthreads();
     if (scratch[Summary + InvalidSlot]) {
-      if (params[RefillPlan]) __trap();
+      if (params[RefillPlan] || params[CopySources]) __trap();
       if (!rank && !tid && params[Errors]) ((GlobalRows)params[Errors])[first * 8] = -1;
       if (!tid) params[StateIndex] = uint64_t(-2);
       return;
@@ -2083,7 +2114,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void commit_refills_32k(Par
 }
 
 __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void report_request_error(Params params) {
-  if (params[RefillPlan]) __trap();
+  if (params[RefillPlan] || params[CopySources]) __trap();
   if (params[CoreRank] == 0 && params[Errors]) {
     const int first = int(params[FirstRow]);
     const int end = int(params[RowLimit]);
@@ -2110,7 +2141,59 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void clear_inactive(Params 
   for (int r = from + request * teamSize + rank; r < rows; r += int(params[Requests]) * teamSize) {
     clear_rows(params, r, r + 1, true);
   }
-  if (params[RefillPlan]) asc_threadfence();
+  if (params[RefillPlan] || params[CopySources]) asc_threadfence();
+}
+
+// Each thread loads four adjacent pairs. The scan is also the barrier before
+// in-place stores. Route codes: -1 invalid, 32768 Resident, 65536+slot Miss.
+__simt_callee__ inline void partition_copy_row(LocalWords scratch, GlobalRows tokens, GlobalRows slots,
+                                              GlobalRows counts, GlobalRows logical, bool rawResident) {
+  const int tid = threadIdx.x;
+  constexpr int width = kMaxTopK / kThreads;
+  int ids[width], code[width], local = 0;
+#pragma unroll
+  for (int i = 0; i < width; ++i) {
+    int pos = tid * width + i;
+    ids[i] = asc_ldcg(logical + pos);
+    int v = asc_ldcg(slots + pos);
+    code[i] = rawResident && v >= 0 ? 32768 : v;
+    local += (code[i] >= 65536 ? 65536 : 0) + (code[i] >= 0);
+  }
+  int total = 0;
+  int prefix = exclusive_scan(scratch, local, tid, total);
+  int misses = total >> 16;
+  if (!tid) asc_stcg(counts, misses);
+#pragma unroll
+  for (int i = 0; i < width; ++i) {
+    int n = prefix & 65535, m = prefix >> 16;
+    int v = code[i];
+    int dst = v < 0 ? (total & 65535) + tid * width + i - n : (v >= 65536 ? m : misses + n - m);
+    asc_stcg(tokens + dst, v < 0 ? -1 : ids[i]);
+    asc_stcg(slots + dst, v == 32768 || v < 0 ? -1 : (v & 32767));
+    prefix += (v >= 65536 ? 65536 : 0) + (v >= 0);
+  }
+  asc_syncthreads();
+}
+
+__simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void publish_copy_sfa(
+    Params params, LocalWords scratch, int block, int blocks) {
+  for (int b = block; b < int(params[Requests]); b += blocks) {
+    const int state = ((GlobalRows)params[RequestStates])[b];
+    const auto starts = (GlobalRows)params[Starts];
+    const bool active = starts[b + 1] > starts[b] && unsigned(state) < params[NumStates];
+    if (!active && !threadIdx.x) ((GlobalRows)params[CopyCounts])[b] = 0;
+    for (int i = threadIdx.x; i < int(params[ResidentCols]); i += kThreads) {
+      int page = active ? ((GlobalRows)params[ResidentTable])[state * params[ResidentStride] + i]
+                        : int(params[ResidentNullBlock]);
+      ((GlobalRows)params[BatchResident])[b * params[ResidentCols] + i] = page;
+    }
+  }
+  for (int row = block; row < int(params[Rows]); row += blocks) {
+    int offset = row * kMaxTopK;
+    auto ids = (GlobalRows)params[QuerySources] + offset;
+    partition_copy_row(scratch, ids, (GlobalRows)params[PhysicalIndices] + offset,
+                       (GlobalRows)params[Counts] + row, ids, false);
+  }
 }
 
 // Merge matching words from two or four cores. The attention kernel reads

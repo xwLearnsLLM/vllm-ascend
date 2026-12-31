@@ -33,6 +33,10 @@ constexpr size_t kSwapCountsOutput = 9;
 constexpr size_t kMissMaskOutput = 10;
 constexpr size_t kStatsOutput = 11;
 constexpr size_t kCachedTokensOutput = 12;
+constexpr size_t kCopySourceOutput = 13;
+constexpr size_t kCopySlotsOutput = 14;
+constexpr size_t kCopyCountsOutput = 15;
+constexpr size_t kBatchResidentOutput = 16;
 
 constexpr size_t kHostRowsAttr = 0;
 constexpr size_t kHotBlockSizeAttr = 1;
@@ -417,6 +421,30 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     OP_CHECK_IF(*numRequests < 0 || *numRequests > INT32_MAX,
                 OP_LOGE(context->GetNodeName(), "numRequests must be a non-negative int32."),
                 return ge::GRAPH_FAILED);
+    const auto *copySrc = context->GetOutputShape(kCopySourceOutput);
+    const auto *copyDst = context->GetOutputShape(kCopySlotsOutput);
+    const auto *copyCounts = context->GetOutputShape(kCopyCountsOutput);
+    const auto *batchResident = context->GetOutputShape(kBatchResidentOutput);
+    const bool copy = hasTensor(copySrc);
+    OP_CHECK_IF(copy != hasTensor(copyDst) || copy != hasTensor(copyCounts) || copy != hasTensor(batchResident),
+                OP_LOGE(context->GetNodeName(), "Incomplete Copy-SFA outputs."), return ge::GRAPH_FAILED);
+    tiling.set_copySfa(copy);
+    if (copy) {
+        const auto *src = context->GetOptionalInputShape(kSourceInput);
+        const auto *res = context->GetOptionalInputShape(kResidentInput);
+        OP_CHECK_IF(!hasTensor(src) || !hasTensor(res) || topk != 2048 || *byteMissMask != 0 ||
+                        *attentionCapacity != 0 || *hotBlockSize != *sourceBlockSize || *hotBlockSize != *residentBlockSize,
+                    OP_LOGE(context->GetNodeName(), "Invalid Copy-SFA page layout."), return ge::GRAPH_FAILED);
+        const auto b = src->GetOriginShape().GetDim(0);
+        const auto width = res->GetOriginShape().GetDim(1);
+        OP_CHECK_IF(b <= 0 || b > rows || rows > b * 16 || (*numRequests && *numRequests != b) ||
+                        !matchMatrix(copySrc, b, 32768) || !matchMatrix(copyDst, b, 32768) ||
+                        !vectorAtLeast(copyCounts, b) || !matchMatrix(batchResident, b, width) ||
+                        !vectorAtLeast(context->GetOptionalInputShape(kQueryStartLocInput), b + 1) ||
+                        !vectorAtLeast(context->GetOutputShape(kCountsOutput), rows) ||
+                        !matchMatrix(context->GetOutputShape(kResolvedOutput), rows, topk),
+                    OP_LOGE(context->GetNodeName(), "Invalid Copy-SFA plan dimensions."), return ge::GRAPH_FAILED);
+    }
     if (*numRequests > 0) {
         return TilePlan(context, tiling, ascendcPlatform, platformUbBytes, arch22, rows, topk,
                         tagShape.GetDim(0), hot, *numRequests, *hotRowsAttr, *hostRows, *hotBlockSize,

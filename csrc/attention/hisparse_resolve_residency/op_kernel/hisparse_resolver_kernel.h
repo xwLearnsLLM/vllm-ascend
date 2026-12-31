@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <type_traits>
 #include "resolver_scratch.h"
+#include "plan_team.h"
 
 namespace {
 constexpr int kThreads = 512;
@@ -336,6 +337,16 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
     const int resolved_stride = kOverlap ? topk + kOverlapBitmapSuffix : topk;
     const int valid_rows = num_valid_rows ? minimum(rows, maximum(0, num_valid_rows[0])) : rows;
 
+    // Include zero-length request rows during replay. Request ids alone
+    // cannot identify these rows, so use the device-resident query offsets.
+    if (d[19] && unsigned(first) < d[39]) {
+        const auto starts = (const __gm__ int32_t*)d[23];
+        if (starts[first] == starts[first + 1]) {
+            if (!tid) ((__gm__ int32_t*)d[21])[first] = 0;
+            for (int col = tid; col < int(d[44]); col += kThreads)
+                ((__gm__ int32_t*)d[22])[int64_t(first) * d[44] + col] = int(d[47]);
+        }
+    }
     if (first >= valid_rows) {
         if (tid < 8 && errors) errors[first * 8 + tid] = 0;
         for (int i = tid; i < topk; i += kThreads) {
@@ -375,9 +386,18 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
     // Flash's KPool tail expands top-k to 2176 (a multiple of 8, not of 512); it also
     // translates resident rows in non-compact mode on the same 128-token pages, so keep
     // that case alongside the compact generalization rather than dropping it.
+    const bool copySfa = d[19] != 0;
+    const int64_t unionBase = int64_t(request) * 32768;
+    if (copySfa && unsigned(request) < d[39] && (first == 0 || requests[first - 1] != request)) {
+        if (!tid) ((__gm__ int32_t*)d[21])[request] = 0;
+        for (int col = tid; col < res_cols; col += kThreads) {
+            ((__gm__ int32_t*)d[22])[int64_t(request) * res_cols + col] =
+                res_row ? res_row[col] : int(res_null);
+        }
+    }
     const bool compact_pages_128 = compact && d[42] == 128 && d[46] == 128 && d[48] == 128;
     const bool flash_2176_pages_128 = topk == 2176 && d[42] == 128 && d[46] == 128 && d[48] == 128;
-    if (((kBlock128 && kTopk == 2048) || compact_pages_128 || flash_2176_pages_128) && src_row && res_row && requests && attention &&
+    if (!copySfa && ((kBlock128 && kTopk == 2048) || compact_pages_128 || flash_2176_pages_128) && src_row && res_row && requests && attention &&
         num_valid_rows && attn_stride == topk && src_cols > 0 && res_cols > 0) {
         const int host0 = src_row[0];
         const int page0 = res_row[0];
@@ -552,6 +572,16 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
 
     if (!state_valid || total_references == 0 || sums[kError]) {
         const bool failed = sums[kError] != 0;
+        if (copySfa) {
+            if (failed) __trap();
+            asc_syncthreads();
+            for (int r = first; r < end; ++r) {
+                plan_team::partition_copy_row(scratch, resolved + int64_t(r) * topk,
+                                              output + int64_t(r) * topk, counts + r,
+                                              logical + int64_t(r) * logical_stride, true);
+            }
+            return;
+        }
         if (compact) asc_syncthreads();
         for (int row = first; row < end; ++row) {
             if (tid == 0 && swap_counts) swap_counts[row] = 0;
@@ -616,6 +646,7 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
 
     if (sums[kError]) {
         if constexpr (kOverlap) __trap();
+        if (copySfa) __trap();
         clear_failed_request(output, attention, counts, swap_counts, errors, first, end, topk,
                              attn_stride, counts_stride, -1, tid);
         return;
@@ -668,6 +699,7 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
     if (!kOverlap && asc_ballot(int(invalid_lru)) != 0 && (tid & 31) == 0) asc_atomic_or(sums + kError, 1);
     asc_syncthreads();
     if (!kOverlap && sums[kError]) {
+        if (copySfa) __trap();
         clear_failed_request(output, attention, counts, swap_counts, errors, first, end, topk,
                              attn_stride, counts_stride, -1, tid);
         return;
@@ -729,6 +761,7 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
     asc_syncthreads();
 
     if (!kOverlap && (hit_count + total_misses > int(d[53]) || total_misses > hot - hit_count)) {
+        if (copySfa) __trap();
         clear_failed_request(output, attention, counts, swap_counts, errors, first, end, topk,
                              attn_stride, counts_stride, hit_count + total_misses, tid);
         return;
@@ -785,8 +818,12 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
                 // The temporary negative ID marks the one reference which
                 // owns writeback. Duplicate references later read Host only.
                 if constexpr (kOverlap) resolved[plan_index] = -2 - host;
-                if (swap_host) swap_host[swap_base + rank] = host;
-                if (swap_device) swap_device[swap_base + rank] = physical;
+                if (copySfa) {
+                    const int r = first + position / 2048;
+                    ((__gm__ int32_t*)d[19])[unionBase + rank] = logical[int64_t(r) * logical_stride + position % 2048];
+                    ((__gm__ int32_t*)d[20])[unionBase + rank] = slot;
+                } else if (swap_host) swap_host[swap_base + rank] = host;
+                if (!copySfa && swap_device) swap_device[swap_base + rank] = physical;
                 store_miss(d, gidx, 1);
             }
         }
@@ -813,8 +850,12 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
                 values[h] = kMiss | slot;
                 dgi[int64_t(state) * hot + slot] = host;
                 if constexpr (kOverlap) resolved[plan_index] = -2 - host;
-                if (swap_host) swap_host[swap_base + rank] = host;
-                if (swap_device) swap_device[swap_base + rank] = physical;
+                if (copySfa) {
+                    const int r = first + position / 2048;
+                    ((__gm__ int32_t*)d[19])[unionBase + rank] = logical[int64_t(r) * logical_stride + position % 2048];
+                    ((__gm__ int32_t*)d[20])[unionBase + rank] = slot;
+                } else if (swap_host) swap_host[swap_base + rank] = host;
+                if (!copySfa && swap_device) swap_device[swap_base + rank] = physical;
                 store_miss(d, gidx, 1);
             }
             asc_syncthreads();
@@ -831,6 +872,7 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
 
     // The successful union path leaves kError clear. Its final barrier below
     // also retires all LRU readers before any compaction reuses scratch.
+    if (copySfa && !tid) ((__gm__ int32_t*)d[21])[request] = total_misses;
     bool attention_invalid = false;
     for (int row = first; row < end; ++row) {
         if (tid == 0 && swap_counts) swap_counts[row] = minimum(topk, maximum(0, total_misses - (row - first) * topk));
@@ -839,6 +881,7 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
         __gm__ int32_t* attn_out = attention ? (attention + int64_t(row) * attn_stride) : nullptr;
         for (int i = tid; i < topk; i += kThreads) {
             int physical = out_row[i];
+            int code = physical >= 0 ? 32768 : -1;
             const int reference = resv_row[i];
             const bool writer = kOverlap && reference < -1;
             const int host = writer ? -2 - reference : reference;
@@ -847,6 +890,7 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
                 const int h = lookup<kPow2Hash>(keys, host, hash_size, hash_mask);
                 const int entry = values[h];
                 const int slot = entry & kSlotMask;
+                if (copySfa) code = slot + (entry >= 0 && (entry & kMiss) ? 65536 : 0);
                 const int blk = hot_table_row[kBlock128 ? (slot >> 7) : (slot / hot_blk)];
                 physical = hot_physical_row<kBlock128>(blk, hot_blk, kBlock128 ? (slot & 127) : (slot % hot_blk));
                 if constexpr (kOverlap) {
@@ -854,8 +898,8 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
                 }
             }
             if constexpr (kOverlap) resv_row[i] = plan;
-            out_row[i] = physical;
-            if (attn_out) {
+            out_row[i] = copySfa ? code : physical;
+            if (attn_out && !copySfa) {
                 const int mapped = attention_row<kBlock128>(physical, hot_blk, attn_blk_stride, attn_limit);
                 attn_out[i] = mapped;
                 attention_invalid |= mapped < 0;
@@ -863,6 +907,13 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
         }
     }
 
+    if (copySfa) {
+        asc_syncthreads();
+        for (int r = first; r < end; ++r) {
+            plan_team::partition_copy_row(scratch, resolved + int64_t(r) * topk, output + int64_t(r) * topk,
+                                          counts + r, logical + int64_t(r) * logical_stride, false);
+        }
+    }
     if (compact) {
         if (attention_invalid) asc_atomic_or(sums + kError, 1);
         asc_syncthreads();

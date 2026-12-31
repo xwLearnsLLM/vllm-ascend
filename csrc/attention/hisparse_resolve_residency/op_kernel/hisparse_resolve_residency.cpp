@@ -9,6 +9,7 @@
 // accumulate in the adapter, so this entry only serves the resolve launch
 // (invalidation runs as the shared Triton kernel on every SoC).
 #include "arch22/hisparse_resolver_kernel.h"
+#include "arch22/copy_plan.h"
 
 extern "C" __global__ __aicore__ void hisparse_resolve_residency(
     GM_ADDR logical,
@@ -34,6 +35,7 @@ extern "C" __global__ __aicore__ void hisparse_resolve_residency(
     GM_ADDR miss_mask,
     GM_ADDR stats,
     GM_ADDR cached_tokens,
+    GM_ADDR copy_src, GM_ADDR copy_dst, GM_ADDR copy_counts, GM_ADDR batch_resident,
     GM_ADDR workspace, GM_ADDR tiling) {
     (void)query_start_loc;
     (void)seq_lens;
@@ -66,6 +68,11 @@ extern "C" __global__ __aicore__ void hisparse_resolve_residency(
     descriptor.pointers[19] = (tilingData.coopEnabled && workspace != nullptr)
                                   ? reinterpret_cast<uintptr_t>(AscendC::GetUserWorkspace(workspace))
                                   : 0;
+    descriptor.pointers[20] = tilingData.copySfa ? reinterpret_cast<uintptr_t>(copy_src) : 0;
+    descriptor.pointers[21] = reinterpret_cast<uintptr_t>(copy_dst);
+    descriptor.pointers[22] = reinterpret_cast<uintptr_t>(copy_counts);
+    descriptor.pointers[23] = reinterpret_cast<uintptr_t>(batch_resident);
+    descriptor.pointers[24] = reinterpret_cast<uintptr_t>(query_start_loc);
     descriptor.geometry[0] = tilingData.rows;
     descriptor.geometry[1] = tilingData.topk;
     descriptor.geometry[2] = tilingData.hotSlots;
@@ -101,12 +108,18 @@ extern "C" __global__ __aicore__ void hisparse_resolve_residency(
     } else if (TILING_KEY_IS(0)) {
         resolver.ProcessLegacyEntry();
     }
+    if (tilingData.copySfa) {
+        AscendC::PipeBarrier<PIPE_ALL>();
+        if (TILING_KEY_IS(1)) AscendC::SyncAll<true>();
+        pipe.Reset();
+        PublishCopyPlan(descriptor, pipe);
+    }
 }
 
 #else
 
-#include "hisparse_resolver_kernel.h"
 #include "plan_team.h"
+#include "hisparse_resolver_kernel.h"
 
 namespace {
 template<bool kOverlap>
@@ -158,7 +171,8 @@ __aicore__ inline void run_legacy_resolve(
     GM_ADDR swap_device,
     GM_ADDR swap_counts,
     GM_ADDR miss_mask,
-    GM_ADDR stats) {
+    GM_ADDR stats, GM_ADDR copy_src, GM_ADDR copy_dst, GM_ADDR copy_counts, GM_ADDR batch_resident,
+    GM_ADDR starts) {
     using vllm_ascend::hisparse::kResolverDescriptorBytes;
     AscendC::TPipe resolverPipe;
     AscendC::TBuf<AscendC::TPosition::VECCALC> scratchBuf;
@@ -184,6 +198,11 @@ __aicore__ inline void run_legacy_resolve(
     descriptor[16] = reinterpret_cast<uintptr_t>(stats);
     descriptor[17] = reinterpret_cast<uintptr_t>(errors);
     descriptor[18] = reinterpret_cast<uintptr_t>(valid_rows);
+    descriptor[19] = tilingData.copySfa ? reinterpret_cast<uintptr_t>(copy_src) : 0;
+    descriptor[20] = reinterpret_cast<uintptr_t>(copy_dst);
+    descriptor[21] = reinterpret_cast<uintptr_t>(copy_counts);
+    descriptor[22] = reinterpret_cast<uintptr_t>(batch_resident);
+    descriptor[23] = reinterpret_cast<uintptr_t>(starts);
     descriptor[32] = tilingData.rows;
     descriptor[33] = tilingData.topk;
     descriptor[34] = tilingData.hotSlots;
@@ -239,6 +258,7 @@ __aicore__ inline void run_plan_team(
     GM_ADDR swap_counts,
     GM_ADDR stats,
     GM_ADDR cached_tokens,
+    GM_ADDR copy_src, GM_ADDR copy_dst, GM_ADDR copy_counts, GM_ADDR batch_resident,
     GM_ADDR workspace) {
     AscendC::TPipe pipe;
     AscendC::TBuf<AscendC::TPosition::VECCALC> buffer;
@@ -262,7 +282,12 @@ __aicore__ inline void run_plan_team(
     params[plan_team::Lru] = reinterpret_cast<uintptr_t>(lru);
     params[plan_team::PhysicalIndices] = reinterpret_cast<uintptr_t>(physical);
     params[plan_team::AttentionIndices] = reinterpret_cast<uintptr_t>(attention);
-    params[plan_team::SwapHost] = reinterpret_cast<uintptr_t>(swap_host);
+    params[plan_team::QuerySources] = reinterpret_cast<uintptr_t>(resolved);
+    params[plan_team::CopySources] = t.copySfa ? reinterpret_cast<uintptr_t>(copy_src) : 0;
+    params[plan_team::CopySlots] = reinterpret_cast<uintptr_t>(copy_dst);
+    params[plan_team::CopyCounts] = reinterpret_cast<uintptr_t>(copy_counts);
+    params[plan_team::BatchResident] = reinterpret_cast<uintptr_t>(batch_resident);
+    params[plan_team::SwapHost] = t.copySfa ? 0 : reinterpret_cast<uintptr_t>(swap_host);
     params[plan_team::SwapDevice] = reinterpret_cast<uintptr_t>(swap_device);
     params[plan_team::SwapCounts] = reinterpret_cast<uintptr_t>(swap_counts);
     params[plan_team::RefillPlan] = t.planOverlap ? reinterpret_cast<uintptr_t>(resolved) : 0ULL;
@@ -316,7 +341,12 @@ __aicore__ inline void run_plan_team(
     for (int base = 0; base < work; base += blocks) {
         plan_team::run<Mode, LargeHot>(pipe, params, storage, base + AscendC::GetBlockIdx());
     }
-    if (t.planOverlap) {
+    if (t.copySfa) {
+        AscendC::SyncAll<true>();
+        auto scratch = (plan_team::LocalWords)storage.GetPhyAddr();
+        asc_vf_call<plan_team::publish_copy_sfa>(
+            dim3(plan_team::kThreads), params, scratch, int(AscendC::GetBlockIdx()), blocks);
+    } else if (t.planOverlap) {
         AscendC::SyncAll<true>();
         asc_vf_call<plan_team::publish_refill_bitmap>(
             dim3(plan_team::kThreads), params, int(AscendC::GetBlockIdx()), blocks);
@@ -348,6 +378,7 @@ extern "C" __global__ __aicore__ void hisparse_resolve_residency(
     GM_ADDR miss_mask,
     GM_ADDR stats,
     GM_ADDR cached_tokens,
+    GM_ADDR copy_src, GM_ADDR copy_dst, GM_ADDR copy_counts, GM_ADDR batch_resident,
     GM_ADDR workspace, GM_ADDR tiling) {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     KERNEL_TASK_TYPE(3, KERNEL_TYPE_MIX_AIV_1_0);
@@ -362,40 +393,40 @@ extern "C" __global__ __aicore__ void hisparse_resolve_residency(
         run_plan_team<plan_team::BlockMode::Fixed128, false>(
             tilingData, logical, hot_table, requests, states, source, resident, valid_rows, query_start_loc, seq_lens,
             slot_mapping, tags, lru, physical, resolved, errors, attention, counts, swap_host, swap_device, swap_counts,
-            stats, cached_tokens, workspace);
+            stats, cached_tokens, copy_src, copy_dst, copy_counts, batch_resident, workspace);
     } else if (TILING_KEY_IS(4)) {
         run_plan_team<plan_team::BlockMode::Pow2, false>(
             tilingData, logical, hot_table, requests, states, source, resident, valid_rows, query_start_loc, seq_lens,
             slot_mapping, tags, lru, physical, resolved, errors, attention, counts, swap_host, swap_device, swap_counts,
-            stats, cached_tokens, workspace);
+            stats, cached_tokens, copy_src, copy_dst, copy_counts, batch_resident, workspace);
     } else if (TILING_KEY_IS(5)) {
         run_plan_team<plan_team::BlockMode::General, false>(
             tilingData, logical, hot_table, requests, states, source, resident, valid_rows, query_start_loc, seq_lens,
             slot_mapping, tags, lru, physical, resolved, errors, attention, counts, swap_host, swap_device, swap_counts,
-            stats, cached_tokens, workspace);
+            stats, cached_tokens, copy_src, copy_dst, copy_counts, batch_resident, workspace);
     } else if (TILING_KEY_IS(6)) {
         run_plan_team<plan_team::BlockMode::Fixed128, true>(
             tilingData, logical, hot_table, requests, states, source, resident, valid_rows, query_start_loc, seq_lens,
             slot_mapping, tags, lru, physical, resolved, errors, attention, counts, swap_host, swap_device, swap_counts,
-            stats, cached_tokens, workspace);
+            stats, cached_tokens, copy_src, copy_dst, copy_counts, batch_resident, workspace);
     } else if (TILING_KEY_IS(7)) {
         run_plan_team<plan_team::BlockMode::Pow2, true>(
             tilingData, logical, hot_table, requests, states, source, resident, valid_rows, query_start_loc, seq_lens,
             slot_mapping, tags, lru, physical, resolved, errors, attention, counts, swap_host, swap_device, swap_counts,
-            stats, cached_tokens, workspace);
+            stats, cached_tokens, copy_src, copy_dst, copy_counts, batch_resident, workspace);
     } else if (TILING_KEY_IS(8)) {
         run_plan_team<plan_team::BlockMode::General, true>(
             tilingData, logical, hot_table, requests, states, source, resident, valid_rows, query_start_loc, seq_lens,
             slot_mapping, tags, lru, physical, resolved, errors, attention, counts, swap_host, swap_device, swap_counts,
-            stats, cached_tokens, workspace);
+            stats, cached_tokens, copy_src, copy_dst, copy_counts, batch_resident, workspace);
     } else if (TILING_KEY_IS(2)) {
         run_legacy_resolve<true>(
             tilingData, logical, hot_table, requests, states, source, resident, valid_rows, tags, lru, physical,
-            resolved, errors, attention, counts, swap_host, swap_device, swap_counts, miss_mask, stats);
+            resolved, errors, attention, counts, swap_host, swap_device, swap_counts, miss_mask, stats, copy_src, copy_dst, copy_counts, batch_resident, query_start_loc);
     } else if (TILING_KEY_IS(0)) {
         run_legacy_resolve<false>(
             tilingData, logical, hot_table, requests, states, source, resident, valid_rows, tags, lru, physical,
-            resolved, errors, attention, counts, swap_host, swap_device, swap_counts, miss_mask, stats);
+            resolved, errors, attention, counts, swap_host, swap_device, swap_counts, miss_mask, stats, copy_src, copy_dst, copy_counts, batch_resident, query_start_loc);
     }
 }
 

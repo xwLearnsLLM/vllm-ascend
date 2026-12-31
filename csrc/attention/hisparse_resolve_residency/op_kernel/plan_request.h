@@ -15,7 +15,7 @@ constexpr int kRefillTailWords = 8;
 static_assert(kMaxTopK == 2048 && 4 * kRefillMaskWords == kRefillTailWords);
 constexpr int kCutoffBit = 1 << 30;
 constexpr int kDescendingKeyBase = 0x40000000;
-constexpr int kDescriptorWords = 68;  // Parameter area, measured in 64-bit entries (32B-aligned storage offset).
+constexpr int kDescriptorWords = 72;  // Parameter area, measured in 64-bit entries (32B-aligned storage offset).
 
 enum class BlockMode : int { Fixed128 = 0, Pow2 = 1, General = 2 };
 
@@ -67,7 +67,12 @@ enum Field {
   DivShift,
   TopK,
   Counts,
-  CountsStride
+  CountsStride,
+  QuerySources,
+  CopySources,
+  CopySlots,
+  CopyCounts,
+  BatchResident
 };
 
 using Params = __ubuf__ uint64_t*;
