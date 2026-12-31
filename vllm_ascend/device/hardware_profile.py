@@ -140,6 +140,7 @@ class HardwareCapability(Enum):
     FP8_ATTENTION = auto()
     # Fused mapped-Host refill and sparse attention for packed C8 HiSparse decode.
     HISPARSE_C8_OVERLAP = auto()
+    HISPARSE_COPY_SFA = auto()
     # Fused multi-core bitmap residency planning inside HisparseResolveResidency
     # (requires Ascend 950 SIMT+Vector execution and 256 KiB UB budget).
     HISPARSE_FAST_RESIDENCY = auto()
@@ -477,6 +478,7 @@ _STANDARD_CAPABILITIES = frozenset(
     }
 )
 _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
+    HardwareCapability.HISPARSE_COPY_SFA,
     HardwareCapability.GMM1_SITU_QUANT_MSD,
     HardwareCapability.GDN_RECOVERSSM_SHORT_WINDOW,
     HardwareCapability.ENGRAM_LOCAL_HOST_VMM,
@@ -648,6 +650,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.FLA_KDA_PREFILL_CHUNK32,
                     HardwareCapability.FP8_ATTENTION,
                     HardwareCapability.HISPARSE_C8_OVERLAP,
+                    HardwareCapability.HISPARSE_COPY_SFA,
                     HardwareCapability.HISPARSE_FAST_RESIDENCY,
                     HardwareCapability.CROSS_DP_HBM_ENGRAM,
                     HardwareCapability.HISPARSE_URMA_PREFETCH,
