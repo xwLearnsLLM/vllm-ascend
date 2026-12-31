@@ -2810,3 +2810,304 @@ def test_hisparse_resolve_residency_a5_unified_mtp7_overflow_c8_bitmap_and_multi
     _call_unified(mw, with_swap=False, with_stats=False)
     assert torch.all(mw.errors.cpu() == 0).item()
     _assert_unified_invariants(mw)
+
+
+def _copy_sfa_state(bs, q, length, misses, hot_size, fast, block=128):
+    """Use distinct physical pages and permuted state ids, including a non-contiguous page table."""
+    counts = [q] * bs if isinstance(q, int) else list(q)
+    rows = sum(counts)
+    topk = 2048
+    columns = (length + block - 1) // block
+    tokens = torch.full((rows, topk), -1, dtype=torch.int32)
+    # Every query references the same misses but selects its own resident tail.
+    tokens[:, :misses] = torch.arange(misses)
+    tail = min(64, topk - misses)
+    if tail:
+        tokens[:, misses : misses + tail] = 2048 + torch.arange(tail) + torch.arange(rows)[:, None] % 32
+    case = _make_unified_state(bs, counts, topk, hot_size, block, src_cols=columns, logical_cpu=tokens)
+    case.states = torch.arange(bs - 1, -1, -1, dtype=torch.int32).npu()
+    case.resident_cpu[:, 2048 // block] = torch.arange(bs * case.hot_pages, bs * case.hot_pages + bs)
+    case.hot_rows = (bs * case.hot_pages + bs + 1) * block
+    for name in ("source", "resident", "hot_table"):
+        cpu = getattr(case, name + "_cpu")
+        setattr(case, name, torch.nn.functional.pad(cpu, (0, 3)).npu()[:, : cpu.size(1)])
+    case.lengths = torch.full((bs,), length, dtype=torch.int32, device="npu")
+    case.writes = torch.full((rows,), -1, dtype=torch.int64, device="npu")
+    # Legacy Hash writes one error per request. The other rows retain the
+    # initial workspace contents, just as they do in a Core-owned workspace.
+    case.errors.zero_()
+    case.fast = fast
+    case.union_rows = min(hot_size, max(counts) * topk)
+    case.union_ids = torch.empty((bs, 1, 32768), dtype=torch.int32, device="npu")
+    case.union_slots = torch.empty_like(case.union_ids)
+    case.copy_counts = torch.full_like(case.states, -9)
+    case.table = torch.empty_like(case.resident, memory_format=torch.contiguous_format)
+    return case
+
+
+def _copy_sfa_resolve(s):
+    _resolve_op().copy_sfa(
+        s.logical,
+        s.requests,
+        s.states,
+        s.source,
+        s.resident,
+        s.hot_table,
+        s.starts,
+        s.lengths,
+        s.writes,
+        s.dgi,
+        s.lru,
+        s.stats,
+        s.cached if s.fast else None,
+        s.errors,
+        s.attention,
+        s.sh,
+        s.sd,
+        s.sc,
+        s.resolved.unsqueeze(1),
+        s.physical.unsqueeze(1),
+        s.counts,
+        s.union_ids,
+        s.union_slots,
+        s.copy_counts,
+        s.table,
+        s.host_rows,
+        s.hot_rows,
+        s.block,
+        s.union_rows,
+    )
+
+
+def _check_copy_sfa_plan(s, initial, expected):
+    """Derive query prefixes and the union from Host tags, independent of the device partition."""
+    ids, slots, counts = s.resolved.cpu(), s.physical.cpu(), s.counts.cpu()
+    copies, copied, targets = s.copy_counts.cpu(), s.union_ids.cpu()[:, 0], s.union_slots.cpu()[:, 0]
+    states = s.states.cpu().long()
+    assert not s.errors.cpu()[s.starts.cpu()[:-1].long(), 0].any()
+    assert torch.equal(s.table.cpu(), s.resident_cpu[states])
+    assert torch.equal(s.dgi.cpu(), expected.dgi.cpu())
+    assert torch.equal(s.lru.cpu(), expected.lru.cpu())
+    assert torch.equal(s.stats.cpu(), expected.stats.cpu())
+    if s.fast:
+        assert torch.equal(s.cached.cpu(), expected.cached.cpu())
+    mapping = expected.dgi.cpu()
+    physical = expected.physical.cpu()
+    for b, (begin, end) in enumerate(zip(s.starts.cpu().tolist(), s.starts.cpu().tolist()[1:])):
+        state = states[b]
+        old = set(initial[state].tolist())
+        new = {tag: i for i, tag in enumerate(mapping[state].tolist()) if tag >= 0}
+        union = {}
+        for r in range(begin, end):
+            misses, hits = [], []
+            for token in s.logical_cpu[r].tolist():
+                if token < 0:
+                    continue
+                page, offset = divmod(token, s.block)
+                if s.resident_cpu[state, page]:
+                    hits.append((token, -1))
+                else:
+                    tag = int(s.source_cpu[b, page]) * s.block + offset
+                    slot = new[tag]
+                    if tag not in old:
+                        union[token] = slot
+                        misses.append((token, slot))
+                    else:
+                        hits.append((token, slot))
+            assert counts[r] == len(misses)
+            seq = misses + hits
+            assert list(zip(ids[r, : len(seq)].tolist(), slots[r, : len(seq)].tolist())) == seq
+            assert (ids[r, len(seq) :] == -1).all() and (slots[r, len(seq) :] == -1).all()
+            assert (physical[r] >= 0).sum() == len(seq)
+        assert copies[b] == len(union)
+        assert dict(zip(copied[b, : len(union)].tolist(), targets[b, : len(union)].tolist())) == union
+
+
+def _compare_copy_sfa(s, old, resolver, initial):
+    if s.fast:
+        _call_unified(old, seq_lens=old.lengths, slot_mapping=old.writes, union_rows=old.union_rows)
+    else:
+        resolver(
+            old.logical,
+            old.hot_table,
+            old.requests,
+            old.states,
+            old.source,
+            old.resident,
+            old.starts[-1:],
+            old.dgi,
+            old.lru,
+            old.physical,
+            old.resolved,
+            old.errors,
+            old.attention,
+            old.counts,
+            old.sh,
+            old.sd,
+            old.sc,
+            None,
+            old.stats,
+            old.host_rows,
+            old.block,
+            old.block,
+            old.block,
+            0,
+            old.block,
+            old.union_rows,
+            0,
+        )
+    _copy_sfa_resolve(s)
+    torch.npu.synchronize()
+    _check_copy_sfa_plan(s, initial, old)
+    assert torch.equal(s.sc.cpu(), old.sc.cpu())
+
+
+@pytest.mark.parametrize("fast", [False, True])
+@pytest.mark.parametrize(("q", "capacity"), [([1, 4, 6], 10240), ([4, 4], 24576)])
+def test_copy_sfa_changing_working_set(resolver, fast, q, capacity):
+    """Force partial hits, simultaneous evictions and repeated misses across different queries."""
+    if fast and DEVICE_TYPE != AscendDeviceType.A5:
+        pytest.skip("A5 multi-core plan")
+    s, old = (_copy_sfa_state(len(q), q, 98304, 0, capacity, fast) for _ in range(2))
+    gen = torch.Generator().manual_seed(SEED)
+    for step in range(5):
+        rows = torch.cat([_make_two_segment_rows(gen, 1, n, 2048, 95000) for n in q])
+        if step == 1:
+            # Keep one segment from the preceding step, including its original order.
+            rows[:, :1024] = s.logical_cpu[:, :1024]
+            # The second segment must be ascending and distinct from the first.
+            for row in rows:
+                row[1024:] = torch.arange(96000, 97024)
+        if step == 3:
+            # Model preemption and state reuse for one request, without invalidating its peers.
+            for case in (s, old):
+                case.dgi[0].fill_(-1)
+                case.cached[0].fill_(-1)
+                case.lru[0].copy_(torch.arange(capacity, dtype=torch.int16))
+        s.logical_cpu.copy_(rows)
+        s.logical.copy_(rows)
+        old.logical.copy_(rows)
+        _compare_copy_sfa(s, old, resolver, s.dgi.cpu())
+
+
+@pytest.mark.parametrize(
+    ("bs", "q", "length", "misses", "hot_size"),
+    [
+        (1, 1, 4096, 0, 4096),
+        (2, [1, 4], 65536, 64, 8192),
+        (6, 4, 65536, 300, 8192),
+        (15, 4, 98304, 512, 8192),
+        (2, 6, 122880, 513, 8192),
+        (1, 14, 1048576, 1024, 8192),
+        (2, [4, 6], 131072, 1025, 8192),
+        (1, 1, 65536, 2048, 2048),
+        (32, 1, 65536, 64, 4096),
+        (128, 1, 65536, 64, 4096),
+    ],
+)
+@pytest.mark.parametrize("fast", [False, True])
+def test_copy_sfa_resolution(resolver, bs, q, length, misses, hot_size, fast):
+    if fast and (DEVICE_TYPE != AscendDeviceType.A5 or (isinstance(q, int) and q > 8)):
+        pytest.skip("multi-core plan requires A5 and at most 8 query rows per request")
+    s, old = (_copy_sfa_state(bs, q, length, misses, hot_size, fast) for _ in range(2))
+    for step in range(2):
+        initial = s.dgi.cpu()
+        _compare_copy_sfa(s, old, resolver, initial)
+        assert s.copy_counts.cpu().tolist() == ([misses] if step == 0 else [0]) * bs
+
+
+@pytest.mark.parametrize(("heads", "misses"), [(16, 0), (32, 512), (64, 1024), (128, 1025)])
+def test_copy_sfa_four_layers(resolver, heads, misses):
+    """One native plan, four distinct caches, strided pages and four queries sharing every Miss."""
+    from vllm_ascend.hisparse.ascend_hisparse_cache_handle import _copy_query_ends, get_copy_sfa
+
+    fast = DEVICE_TYPE == AscendDeviceType.A5
+    dtype = torch.float8_e4m3fn if fast else torch.int8
+    copy = get_copy_sfa(dtype)
+    if copy is None:
+        pytest.skip("requires the FlashInfer-Ascend Copy-SFA AOT package")
+    # Model the full graph tail: FIA pads the offsets even though the last
+    # state is unbound. All four layers of the real request must still execute.
+    s = _copy_sfa_state(2, 4, 65536, misses, 8192, fast)
+    s.states.copy_(torch.tensor([0, -1], dtype=torch.int32))
+    s.lengths[1:].zero_()
+    _copy_sfa_resolve(s)
+    assert s.copy_counts.cpu().tolist() == [misses, 0]
+    shape = (s.rows, heads, 512)
+    query = torch.zeros(shape, device="npu", dtype=torch.bfloat16)
+    rope = torch.zeros((*shape[:2], 64), device="npu", dtype=torch.bfloat16)
+    zeros = torch.zeros_like(s.states)
+    ends = torch.empty_like(zeros)
+    _copy_query_ends(s.starts, s.states, zeros, ends)
+    # A zero query makes the attention output the exact mean of the selected values.
+    packed = torch.zeros((s.host_rows, C8_ROW_BYTES), dtype=torch.uint8)
+    packed[:, -16:] = torch.full((s.host_rows, 4), 0.125).view(torch.uint8)
+    cold = s.union_ids[0, 0, :misses].cpu().long()
+    src = s.source_cpu[0, cold // s.block] * s.block + cold % s.block
+    dst = s.union_slots[0, 0, :misses].cpu().long()
+    pages = s.hot_rows // s.block
+    hosts, backing, results = [], [], []
+    try:
+        for layer in range(4):
+            host = allocate_mapped_host(tuple(packed.shape), dtype)
+            hosts.append(host)
+            packed[:, :512] = torch.full((s.host_rows, 1), layer + 1, dtype=torch.float32).to(dtype).view(torch.uint8)
+            host.view(torch.uint8).copy_(packed)
+            mapped = torch.ops._C_ascend.hisparse_mapped_host_view(host, host._hisparse_registration.address_of(host))
+            initial = torch.zeros((pages, s.block + 8, 1, C8_ROW_BYTES), dtype=torch.uint8)
+            initial[2 * s.hot_pages, : s.block, 0] = packed[: s.block]
+            paged = initial.npu()[:, : s.block]
+            backing.append(paged)
+            results.append(
+                copy(
+                    query,
+                    paged.view(torch.int8),
+                    mapped.view(torch.int8).view(-1, s.block, 1, C8_ROW_BYTES),
+                    s.source,
+                    s.table,
+                    s.hot_table,
+                    ends,
+                    s.lengths,
+                    zeros,
+                    s.resolved.unsqueeze(1),
+                    s.physical.unsqueeze(1),
+                    s.counts,
+                    s.union_ids,
+                    s.union_slots,
+                    s.copy_counts,
+                    scale_value=0.125,
+                    resident_block_null_value=0,
+                    query_rope=rope,
+                )
+            )
+        for i, (host, paged, result) in enumerate(zip(hosts, backing, results)):
+            assert torch.equal(paged.cpu()[dst // s.block, dst % s.block, 0], host.view(torch.uint8)[src])
+            torch.testing.assert_close(
+                result[:4].cpu(), torch.full((4, heads, 512), (i + 1) * 0.125, dtype=query.dtype), rtol=0.01, atol=0.001
+            )
+    finally:
+        torch.npu.synchronize()
+        for host in hosts:
+            host._hisparse_registration.close()
+
+
+@requires_npu_graph
+def test_copy_sfa_resolve_replay(resolver):
+    """A padded request becomes active on the next replay without recapturing the plan."""
+    s = _copy_sfa_state(2, 4, 65536, 64, 8192, DEVICE_TYPE == AscendDeviceType.A5)
+    with _replay_graph(lambda: _copy_sfa_resolve(s)) as (graph, stream):
+        with torch.npu.graph(graph, stream=stream):
+            _copy_sfa_resolve(s)
+        for n in (4, 8):
+            s.dgi.fill_(-1)
+            s.cached.fill_(-1)
+            s.starts[-1:].fill_(n)
+            s.requests[4:].fill_(1 if n == 8 else -1)
+            s.copy_counts.fill_(-9)
+            s.resolved.fill_(-9)
+            s.physical.fill_(-9)
+            graph.replay()
+            torch.npu.synchronize()
+            assert s.copy_counts.cpu().tolist() == [64, 64 if n == 8 else 0]
+            assert s.counts.cpu().tolist() == [64] * n + [0] * (8 - n)
+            assert (s.resolved.cpu()[n:] == -1).all() and (s.physical.cpu()[n:] == -1).all()
