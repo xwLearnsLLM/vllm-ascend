@@ -2984,6 +2984,16 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 // Pybind on other platform
 TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 {
+    // Register the distinct schema first. The JIT coalesces the two identical physical
+    // signatures and deregisters overloads in declaration order during teardown.
+    ops.def("hisparse_resolve_residency.copy_sfa(Tensor logical, Tensor requests, Tensor states, "
+            "Tensor source, Tensor resident, Tensor hot, Tensor query_start_loc, Tensor seq_lens, Tensor slot_mapping, "
+            "Tensor(a!) dgi, Tensor(b!) lru, Tensor(c!)? stats, Tensor(d!)? cached_tokens, Tensor(e!) errors, "
+            "Tensor(f!) work, Tensor(g!) swap_host, Tensor(h!) swap_device, Tensor(i!) swaps, "
+            "Tensor(j!) topk_src_ids, Tensor(k!) topk_dst_slots, Tensor(l!) topk_miss_counts, "
+            "Tensor(m!) copy_src_ids, Tensor(n!) copy_dst_slots, Tensor(o!) copy_counts, Tensor(p!) batch_resident, "
+            "int host_rows, int hot_rows, int block_size, int union_rows, int resident_null=0) -> ()");
+    ops.impl("hisparse_resolve_residency.copy_sfa", torch::kPrivateUse1, &vllm_ascend::hisparse::resolve_copy_sfa);
     const std::string resolver_schema =
             "(Tensor logical, Tensor hot_table, Tensor? requests, Tensor? states, Tensor? source, "
             "Tensor? resident, Tensor? valid_rows, Tensor(a!) dgi, Tensor(a!) lru, Tensor(a!) output, "
@@ -2997,14 +3007,6 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.impl("hisparse_resolve_residency", torch::kPrivateUse1, &vllm_ascend::hisparse::resolve_residency<false>);
     ops.def(("hisparse_resolve_residency.c8" + resolver_schema).c_str());
     ops.impl("hisparse_resolve_residency.c8", torch::kPrivateUse1, &vllm_ascend::hisparse::resolve_residency<true>);
-    ops.def("hisparse_resolve_residency.copy_sfa(Tensor logical, Tensor requests, Tensor states, "
-            "Tensor source, Tensor resident, Tensor hot, Tensor query_start_loc, Tensor seq_lens, Tensor slot_mapping, "
-            "Tensor(a!) dgi, Tensor(b!) lru, Tensor(c!)? stats, Tensor(d!)? cached_tokens, Tensor(e!) errors, "
-            "Tensor(f!) work, Tensor(g!) swap_host, Tensor(h!) swap_device, Tensor(i!) swaps, "
-            "Tensor(j!) topk_src_ids, Tensor(k!) topk_dst_slots, Tensor(l!) topk_miss_counts, "
-            "Tensor(m!) copy_src_ids, Tensor(n!) copy_dst_slots, Tensor(o!) copy_counts, Tensor(p!) batch_resident, "
-            "int host_rows, int hot_rows, int block_size, int union_rows, int resident_null=0) -> ()");
-    ops.impl("hisparse_resolve_residency.copy_sfa", torch::kPrivateUse1, &vllm_ascend::hisparse::resolve_copy_sfa);
     ops.def("hisparse_mapped_host_view(Tensor cpu_tensor, int mapped_address) -> Tensor");
     ops.impl("hisparse_mapped_host_view", torch::kCPU, &vllm_ascend::hisparse_mapped_host_view);
     ops.def("hisparse_resolver_validate_scratch(int hot, int union_rows) -> ()",

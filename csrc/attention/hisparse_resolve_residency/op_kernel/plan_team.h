@@ -10,7 +10,7 @@ using LocalU32 = __ubuf__ unsigned*;
 using LocalU16 = __ubuf__ uint16_t*;
 using GlobalI64 = __gm__ int64_t*;
 enum Extra : int {
-  Capacity = CountsStride + 1,
+  Capacity = NumFields,
   CoresPerRequest,
   CoreRank,
   Exchange,
@@ -1527,12 +1527,11 @@ __simt_callee__ inline void emit_commit_outputs(const BlockGeom<Mode>& geom, Par
   const int refillStride = topk + kRefillTailWords;
   unsigned lowMask = 0, highMask = 0;
   auto refillMask = (LocalU32)(scratch + ScanTmp);
+  if ((hasSwaps || params[CopySources]) && rank == 0 && tid < rows && params[SwapCounts]) {
+    int left = totalMisses - tid * topk;
+    ((GlobalRows)params[SwapCounts])[first + tid] = left > 0 ? min_int(topk, left) : 0;
+  }
   if (hasSwaps) {
-    if (rank == 0 && tid < rows && params[SwapCounts]) {
-      int left = totalMisses - tid * topk;
-      int n = left > 0 ? min_int(topk, left) : 0;
-      ((GlobalRows)params[SwapCounts])[first + tid] = n;
-    }
     const int totalSlots = rows * topk;
     const bool aligned16 = ((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) & 15ULL) == 0;
     if (aligned16 && (totalSlots & 3) == 0) {

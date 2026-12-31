@@ -2833,6 +2833,9 @@ def _copy_sfa_state(bs, q, length, misses, hot_size, fast, block=128):
         setattr(case, name, torch.nn.functional.pad(cpu, (0, 3)).npu()[:, : cpu.size(1)])
     case.lengths = torch.full((bs,), length, dtype=torch.int32, device="npu")
     case.writes = torch.full((rows,), -1, dtype=torch.int64, device="npu")
+    # Legacy Hash writes one error per request. The other rows retain the
+    # initial workspace contents, just as they do in a Core-owned workspace.
+    case.errors.zero_()
     case.fast = fast
     case.union_ids = torch.empty((bs, 1, 32768), dtype=torch.int32, device="npu")
     case.union_slots = torch.empty_like(case.union_ids)
@@ -2880,7 +2883,7 @@ def _check_copy_sfa_plan(s, initial, expected):
     ids, slots, counts = s.resolved.cpu(), s.physical.cpu(), s.counts.cpu()
     copies, copied, targets = s.copy_counts.cpu(), s.union_ids.cpu()[:, 0], s.union_slots.cpu()[:, 0]
     states = s.states.cpu().long()
-    assert not s.errors.cpu()[:, 0].any()
+    assert not s.errors.cpu()[s.starts.cpu()[:-1].long(), 0].any()
     assert torch.equal(s.table.cpu(), s.resident_cpu[states])
     assert torch.equal(s.dgi.cpu(), expected.dgi.cpu())
     assert torch.equal(s.lru.cpu(), expected.lru.cpu())

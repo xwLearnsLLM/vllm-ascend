@@ -72,7 +72,8 @@ enum Field {
   CopySources,
   CopySlots,
   CopyCounts,
-  BatchResident
+  BatchResident,
+  NumFields
 };
 
 using Params = __ubuf__ uint64_t*;
