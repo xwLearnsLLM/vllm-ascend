@@ -1886,3 +1886,113 @@ def test_c8_expanded_indexer_subpages_share_the_correct_k_and_scale(monkeypatch,
             torch.uint8
         )
     torch.testing.assert_close(raw, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+def test_copy_sfa_group_contract(monkeypatch, overlap):
+    """A shared plan must not share the actual pages or issue a second resolution on failure."""
+    from vllm_ascend.hisparse import ascend_hisparse_cache_handle as handles
+
+    monkeypatch.setattr(handles, "current_workspace_manager", lambda: NS(get_persistent_resource=lambda key, fn: fn()))
+    monkeypatch.setattr(handles, "vllm_version_is", lambda version: False)
+    i32 = torch.int32
+    ids = torch.zeros((4, 2048), dtype=i32)
+    counts = torch.zeros(4, dtype=i32)
+    shared = NS(
+        device_topk_rows=ids,
+        physical_topk_indices=ids.clone(),
+        valid_topk_counts=counts,
+        swap_host_physical_rows=ids.clone(),
+        swap_device_physical_rows=ids.clone(),
+        swap_counts=counts.clone(),
+    )
+    group = NS(
+        shared_topk=shared,
+        followers=[],
+        device_global_indices=torch.zeros((2, 2048), dtype=i32),
+        lru_slots=torch.zeros((2, 2048), dtype=torch.int16),
+        swap_stats=None,
+    )
+    submit, copy = Mock(), Mock()
+    ws = NS(
+        native=NS(hisparse_resolve_residency=NS(copy_sfa=submit)),
+        errors=torch.empty((4, 8), dtype=i32),
+        first_refs=ids.clone().flatten(),
+        fast_residency_resolver=None,
+    )
+    layers = []
+    for i in range(4):
+        pages = torch.empty((32, 136, 656), dtype=torch.int8)[:, :128]
+        host = torch.empty((256, 656), dtype=torch.int8)
+        ops = NS(workspace=ws, overlap_host_cache=host.unsqueeze(1), urma_group=None)
+        runtime = NS(
+            index_group=group,
+            is_group_leader=i == 0,
+            device="cpu",
+            max_num_reqs=2,
+            max_swap_rows=4,
+            row_width=656,
+            host_cache=host,
+            hot=NS(cache=pages, block_size=128),
+            hot_buffer_stride=2048,
+            hot_block_table=torch.arange(32, dtype=i32).view(2, 16),
+            max_union_rows=2048,
+            request_state_indices=torch.tensor([1, 0], dtype=i32),
+            cache_ops=ops,
+        )
+        cache = MagicMock(
+            runtime=runtime,
+            view=NS(block_size=128),
+            draft_layer=False,
+            host_block_table=torch.ones((2, 2), dtype=i32),
+            block_table=torch.zeros((2, 2), dtype=i32),
+            slot_mapping=torch.zeros(4, dtype=torch.int64),
+            forward=NS(prefetch_decode_group=True, request_offset=0, token_offset=0),
+        )
+        if i == 0:
+            group.leader = runtime
+        else:
+            group.followers.append(runtime)
+        layers.append(handles.AscendHiSparseCacheHandle(cache, overlap=overlap, copy_sfa=copy))
+    meta = NS(
+        num_reqs=2,
+        num_decode_tokens=4,
+        num_prefills=0,
+        block_size=128,
+        c8_overlap=True,
+        query_start_loc=torch.tensor([0, 1, 4], dtype=i32),
+        req_id_per_token=torch.tensor([0, 1, 1, 1], dtype=i32),
+        seq_lens=torch.tensor([256, 256], dtype=i32),
+    )
+    q = torch.zeros((4, 16, 512), dtype=torch.bfloat16)
+    args = (ids.clone(), q, q[..., :64], meta, 0.125)
+    first = layers[0]
+    first.refresh_c8_overlap(meta)
+    for handle in layers:
+        assert handle.use_copy_sfa and not handle.is_active
+        handle.copy_attention(*args)
+    submit.assert_called_once()
+    assert copy.call_count == 4
+    assert len({call.args[1].data_ptr() for call in copy.call_args_list}) == 4
+    assert len({call.args[2].data_ptr() for call in copy.call_args_list}) == 4
+    for call in copy.call_args_list:
+        assert call.args[1].stride(0) == 136 * 656
+        assert not call.args[8].any()
+        assert [arg.data_ptr() for arg in call.args[9:15]] == [arg.data_ptr() for arg in submit.call_args.args[18:24]]
+    copy.side_effect = RuntimeError("submission failed")
+    with pytest.raises(RuntimeError, match="submission failed"):
+        first.copy_attention(*args)
+    assert submit.call_count == 2
+    for obj, attr, value in (
+        (meta, "num_prefills", 1),
+        (meta, "block_size", 64),
+        (first.cache.forward, "token_offset", 1),
+        (group.leader.cache_ops, "urma_group", object()),
+    ):
+        original = getattr(obj, attr)
+        setattr(obj, attr, value)
+        first.refresh_c8_overlap(meta)
+        assert not first.use_copy_sfa
+        setattr(obj, attr, original)
+    first.refresh_c8_overlap(None)
+    assert not first.use_copy_sfa and not first.is_active

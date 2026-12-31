@@ -113,6 +113,22 @@ to HiSparse over HCCS.
 AccOffload extension. If it is missing, source the CANN environment and run
 `mfcli kernel install --soc-version A3`.
 
+#### Optional C8 Copy-SFA
+
+Users can enable fused KV refill and sparse attention for compatible
+decode-only batches by installing FlashInfer-Ascend with its matching
+Copy-SFA AOT package for Ascend 910C (INT8) or Ascend 950 (E4M3FN).
+The package must include the Torch adapter. No extra serving flag is needed.
+
+This path uses a 656-byte packed row and TopK 2048. The first layer of
+each index group resolves the logical tokens and assigns Hot slots once.
+Every layer copies its own missing KV rows during attention. Shared misses
+appear in each query's prefix and occupy one slot per request.
+Prefill, mixed batches, URMA prefetch and installations without the matching
+package keep the existing execution path. A failure after residency changes
+is reported to the caller. Retrying with another resolver could reuse slots
+whose KV has not been copied yet.
+
 #### A5 local URMA prefetch
 
 - `MF_HYBM_URMA_CHANNEL_NUM` sets the number of URMA transfer channels per peer.
