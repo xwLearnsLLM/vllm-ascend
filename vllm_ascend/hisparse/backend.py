@@ -305,8 +305,8 @@ class AscendHiSparseBackend(HiSparseBackend):
             if not is_c8:
                 raise ValueError("HiSparse QLIH requires C8 cache storage")
             # Upstream can initialize the KV caches again and unbind the first
-            # ones. The group state outlives them; the model runner binds the
-            # fused decode again at the end of its initialize_kv_cache.
+            # ones. The group state outlives them. ModelState.initialize_kv_cache
+            # binds the fused decode again after the new caches are ready.
             state = getattr(group, "_ascend_profiled_fused", None)
             if state is not None and runtime is group.leader:
                 state.on_rebind()

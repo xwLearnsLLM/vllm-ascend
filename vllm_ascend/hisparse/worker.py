@@ -33,6 +33,16 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
     async_restore = False
     _restore_executor = None
 
+    def reset_hot_state(self) -> None:
+        """Drop the incremental projection when Core resets Hot tags after capture."""
+        super().reset_hot_state()
+        for runtime in self.leader_runtimes:
+            fused = getattr(getattr(runtime, "cache_ops", None), "fused", None)
+            if fused is not None and fused.qlih_fe is not None:
+                history = fused.qlih_fe.projection_state
+                if history is not None:
+                    history.fill_(-1)
+
     def initialize(
         self,
         cache_handles,

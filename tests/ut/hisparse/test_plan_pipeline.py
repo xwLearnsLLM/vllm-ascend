@@ -4,12 +4,15 @@
 
 from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 from vllm.config.compilation import CUDAGraphMode
+from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import TargetDependentARSpeculator
 
 import vllm_ascend.hisparse.fused_ops as fused_ops
+from vllm_ascend.hisparse import fused_runner, qlih_fe
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.hisparse.fused_ops import (
     LIM_CACHE_BLOCK_SIZE,
@@ -18,6 +21,10 @@ from vllm_ascend.hisparse.fused_ops import (
 )
 from vllm_ascend.hisparse.plan_pipeline import AicpuPlanPipeline, AicpuPlanStream
 from vllm_ascend.hisparse.qlih_fe import EvictionStream, QlihFeGroup
+from vllm_ascend.hisparse.worker import AscendHiSparseConnectorWorker
+from vllm_ascend.worker.v2.model_states import default
+from vllm_ascend.worker.v2.spec_decode.mtp.speculator import AscendMTPSpeculator
+from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator import AscendTargetDependentARSpeculator
 
 _BLOCK = LIM_CACHE_BLOCK_SIZE
 _REQS = 4
@@ -472,6 +479,147 @@ def _model(calls, *specs):
                 impl._mtp_last_token_indices = torch.arange(_REQS, dtype=torch.int32)
     drafts = {name for name, impl in layers.items() if impl.hisparse_cache.draft_layer}
     return SimpleNamespace(parts=parts, layers=layers, drafts=drafts)
+
+
+def _decode_state(monkeypatch, model, mtp=0):
+    """Supply the Core-owned cache tensors, then exercise the real KV binding."""
+    state = object.__new__(default.AscendModelState)
+    state.model = torch.nn.Identity()
+    state.vllm_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context=model.layers),
+        attention_config=SimpleNamespace(hisparse_config={}),
+        speculative_config=SimpleNamespace(num_speculative_tokens=mtp) if mtp else None,
+    )
+    monkeypatch.setattr(default, "get_ascend_config", lambda: SimpleNamespace(hisparse_empty_slots=1536))
+    monkeypatch.setattr(fused_runner, "fused_decode_unsupported_reason", lambda config: None)
+    monkeypatch.setattr(qlih_fe, "get_current_hardware_profile", lambda: SimpleNamespace(hisparse_qlih_dtype="int8"))
+    rows = torch.arange(_REQS, dtype=torch.int32)
+    for part in model.parts:
+        part.ops.on_rebind()
+        for cache in part.caches:
+            runtime = cache.runtime
+            runtime.request_state_indices = rows
+            runtime.kv_dtype = torch.int8
+            runtime.index_group = SimpleNamespace(
+                device_global_indices=torch.zeros(_REQS, 4 * _BLOCK, dtype=torch.int32)
+            )
+    return state
+
+
+def test_target_hooks_prime_once_after_kv_rebind_and_recover_from_errors(monkeypatch):
+    calls = []
+    model = _model(calls, (3, {}))
+    part = model.parts[0]
+    state = _decode_state(monkeypatch, model)
+    ctx = SimpleNamespace(cudagraph_runtime_mode=CUDAGraphMode.FULL, ubatch_slices=None, attn_metadata=part.meta)
+    monkeypatch.setattr(fused_runner, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(fused_runner, "get_forward_context", lambda: ctx)
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: True)
+    state.initialize_kv_cache(None, None)
+    part.ops.on_rebind()
+    state.initialize_kv_cache(None, None)
+    stream = state.hisparse_decode.plan_pipeline
+
+    def run():
+        assert stream.active  # Before the first attention layer.
+        if len(calls) == 1:
+            raise ValueError("embedding failed")
+        _run_group(SimpleNamespace(stream=stream, ctx=ctx, meta=part.meta, target=part.layers), 0)
+        return True
+
+    state.model.forward = run
+    with pytest.raises(ValueError, match="embedding failed"):
+        state.model()
+    assert not stream.active
+    assert state.model() and len(calls) == 2 and not stream.active
+    assert stream._capture_events[0][0][1] is not stream._capture_events[1][0][1]
+
+    # A non-fused KV binding must retain neither model hooks nor layer plans.
+    monkeypatch.setattr(fused_runner, "fused_decode_unsupported_reason", lambda config: "C8")
+    state.initialize_kv_cache(None, None)
+    state.model.forward = lambda: True
+    assert state.hisparse_decode is None and state.model() and len(calls) == 2
+    assert all(impl._plan_pipeline is None for impl in part.layers.values())
+
+
+def test_admission_idle_dp_and_capture_reset_keep_distinct_lifetimes(monkeypatch):
+    model = _model([], (3, {}))
+    state = _decode_state(monkeypatch, model)
+    state.initialize_kv_cache(None, None)
+    group = model.parts[0].ops.qlih_fe
+    group.tags.fill_(7)
+    group.projection_state.fill_(8)
+    upload = Mock(side_effect=torch.as_tensor)
+    monkeypatch.setattr(fused_runner, "async_copy_to_gpu", upload)
+    state.mm_prefix_ranges = state.rope_state = state.prompt_embeds_state = None
+    # A recycled row and a resumed request are both admissions, in batch-independent order.
+    state.add_request(3, SimpleNamespace(req_id="new"))
+    state.add_request(1, SimpleNamespace(req_id="resumed"))
+    state.apply_staged_writes()
+    state.apply_staged_writes()
+    upload.assert_called_once()
+    rows = group.worker.request_state_indices
+    state.prepare_inputs(SimpleNamespace(is_dummy=False), None)
+    assert rows.tolist() == list(range(_REQS))
+    state.prepare_inputs(SimpleNamespace(is_dummy=True), None)
+    assert rows.eq(-1).all()
+    rows.zero_()
+    state.prepare_dummy_inputs(1, 1)
+    assert rows.eq(-1).all()
+    for tensor, value in ((group.tags, 7), (group.projection_state, 8)):
+        assert tensor[[1, 3]].eq(-1).all() and tensor[[0, 2]].eq(value).all()
+
+    worker = object.__new__(AscendHiSparseConnectorWorker)
+    runtime = model.parts[0].caches[0].runtime
+    runtime.reset_hot_state = lambda: group.tags.fill_(-1)
+    worker.leader_runtimes = [runtime]
+    worker.reset_hot_state()
+    assert group.tags.eq(-1).all() and group.projection_state.eq(-1).all()
+
+
+def test_pre_kv_memory_probe_can_run_mtp_without_model_state(monkeypatch):
+    spec = object.__new__(AscendMTPSpeculator)
+    prefill = Mock()
+    monkeypatch.setattr(AscendTargetDependentARSpeculator, "_prefill", prefill)
+    spec._prefill(1, 1, None, None, None)
+    prefill.assert_called_once_with(1, 1, None, None, None, CUDAGraphMode.NONE, None, False)
+
+
+@pytest.mark.parametrize("steps", [3, 5, 13])
+def test_mtp_submits_inside_step_zero_and_validates_the_selected_metadata(monkeypatch, steps):
+    calls = []
+    model = _model(calls, (3, {}), (7, {"members": 1, "draft": True}))
+    target, draft = model.parts
+    state = _decode_state(monkeypatch, model, steps)
+    name = draft.names[0]
+    impl = draft.layers[name]
+    impl.bind_mtp_topk = lambda rows: setattr(impl, "_mtp_last_token_indices", rows)
+    spec = object.__new__(AscendMTPSpeculator)
+    spec.vllm_config = state.vllm_config
+    spec.share_mtp_topk_indices = True
+    spec.draft_attn_layer_names = model.drafts
+    spec.last_token_indices = torch.arange(_REQS, dtype=torch.int32)
+    monkeypatch.setattr(AscendTargetDependentARSpeculator, "set_attn", lambda self, s: setattr(self, "model_state", s))
+    spec.set_attn(state)
+    state.initialize_kv_cache(None, None)
+    assert draft.ops.mtp.last_token_indices is spec.last_token_indices
+    assert state.hisparse_decode.eviction_stream.max_query_rows == steps + 1
+    stream = state.hisparse_decode.plan_pipeline.draft
+    ctx = SimpleNamespace(attn_metadata=draft.meta.copy())
+
+    def prefill(self, num_reqs, num_tokens, attn_metadata, *args):
+        assert stream.active and list(attn_metadata) == [name]
+        _run_group(SimpleNamespace(stream=stream, ctx=ctx, meta=ctx.attn_metadata, target=draft.layers), 0)
+
+    spec._lmhead_pad_size_context = lambda **kwargs: nullcontext()
+    monkeypatch.setattr(TargetDependentARSpeculator, "_prefill", prefill)
+    metadata = target.meta | draft.meta
+    spec._prefill(_REQS, _REQS, metadata, None, None, CUDAGraphMode.FULL)
+    assert len(calls) == 1 and not stream.active
+    ctx.attn_metadata[name] = SimpleNamespace(**vars(draft.meta[name]))
+    with pytest.raises(RuntimeError, match="draft plan metadata changed"):
+        spec._prefill(_REQS, _REQS, metadata, None, None, CUDAGraphMode.FULL)
+    assert not stream.active
 
 
 def test_the_draft_step_zero_plans_through_its_own_stream():

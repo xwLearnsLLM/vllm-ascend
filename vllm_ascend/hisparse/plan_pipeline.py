@@ -83,6 +83,7 @@ class AicpuPlanStream:
         self._capture_events: list[list[tuple[Any, Any]]] = []
         self._current_events = self._eager_events
         self._ctx: ForwardContext | None = None
+        self._metadata: dict[str, Any] | None = None
         self._plan: FusedPlan | None = None
         self.eviction: EvictionStream | None = None
         self._group = self._layer = 0
@@ -92,18 +93,17 @@ class AicpuPlanStream:
 
     @property
     def active(self) -> bool:
-        return self._ctx is not None
+        return self._ctx is not None or self._metadata is not None
 
     def _events(self) -> list[tuple[Any, Any]]:
         return [(torch.npu.Event(), torch.npu.Event()) for _ in self.groups]
 
     def _submit(self) -> None:
-        assert self._ctx is not None
         layers = self.groups[self._group]
         name = layers[0]
         cache = self.target[name].hisparse_cache
         ops = cache.runtime.cache_ops.fused
-        metadata = self._ctx.attn_metadata
+        metadata = self._metadata
         if not isinstance(metadata, dict):
             raise RuntimeError("HiSparse AICPU requires a single forward metadata map")
         meta = metadata[name]
@@ -135,7 +135,8 @@ class AicpuPlanStream:
             self._plan = ops.plan_for_batch(cache, cache, meta, layer_name=name, pipeline=self)
             ready.record(self.stream)
 
-    def _begin(self, ctx: ForwardContext) -> None:
+    def _begin(self, metadata: dict[str, Any], ctx: ForwardContext | None) -> None:
+        self._metadata = metadata
         self._ctx = ctx
         if torch.npu.is_current_stream_capturing():
             # Retain independent event handles for each captured bucket.
@@ -146,13 +147,27 @@ class AicpuPlanStream:
         self._submit()
 
     def prime(self, ctx: ForwardContext) -> None:
-        """Start the first plan inside the target or first draft graph."""
+        """Start the first plan inside the target graph."""
+        if ctx.cudagraph_runtime_mode == CUDAGraphMode.FULL and not ctx.ubatch_slices:
+            self._prime(ctx.attn_metadata, ctx)
+
+    @contextmanager
+    def draft_prefill(self, metadata: dict[str, Any] | None) -> Iterator[None]:
+        """Submit step zero before the draft creates its ForwardContext."""
+        failed = True
+        try:
+            self._prime(metadata, None)
+            yield
+            failed = False
+        finally:
+            self.finish(failed=failed)
+
+    def _prime(self, metadata: dict[str, Any] | None, ctx: ForwardContext | None) -> None:
         name = self.groups[0][0]
         impl = self.target[name]
-        if ctx.cudagraph_runtime_mode != CUDAGraphMode.FULL or ctx.ubatch_slices or impl.skip_topk:
+        if impl.skip_topk or not isinstance(metadata, dict):
             return
-        metadata = ctx.attn_metadata
-        meta = metadata.get(name) if isinstance(metadata, dict) else None
+        meta = metadata.get(name)
         if (
             meta is None
             or meta.num_prefills
@@ -164,7 +179,7 @@ class AicpuPlanStream:
             return
         if self.active:
             raise RuntimeError("HiSparse plan already active at model entry")
-        self._begin(ctx)
+        self._begin(metadata, ctx)
 
     @contextmanager
     def layer(
@@ -176,10 +191,16 @@ class AicpuPlanStream:
     ) -> Iterator[FusedPlan]:
         """Join a scheduled group only at LIM and verify every expected Copy-SFA."""
         try:
-            if self._ctx is None:
+            if not self.active:
                 if name != self.groups[0][0]:
                     raise RuntimeError(f"HiSparse AICPU forward started out of order at {name}")
-                self._begin(ctx)
+                self._begin(ctx.attn_metadata, ctx)
+            elif self._ctx is None:
+                # Draft prefill filters the map down to draft layers. The selected
+                # layer must still see the exact metadata used by PreQLIH.
+                if not self.is_draft or self._metadata is None or self._metadata.get(name) is not metadata:
+                    raise RuntimeError(f"HiSparse draft plan metadata changed at {name}")
+                self._ctx = ctx
             group, layer = self._group, self._layer
             names = self.groups[group]
             plan = self._plan
@@ -226,6 +247,7 @@ class AicpuPlanStream:
 
     def _clear(self) -> None:
         self._ctx = None
+        self._metadata = None
         self._plan = None
         self._group = self._layer = 0
         self._waiting = False
@@ -242,7 +264,7 @@ class AicpuPlanStream:
     def finish(self, *, failed: bool) -> None:
         """Drain an interrupted forward before any later step can reuse its inputs."""
         self._join_eviction()
-        if self._ctx is None:
+        if not self.active:
             return
         if self._waiting:
             torch.npu.current_stream().wait_stream(self.stream)

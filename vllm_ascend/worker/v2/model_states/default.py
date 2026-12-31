@@ -89,9 +89,13 @@ class ReplayAttnMetadata(ModelSpecificAttnMetadata):
 
 
 if TYPE_CHECKING:
+    from vllm.v1.core.sched.output import NewRequestData
+    from vllm.v1.worker.gpu.block_table import BlockTables
+
     from vllm_ascend.ascend_config import XliteGraphConfig
     from vllm_ascend.attention.dsa_v41 import AscendDSAV41Metadata, AscendDSAV41MetadataBuilder
     from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
+    from vllm_ascend.hisparse.fused_runner import FusedHiSparseDecode
     from vllm_ascend.models.deepseek_v41.calibration import C2Calibration
     from vllm_ascend.models.deepseek_v41.decoder_replay_layers import AscendDecoderReplayLayers
     from vllm_ascend.worker.device_metadata import TargetDeviceMetadata
@@ -112,6 +116,8 @@ class AscendModelState(DefaultModelState):
     # non-zero calibration state pages and excludes oversized calibration batches.
     c2_calibration: "C2Calibration | None" = None
     device_metadata: "TargetDeviceMetadata | None" = None
+    hisparse_decode: "FusedHiSparseDecode | None" = None
+    hisparse_mtp: tuple[set[str], torch.Tensor] | None = None
     _slot_mapping_rows: dict[int, tuple[torch.Tensor, tuple[torch.Tensor, ...]]] | None = None
     # Annotated locally because mypy (``--follow-imports skip``) may analyze
     # earlier methods before prepare_attn() or skip upstream DefaultModelState.
@@ -124,8 +130,34 @@ class AscendModelState(DefaultModelState):
 
     def finish_execution(self, *, failed: bool) -> None:
         """Join auxiliary metadata work even if input preparation failed."""
-        if self.device_metadata is not None:
-            self.device_metadata.finish()
+        try:
+            if self.hisparse_decode is not None:
+                self.hisparse_decode.plan_pipeline.finish(failed=failed)
+        finally:
+            if self.device_metadata is not None:
+                self.device_metadata.finish()
+
+    def initialize_kv_cache(self, kv_cache_config: KVCacheConfig, block_tables: "BlockTables") -> None:
+        if self.hisparse_decode is not None:
+            self.hisparse_decode.close()
+            self.hisparse_decode = None
+        super().initialize_kv_cache(kv_cache_config, block_tables)
+        if self.vllm_config.attention_config.hisparse_config is not None:
+            from vllm_ascend.hisparse.fused_runner import bind_fused_hisparse_decode
+
+            self.hisparse_decode = bind_fused_hisparse_decode(
+                self.vllm_config, self.model, get_ascend_config().hisparse_empty_slots, self.hisparse_mtp
+            )
+
+    def add_request(self, req_index: int, new_req_data: "NewRequestData") -> None:
+        super().add_request(req_index, new_req_data)
+        if self.hisparse_decode is not None:
+            self.hisparse_decode.new_rows.append(req_index)
+
+    def apply_staged_writes(self) -> None:
+        super().apply_staged_writes()
+        if self.hisparse_decode is not None:
+            self.hisparse_decode.apply_staged_writes()
 
     # TODO(vllm-project/vllm#74277): Remove local slot-mapping row caching
     # (_SLOT_MAPPING_ROW_CACHE_SIZE / _slot_mapping_rows / _get_slot_mapping_rows)
@@ -517,6 +549,9 @@ class AscendModelState(DefaultModelState):
         expert_offload.prepare_inputs(self.model, input_batch)
 
     def prepare_inputs(self, input_batch, req_states) -> dict[str, Any]:
+        # Idle DP ranks can replay a FULL graph with the connector disabled.
+        if self.hisparse_decode is not None and (self.kvpp_is_dummy_run or getattr(input_batch, "is_dummy", False)):
+            self.hisparse_decode.eviction_stream.prepare_dummy()
         model_inputs = super().prepare_inputs(input_batch, req_states)
         model_inputs.update(self.prepare_engram_inputs(input_batch, req_states))
         return model_inputs
@@ -535,6 +570,8 @@ class AscendModelState(DefaultModelState):
         )
 
     def prepare_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:
+        if self.hisparse_decode is not None:
+            self.hisparse_decode.eviction_stream.prepare_dummy()
         model_inputs = super().prepare_dummy_inputs(num_reqs, num_tokens)
         model_inputs.update(self.prepare_engram_dummy_inputs(num_reqs, num_tokens))
         return model_inputs
