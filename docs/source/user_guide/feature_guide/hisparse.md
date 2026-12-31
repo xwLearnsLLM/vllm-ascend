@@ -295,7 +295,9 @@ for each query and merges misses across verification queries. CopySFA reads
 the resulting plan for each layer. PostQLIH updates the Hot tags for the next
 step on a separate stream. A resident-only request needs no host copies.
 Unsupported fused configurations raise an error. Omitting the flag keeps the
-native HiSparse resolver and its existing prefetch policy.
+native HiSparse resolver and its existing prefetch policy. Leave
+`enable_hisparse_urma_prefetch` off when enabling fused Decode because
+CopySFA reads Host KV directly.
 
 For standard MTP with `n` speculative tokens, reserve at least
 `(n + 1) * 2048` Hot rows per request. The default is `(n + 2) * 2048`.

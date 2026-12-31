@@ -330,7 +330,13 @@ class AscendHiSparseImpl(AscendSFAImpl):
         self.hisparse_cache = self.index_group.cache(self.index_group_index)
         self.topk = self.index_group.logical_topk_indices.shape[-1]
         runtime = self.hisparse_cache.runtime
-        if self.has_indexer and not self.skip_topk and supports_fast_residency(runtime, self.vllm_config, self.topk):
+        self._fused_enabled = is_hisparse_fused_enabled()
+        if (
+            not self._fused_enabled
+            and self.has_indexer
+            and not self.skip_topk
+            and supports_fast_residency(runtime, self.vllm_config, self.topk)
+        ):
             self._use_fast_residency = True
             # Bind before workspace profiling. Followers reuse the physical
             # mapping and descriptors managed by the group's leader.
@@ -338,7 +344,6 @@ class AscendHiSparseImpl(AscendSFAImpl):
         if self.topk % 128:
             raise ValueError("Ascend HiSparse SFA requires top-k to be divisible by 128")
         self.ascend_hisparse_cache_handle = None
-        self._fused_enabled = is_hisparse_fused_enabled()
         if self._fused_enabled and (not self.enable_sparse_sfa_c8 or self.topk != 2048 or self.qk_rope_head_dim != 64):
             raise ValueError("Fused HiSparse requires C8, RoPE64 and top-k 2048")
         eligible = (

@@ -135,6 +135,10 @@ def validate_urma_prefetch_config(config: VllmConfig) -> None:
 
     if not is_urma_prefetch_enabled(config):
         return
+    if (getattr(config, "additional_config", None) or {}).get("enable_hisparse_fused") is True:
+        raise ValueError(
+            f"{_URMA_KEY}=true is incompatible with enable_hisparse_fused. CopySFA reads Host KV directly."
+        )
 
     if getattr(transfer, "kv_connector_module_path", None) or any(c.get("kv_connector_module_path") for c in entries):
         raise ValueError(f"{_URMA_KEY}=true requires built-in connectors")

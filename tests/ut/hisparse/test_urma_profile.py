@@ -197,6 +197,12 @@ class TestUrmaProfile(TestCase):
         self.profile(leader)
         self.assertIsNone(leader.runtime.index_group._ascend_urma_bank)
 
+    def test_fused_decode_excludes_explicit_urma(self):
+        self.config.additional_config = {"enable_hisparse_fused": True}
+        self._assert_invalid("enable_hisparse_fused")
+        self.config.kv_transfer_config.kv_connector_extra_config.pop("enable_hisparse_urma_prefetch")
+        validate_urma_prefetch_config(self.config)
+
     def test_default_and_false_skip_urma_checks(self):
         self.config.compilation_config.cudagraph_mode = CUDAGraphMode.PIECEWISE
         self.config.kv_transfer_config.kv_connector_extra_config["enable_hisparse_urma_prefetch"] = False
