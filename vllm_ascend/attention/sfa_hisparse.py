@@ -176,6 +176,8 @@ def _max_decode_query_len(common_attn_metadata, num_decodes: int) -> int:
 
 
 class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
+    _fused_decode_rows = False
+
     def build_for_cudagraph_capture(self, common_attn_metadata, **kwargs):
         metadata = cast(AscendHiSparseMetadata, super().build_for_cudagraph_capture(common_attn_metadata, **kwargs))
         if metadata.num_prefills:
@@ -280,6 +282,8 @@ class AscendHiSparseImpl(AscendSFAImpl):
     """Keep HiSparse residency decisions on device, with an SFA layout bridge."""
 
     _use_fast_residency = False
+    _fused_enabled = False
+    _fused_plan: Any | None = None
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -363,7 +367,6 @@ class AscendHiSparseImpl(AscendSFAImpl):
         ):
             self.ascend_hisparse_cache_handle = AscendHiSparseCacheHandle(self.hisparse_cache)
         self._mtp_last_token_indices: torch.Tensor | None = None
-        self._fused_plan: Any | None = None
         self._fused_ops_current: Any | None = None
         max_rows = max(
             self.vllm_config.scheduler_config.max_num_batched_tokens,

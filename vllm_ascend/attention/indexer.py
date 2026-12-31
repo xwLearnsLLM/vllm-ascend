@@ -2060,6 +2060,8 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
 class AscendHiSparseIndexerMetadataBuilder(AscendSFAIndexerMetadataBuilder):
     """Map logical indexer pages into HiSparse's shared device allocation."""
 
+    _lim_c8 = False
+
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         from vllm_ascend.ascend_config import is_hisparse_fused_enabled
 
