@@ -1979,10 +1979,19 @@ def test_copy_sfa_group_contract(monkeypatch, overlap):
         assert call.args[1].stride(0) == 136 * 656
         assert not call.args[8].any()
         assert [arg.data_ptr() for arg in call.args[9:15]] == [arg.data_ptr() for arg in submit.call_args.args[18:24]]
+    assert copy.call_args.args[6].tolist() == [1, 4]
+    group.leader.request_state_indices[1] = -1
+    meta.seq_lens[1] = 0
+    first.copy_attention(*args)
+    layers[-1].copy_attention(*args)
+    assert copy.call_args.args[6].tolist() == [1, 0]
+    assert meta.query_start_loc.tolist() == [0, 1, 4]
+    group.leader.request_state_indices[1] = 0
+    meta.seq_lens[1] = 256
     copy.side_effect = RuntimeError("submission failed")
     with pytest.raises(RuntimeError, match="submission failed"):
         first.copy_attention(*args)
-    assert submit.call_count == 2
+    assert submit.call_count == 3
     for obj, attr, value in (
         (meta, "num_prefills", 1),
         (meta, "block_size", 64),

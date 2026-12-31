@@ -41,6 +41,13 @@ def get_copy_sfa(dtype):
     return copy_sfa
 
 
+def _copy_query_ends(starts, states, zeros, ends):
+    # Full graphs extend FIA offsets even for unbound requests (e.g. BS15 captured as 16).
+    # Copy-SFA requires a zero sentinel there. A nonempty segment with zero KV length
+    # invalidates the whole batch. Use the live binding on each graph replay.
+    torch.where(states >= 0, starts[1:], zeros, out=ends)
+
+
 def _copy_workspace(runtime):
     # The group is consumed on the compute stream before the next leader.
     # The workspace manager additionally separates ubatches and lanes.
@@ -51,7 +58,7 @@ def _copy_workspace(runtime):
             ids = torch.empty((size, 1, 32768), dtype=torch.int32, device=device)
             counts = torch.empty(size, dtype=torch.int32, device=device)
             pages = torch.empty(size * 8192, dtype=torch.int32, device=device)  # 1M tokens at page size 128
-            return ids, torch.empty_like(ids), counts, torch.zeros_like(counts), pages
+            return ids, torch.empty_like(ids), counts, torch.zeros_like(counts), torch.empty_like(counts), pages
 
     return current_workspace_manager().get_persistent_resource(("hisparse_copy_sfa", device, size), allocate)
 
@@ -192,7 +199,7 @@ class AscendHiSparseCacheHandle:
         resident = leader.block_table
         source = get_host_block_table(leader)[:b]
         hot = group.leader.hot_block_table[:b]
-        src, dst, counts, first_fill, pages = group._copy_buffers
+        src, dst, counts, first_fill, ends, pages = group._copy_buffers
         table = pages[: b * resident.size(1)].view(b, -1)
         plan = (
             shared.device_topk_rows[:t].unsqueeze(1),
@@ -205,6 +212,7 @@ class AscendHiSparseCacheHandle:
         if runtime.is_group_leader:
             ws = ops.workspace
             fast = ws.fast_residency_resolver
+            _copy_query_ends(starts, runtime.request_state_indices[:b], first_fill[:b], ends[:b])
             ws.native.hisparse_resolve_residency.copy_sfa(
                 logical,
                 metadata.req_id_per_token[:t],
@@ -238,7 +246,7 @@ class AscendHiSparseCacheHandle:
             source,
             table,
             hot,
-            starts[1:],
+            ends[:b],
             lengths,
             first_fill[:b],
             *plan,

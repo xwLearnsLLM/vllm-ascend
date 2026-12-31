@@ -3019,20 +3019,26 @@ def test_copy_sfa_resolution(resolver, bs, q, length, misses, hot_size, fast):
 @pytest.mark.parametrize(("heads", "misses"), [(16, 0), (32, 512), (64, 1024), (128, 1025)])
 def test_copy_sfa_four_layers(resolver, heads, misses):
     """One native plan, four distinct caches, strided pages and four queries sharing every Miss."""
-    from vllm_ascend.hisparse.ascend_hisparse_cache_handle import get_copy_sfa
+    from vllm_ascend.hisparse.ascend_hisparse_cache_handle import _copy_query_ends, get_copy_sfa
 
     fast = DEVICE_TYPE == AscendDeviceType.A5
     dtype = torch.float8_e4m3fn if fast else torch.int8
     copy = get_copy_sfa(dtype)
     if copy is None:
         pytest.skip("requires the FlashInfer-Ascend Copy-SFA AOT package")
-    s = _copy_sfa_state(1, 4, 65536, misses, 8192, fast)
+    # Model the full graph tail: FIA pads the offsets even though the last
+    # state is unbound. All four layers of the real request must still execute.
+    s = _copy_sfa_state(2, 4, 65536, misses, 8192, fast)
+    s.states.copy_(torch.tensor([0, -1], dtype=torch.int32))
+    s.lengths[1:].zero_()
     _copy_sfa_resolve(s)
-    assert s.copy_counts.cpu().tolist() == [misses]
+    assert s.copy_counts.cpu().tolist() == [misses, 0]
     shape = (s.rows, heads, 512)
     query = torch.zeros(shape, device="npu", dtype=torch.bfloat16)
     rope = torch.zeros((*shape[:2], 64), device="npu", dtype=torch.bfloat16)
     zeros = torch.zeros_like(s.states)
+    ends = torch.empty_like(zeros)
+    _copy_query_ends(s.starts, s.states, zeros, ends)
     # A zero query makes the attention output the exact mean of the selected values.
     packed = torch.zeros((s.host_rows, C8_ROW_BYTES), dtype=torch.uint8)
     packed[:, -16:] = torch.full((s.host_rows, 4), 0.125).view(torch.uint8)
@@ -3049,7 +3055,7 @@ def test_copy_sfa_four_layers(resolver, heads, misses):
             host.view(torch.uint8).copy_(packed)
             mapped = torch.ops._C_ascend.hisparse_mapped_host_view(host, host._hisparse_registration.address_of(host))
             initial = torch.zeros((pages, s.block + 8, 1, C8_ROW_BYTES), dtype=torch.uint8)
-            initial[s.hot_pages, : s.block, 0] = packed[: s.block]
+            initial[2 * s.hot_pages, : s.block, 0] = packed[: s.block]
             paged = initial.npu()[:, : s.block]
             backing.append(paged)
             results.append(
@@ -3060,7 +3066,7 @@ def test_copy_sfa_four_layers(resolver, heads, misses):
                     s.source,
                     s.table,
                     s.hot_table,
-                    s.starts[1:],
+                    ends,
                     s.lengths,
                     zeros,
                     s.resolved.unsqueeze(1),
@@ -3077,7 +3083,7 @@ def test_copy_sfa_four_layers(resolver, heads, misses):
         for i, (host, paged, result) in enumerate(zip(hosts, backing, results)):
             assert torch.equal(paged.cpu()[dst // s.block, dst % s.block, 0], host.view(torch.uint8)[src])
             torch.testing.assert_close(
-                result.cpu(), torch.full(shape, (i + 1) * 0.125, dtype=query.dtype), rtol=0.01, atol=0.001
+                result[:4].cpu(), torch.full((4, heads, 512), (i + 1) * 0.125, dtype=query.dtype), rtol=0.01, atol=0.001
             )
     finally:
         torch.npu.synchronize()

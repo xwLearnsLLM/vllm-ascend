@@ -7,7 +7,7 @@ profiling. Use a new path for each step. Only the page maps, logical token
 selections and residency metadata are saved. Never publish model inputs.
 
 Run from the source root with the Ascend extension and FlashInfer AOT loaded:
-    python -m benchmarks.benchmark_hisparse_copy_sfa previous.pt current.pt
+    python benchmarks/benchmark_hisparse_copy_sfa.py previous.pt current.pt
 
 Retain real Host addresses (row IDs), membership and replacement state. Repack
 the physical device pages to bound memory on a single device, reconstruct one
