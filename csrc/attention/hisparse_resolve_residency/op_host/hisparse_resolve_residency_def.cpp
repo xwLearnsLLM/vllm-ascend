@@ -79,6 +79,14 @@ public:
             .DataType(i64Types).Format(formats).UnknownShapeFormat(formats);
         Output("cached_tokens").ParamType(OPTIONAL)
             .DataType(i32Types).Format(formats).UnknownShapeFormat(formats);
+        Output("copy_src").ParamType(OPTIONAL)
+            .DataType(i32Types).Format(formats).UnknownShapeFormat(formats);
+        Output("copy_dst").ParamType(OPTIONAL)
+            .DataType(i32Types).Format(formats).UnknownShapeFormat(formats);
+        Output("copy_counts").ParamType(OPTIONAL)
+            .DataType(i32Types).Format(formats).UnknownShapeFormat(formats);
+        Output("batch_resident").ParamType(OPTIONAL)
+            .DataType(i32Types).Format(formats).UnknownShapeFormat(formats);
         OpAICoreConfig config;
         config.DynamicCompileStaticFlag(true)
             .DynamicShapeSupportFlag(true)

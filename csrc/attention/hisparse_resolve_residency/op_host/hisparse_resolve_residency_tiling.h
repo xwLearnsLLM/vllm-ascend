@@ -51,6 +51,7 @@ TILING_DATA_FIELD_DEF(uint64_t, hasWrites);
 TILING_DATA_FIELD_DEF(uint64_t, blockShift);
 TILING_DATA_FIELD_DEF(uint64_t, divMul);
 TILING_DATA_FIELD_DEF(uint64_t, divShift);
+TILING_DATA_FIELD_DEF(uint32_t, copySfa);
 END_TILING_DATA_DEF;
 
 REGISTER_TILING_DATA_CLASS(HisparseResolveResidency, HisparseResolveResidencyTilingData)

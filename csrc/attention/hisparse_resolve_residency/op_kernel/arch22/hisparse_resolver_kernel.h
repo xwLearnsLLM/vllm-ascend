@@ -16,7 +16,7 @@
 #include "../resolver_scratch.h"
 
 struct HiSparseArch22Descriptor {
-    uint64_t pointers[20];
+    uint64_t pointers[25];
     uint64_t geometry[28];
 };
 
@@ -1518,6 +1518,10 @@ public:
                     const int32_t h = chPtr[i];
                     const int32_t assigned = int32_t(valuesPtr[h]);
                     if (assigned >= 0) {
+                        if (d.pointers[20]) {
+                            devPtr[local] = (keysPtr[h] & kMissKey ? -32770 : -2) - assigned;
+                            continue;
+                        }
                         devPtr[local] = fastBlk128
                             ? (blkPtr[assigned >> 7] * 128 + (assigned & 127))
                             : Physical(assigned);
@@ -1543,7 +1547,12 @@ public:
                         Store(d.pointers[13], swapBase + rank - buffered, io[kTile], buffered);
                         buffered = 0;
                     }
-                    devPtr[local] = physical;
+                    devPtr[local] = d.pointers[20] ? -32770 - slot : physical;
+                }
+                if (d.pointers[20]) {
+                    Store(deviceOut, stageAt, devV, extent);
+                    Sync<HardEvent::S_MTE2>();
+                    continue;
                 }
                 const bool vecAttn = (gap >= 128 && gap <= (1 << 24)) &&
                                      (!compact || (attentionCapacity > 0 && attentionCapacity <= (1LL << 30))) &&
@@ -2018,23 +2027,37 @@ public:
                     }
                     Max(coldPos5, coldPos5, zeros5, eTile);
                     PipeBarrier<PIPE_V>();
-                    ShiftRight(coldHost5.ReinterpretCast<uint32_t>(), coldPos5.ReinterpretCast<uint32_t>(),
-                               uint32_t(7), eTile);
-                    PipeBarrier<PIPE_V>();
-                    ShiftLeft(scratch5.ReinterpretCast<uint32_t>(), coldHost5.ReinterpretCast<uint32_t>(),
-                              uint32_t(7), eTile);
-                    PipeBarrier<PIPE_V>();
-                    Sub(coldPos5, coldPos5, scratch5, eTile);
-                    ShiftLeft(coldHost5.ReinterpretCast<uint32_t>(), coldHost5.ReinterpretCast<uint32_t>(),
-                              uint32_t(2), eTile);
-                    PipeBarrier<PIPE_V>();
-                    Gather(scratch5, blkTile, coldHost5.ReinterpretCast<uint32_t>(), 0, uint32_t(eTile));
-                    PipeBarrier<PIPE_V>();
-                    ShiftLeft(scratch5.ReinterpretCast<uint32_t>(), scratch5.ReinterpretCast<uint32_t>(),
-                              uint32_t(7), eTile);
-                    PipeBarrier<PIPE_V>();
-                    Add(scratch5, scratch5, coldPos5, eTile);
-                    PipeBarrier<PIPE_V>();
+                    if (d.pointers[20]) {
+                        // Leave Resident rows nonnegative and -1 invalid. Encode
+                        // each Hot reference before translating its page.
+                        if (groupMisses > 0) {
+                            Adds(scratch5, coldPos5, int32_t(32768), eTile);
+                            PipeBarrier<PIPE_V>();
+                            Select(coldPos5.ReinterpretCast<float>(), vMissMask5, scratch5.ReinterpretCast<float>(),
+                                   coldPos5.ReinterpretCast<float>(), SELMODE::VSEL_TENSOR_TENSOR_MODE, eTile);
+                            PipeBarrier<PIPE_V>();
+                        }
+                        Sub(scratch5, minusTwo5, coldPos5, eTile);
+                        PipeBarrier<PIPE_V>();
+                    } else {
+                        ShiftRight(coldHost5.ReinterpretCast<uint32_t>(), coldPos5.ReinterpretCast<uint32_t>(),
+                                   uint32_t(7), eTile);
+                        PipeBarrier<PIPE_V>();
+                        ShiftLeft(scratch5.ReinterpretCast<uint32_t>(), coldHost5.ReinterpretCast<uint32_t>(),
+                                  uint32_t(7), eTile);
+                        PipeBarrier<PIPE_V>();
+                        Sub(coldPos5, coldPos5, scratch5, eTile);
+                        ShiftLeft(coldHost5.ReinterpretCast<uint32_t>(), coldHost5.ReinterpretCast<uint32_t>(),
+                                  uint32_t(2), eTile);
+                        PipeBarrier<PIPE_V>();
+                        Gather(scratch5, blkTile, coldHost5.ReinterpretCast<uint32_t>(), 0, uint32_t(eTile));
+                        PipeBarrier<PIPE_V>();
+                        ShiftLeft(scratch5.ReinterpretCast<uint32_t>(), scratch5.ReinterpretCast<uint32_t>(),
+                                  uint32_t(7), eTile);
+                        PipeBarrier<PIPE_V>();
+                        Add(scratch5, scratch5, coldPos5, eTile);
+                        PipeBarrier<PIPE_V>();
+                    }
                     Select(curDev.ReinterpretCast<float>(), vMask5, scratch5.ReinterpretCast<float>(),
                            curDev.ReinterpretCast<float>(), SELMODE::VSEL_TENSOR_TENSOR_MODE, eTile);
                     PipeBarrier<PIPE_V>();
@@ -2043,14 +2066,16 @@ public:
                 if (outBusy[cur]) {
                     WaitFlag<HardEvent::MTE3_V>(kOutEv[cur]);
                 }
-                const int32_t kept = MapAttentionTileVec(
+                const int32_t kept = d.pointers[20] ? 0 : MapAttentionTileVec(
                     resBufs[cur], curDev, coldPos5, coldHost5, scratch5, zeros5, minusOne5,
                     vMask5, vCapMask5, params, compact, gap, maxValidPage, int32_t(attentionCapacity), eTile);
                 const int32_t tn = topk - base < eTile ? topk - base : eTile;
                 Sync<HardEvent::V_MTE3>();
                 DataCopyPad(devOutG[int64_t(row) * topk + base], curDev,
                             DataCopyExtParams{1, uint32_t(tn * sizeof(int32_t)), 0, 0, 0});
-                if (compact) {
+                if (d.pointers[20]) {
+                    // The copy plan consumes devOutG directly.
+                } else if (compact) {
                     if (kept > 0) {
                         DataCopyPad(attnOutG[int64_t(row) * attentionStride + compactCount], resBufs[cur],
                                     DataCopyExtParams{1, uint32_t(kept * sizeof(int32_t)), 0, 0, 0});
@@ -4562,6 +4587,16 @@ public:
 
     __aicore__ inline void ProcessLegacyEntry()
     {
+        if (d.pointers[20]) {
+            int b = GetBlockIdx();
+            if (b >= int32_t(d.geometry[7])) return;
+            first = Read<int32_t>(d.pointers[24], b);
+            end = Read<int32_t>(d.pointers[24], b + 1);
+            if (first < 0 || first >= end || end > rows) return;
+            if (BindRow(first, rows)) ProcessSingleGroup();
+            else Publish(false);
+            return;
+        }
         int32_t validRows = rows;
         if (d.pointers[18]) {
             validRows = Read<int32_t>(d.pointers[18]);
@@ -5102,9 +5137,10 @@ public:
                                         Store(d.pointers[13], swapBase + rank - buffered, io[kTile], buffered);
                                         buffered = 0;
                                     }
-                                    device = physical;
+                                    device = d.pointers[20] ? -32770 - slot : physical;
                                 } else {
-                                    device = Physical(assigned);
+                                    device = d.pointers[20] ? ((keys.GetValue(h) & kMissKey ? -32770 : -2) - assigned)
+                                                            : Physical(assigned);
                                 }
                             }
                         } else if (emitInline) {
@@ -5321,6 +5357,8 @@ public:
                         int32_t h = Lookup(host);
                         int32_t assigned = h >= 0 ? values.GetValue(h) : -1;
                         device = assigned >= 0 ? Physical(assigned) : -1;
+                        if (d.pointers[20] && assigned >= 0)
+                            device = (keys.GetValue(h) & kMissKey ? -32770 : -2) - assigned;
                     }
                     if (error) device = -1;
                     io.SetValue(i, device);

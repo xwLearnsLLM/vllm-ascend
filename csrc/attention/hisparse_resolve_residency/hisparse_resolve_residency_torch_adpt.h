@@ -31,7 +31,7 @@ inline bool resolver_has_marker(const char* marker_name)
 
 inline bool resolver_supports_unified_plan()
 {
-    static const bool supported = resolver_has_marker("vllmAscendHisparseUnifiedV1");
+    static const bool supported = resolver_has_marker("vllmAscendHisparseUnifiedV2");
     return supported;
 }
 
@@ -81,7 +81,7 @@ inline void validate_resolver_scratch(int64_t hot, int64_t union_rows)
  *   active requests must map to disjoint state indices.
  */
 template<bool kOverlap>
-inline void resolve_residency(
+inline void resolve_impl(
     const at::Tensor &logical, const at::Tensor &hot_table,
     const std::optional<at::Tensor> &requests, const std::optional<at::Tensor> &states,
     const std::optional<at::Tensor> &source, const std::optional<at::Tensor> &resident,
@@ -96,7 +96,9 @@ inline void resolve_residency(
     int64_t attention_block_stride, int64_t union_rows, int64_t attention_capacity,
     const std::optional<at::Tensor> &cached_tokens, const std::optional<at::Tensor> &query_start_loc,
     const std::optional<at::Tensor> &seq_lens, const std::optional<at::Tensor> &slot_mapping,
-    int64_t num_requests, int64_t hot_rows)
+    int64_t num_requests, int64_t hot_rows,
+    const at::Tensor &copy_src, const at::Tensor &copy_dst, const at::Tensor &copy_counts,
+    const at::Tensor &batch_resident)
 {
     TORCH_CHECK(logical.dim() == 2, "HiSparse logical indices must be 2-D");
     const int64_t topk = logical.size(1);
@@ -259,12 +261,91 @@ inline void resolve_residency(
         attention_t, counts_t,
         swap_host_t, swap_device_t,
         swap_counts_t, miss_mask_t,
-        stats_t, cached_tokens_t);
+        stats_t, cached_tokens_t, copy_src, copy_dst, copy_counts, batch_resident);
     if (stats_t.defined() && arch22) {
         // arch22 DMA atomics cannot carry between the words of an INT64 counter.
         // Reduce per-request counts on the same stream, including during replay.
         stats_t.add_(errors.slice(1, 1, 3).sum(at::IntArrayRef{0}, false, at::kLong));
     }
+}
+
+template<bool kOverlap>
+inline void resolve_residency(
+    const at::Tensor &logical, const at::Tensor &hot_table,
+    const std::optional<at::Tensor> &requests, const std::optional<at::Tensor> &states,
+    const std::optional<at::Tensor> &source, const std::optional<at::Tensor> &resident,
+    const std::optional<at::Tensor> &valid_rows, const at::Tensor &dgi,
+    const at::Tensor &lru, const at::Tensor &output, const at::Tensor &resolved,
+    const at::Tensor &errors, const std::optional<at::Tensor> &attention,
+    const std::optional<at::Tensor> &counts, const std::optional<at::Tensor> &swap_host,
+    const std::optional<at::Tensor> &swap_device, const std::optional<at::Tensor> &swap_counts,
+    const std::optional<at::Tensor> &miss_mask, const std::optional<at::Tensor> &stats,
+    int64_t host_rows, int64_t hot_block_size, int64_t source_block_size,
+    int64_t resident_block_size, int64_t resident_null_block,
+    int64_t attention_block_stride, int64_t union_rows, int64_t attention_capacity,
+    const std::optional<at::Tensor> &cached_tokens, const std::optional<at::Tensor> &query_start_loc,
+    const std::optional<at::Tensor> &seq_lens, const std::optional<at::Tensor> &slot_mapping,
+    int64_t num_requests, int64_t hot_rows)
+{
+    resolve_impl<kOverlap>(logical, hot_table, requests, states, source, resident, valid_rows, dgi, lru, output,
+        resolved, errors, attention, counts, swap_host, swap_device, swap_counts, miss_mask, stats, host_rows,
+        hot_block_size, source_block_size, resident_block_size, resident_null_block, attention_block_stride,
+        union_rows, attention_capacity, cached_tokens, query_start_loc, seq_lens, slot_mapping, num_requests,
+        hot_rows, {}, {}, {}, {});
+}
+
+// The three old swap buffers and the attention buffer are scratch, never consumed by a follower.
+// The caller owns all seven outputs, so capture and eager share exactly the same tensor contract.
+inline void resolve_copy_sfa(
+    const at::Tensor &logical, const at::Tensor &requests, const at::Tensor &states,
+    const at::Tensor &source, const at::Tensor &resident, const at::Tensor &hot,
+    const at::Tensor &starts, const at::Tensor &lengths, const at::Tensor &write_slots,
+    const at::Tensor &dgi, const at::Tensor &lru, const std::optional<at::Tensor> &stats,
+    const std::optional<at::Tensor> &cached_tokens, const at::Tensor &errors,
+    const at::Tensor &work, const at::Tensor &swap_host, const at::Tensor &swap_device, const at::Tensor &swaps,
+    const at::Tensor &src, const at::Tensor &dst, const at::Tensor &misses, const at::Tensor &copy_src,
+    const at::Tensor &copy_dst, const at::Tensor &copies, const at::Tensor &batch_resident,
+    int64_t host_rows, int64_t hot_rows, int64_t block, int64_t union_rows, int64_t resident_null)
+{
+    const auto device = logical.device();
+    auto matrix = [device](const at::Tensor &x) {
+        return x.dim() == 2 && x.device() == device && x.scalar_type() == at::kInt &&
+               x.stride(1) == 1 && x.stride(0) >= x.size(1) && x.size(1) > 0;
+    };
+    TORCH_CHECK(matrix(logical) && logical.size(1) == 2048 && matrix(hot) && matrix(source) && matrix(resident),
+                "Copy-SFA expects int32 TopK-2048 and page tables with dense columns");
+    const int64_t t = logical.size(0), b = source.size(0);
+    auto check = [device](const at::Tensor &x, at::IntArrayRef shape, at::ScalarType dtype = at::kInt) {
+        TORCH_CHECK(x.device() == device && x.scalar_type() == dtype && x.sizes() == shape && x.is_contiguous(),
+                    "Invalid Copy-SFA resolver tensor, expected contiguous ", dtype, " ", shape, " on ", device);
+    };
+    TORCH_CHECK(b > 0 && t > 0 && b <= t && t <= b * 16 && hot.size(0) == b && block >= 1 && block <= 4096 &&
+                !(block & (block - 1)) && dgi.dim() == 2 && dgi.size(1) >= union_rows && union_rows >= 2048 &&
+                dgi.size(1) <= 32768 && hot.size(1) * block >= dgi.size(1) && resident.size(0) == dgi.size(0) &&
+                host_rows > 0 && hot_rows > 0 && host_rows <= INT32_MAX && hot_rows <= INT32_MAX &&
+                hot_rows % block == 0 && host_rows % block == 0, "Invalid Copy-SFA request or cache geometry");
+    check(dgi, dgi.sizes());
+    check(lru, dgi.sizes(), at::kShort);
+    if (stats) check(*stats, {2}, at::kLong);
+    if (cached_tokens) check(*cached_tokens, dgi.sizes());
+    check(requests, {t});
+    check(states, {b});
+    check(starts, {b + 1});
+    check(lengths, {b});
+    check(write_slots, {t}, write_slots.scalar_type() == at::kLong ? at::kLong : at::kInt);
+    check(errors, {t, 8});
+    for (const auto *scratch : {&work, &swap_host, &swap_device}) check(*scratch, {t, 2048});
+    check(swaps, {t});
+    for (const auto *x : {&src, &dst}) check(*x, {t, 1, 2048});
+    check(misses, {t});
+    for (const auto *x : {&copy_src, &copy_dst}) check(*x, {b, 1, 32768});
+    check(copies, {b});
+    check(batch_resident, {b, resident.size(1)});
+    resolve_impl<false>(logical, hot, requests, states, source, resident, starts.slice(0, b, b + 1),
+        dgi, lru, dst.squeeze(1), src.squeeze(1), errors, work, misses, swap_host, swap_device, swaps,
+        std::nullopt, stats, host_rows, block, block, block, resident_null, block, union_rows, 0,
+        cached_tokens, starts, lengths, write_slots, cached_tokens ? b : 0, hot_rows,
+        copy_src.squeeze(1), copy_dst.squeeze(1), copies, batch_resident);
 }
 
 }  // namespace vllm_ascend::hisparse
