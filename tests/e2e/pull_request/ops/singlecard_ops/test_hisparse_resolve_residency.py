@@ -2837,6 +2837,7 @@ def _copy_sfa_state(bs, q, length, misses, hot_size, fast, block=128):
     # initial workspace contents, just as they do in a Core-owned workspace.
     case.errors.zero_()
     case.fast = fast
+    case.union_rows = min(hot_size, max(counts) * topk)
     case.union_ids = torch.empty((bs, 1, 32768), dtype=torch.int32, device="npu")
     case.union_slots = torch.empty_like(case.union_ids)
     case.copy_counts = torch.full_like(case.states, -9)
@@ -2874,7 +2875,7 @@ def _copy_sfa_resolve(s):
         s.host_rows,
         s.hot_rows,
         s.block,
-        s.hot_size,
+        s.union_rows,
     )
 
 
@@ -2923,9 +2924,8 @@ def _check_copy_sfa_plan(s, initial, expected):
 
 
 def _compare_copy_sfa(s, old, resolver, initial):
-    fast, hot_size = s.fast, s.hot_size
-    if fast:
-        _call_unified(old, seq_lens=old.lengths, slot_mapping=old.writes)
+    if s.fast:
+        _call_unified(old, seq_lens=old.lengths, slot_mapping=old.writes, union_rows=old.union_rows)
     else:
         resolver(
             old.logical,
@@ -2953,7 +2953,7 @@ def _compare_copy_sfa(s, old, resolver, initial):
             old.block,
             0,
             old.block,
-            hot_size,
+            old.union_rows,
             0,
         )
     _copy_sfa_resolve(s)

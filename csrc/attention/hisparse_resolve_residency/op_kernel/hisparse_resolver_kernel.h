@@ -576,6 +576,7 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
             if (failed) __trap();
             asc_syncthreads();
             for (int r = first; r < end; ++r) {
+                if (tid == 0 && swap_counts) swap_counts[r] = 0;
                 plan_team::partition_copy_row(scratch, resolved + int64_t(r) * topk,
                                               output + int64_t(r) * topk, counts + r,
                                               logical + int64_t(r) * logical_stride, true);
