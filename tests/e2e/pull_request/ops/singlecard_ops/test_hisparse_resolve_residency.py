@@ -2922,6 +2922,74 @@ def _check_copy_sfa_plan(s, initial, expected):
         assert dict(zip(copied[b, : len(union)].tolist(), targets[b, : len(union)].tolist())) == union
 
 
+def _compare_copy_sfa(s, old, resolver, initial):
+    fast, hot_size = s.fast, s.hot_size
+    if fast:
+        _call_unified(old, seq_lens=old.lengths, slot_mapping=old.writes)
+    else:
+        resolver(
+            old.logical,
+            old.hot_table,
+            old.requests,
+            old.states,
+            old.source,
+            old.resident,
+            old.starts[-1:],
+            old.dgi,
+            old.lru,
+            old.physical,
+            old.resolved,
+            old.errors,
+            old.attention,
+            old.counts,
+            old.sh,
+            old.sd,
+            old.sc,
+            None,
+            old.stats,
+            old.host_rows,
+            old.block,
+            old.block,
+            old.block,
+            0,
+            old.block,
+            hot_size,
+            0,
+        )
+    _copy_sfa_resolve(s)
+    torch.npu.synchronize()
+    _check_copy_sfa_plan(s, initial, old)
+    assert torch.equal(s.sc.cpu(), old.sc.cpu())
+
+
+@pytest.mark.parametrize("fast", [False, True])
+@pytest.mark.parametrize(("q", "capacity"), [([1, 4, 6], 10240), ([4, 4], 24576)])
+def test_copy_sfa_changing_working_set(resolver, fast, q, capacity):
+    """Force partial hits, simultaneous evictions and repeated misses across different queries."""
+    if fast and DEVICE_TYPE != AscendDeviceType.A5:
+        pytest.skip("A5 multi-core plan")
+    s, old = (_copy_sfa_state(len(q), q, 98304, 0, capacity, fast) for _ in range(2))
+    gen = torch.Generator().manual_seed(SEED)
+    for step in range(5):
+        rows = torch.cat([_make_two_segment_rows(gen, 1, n, 2048, 95000) for n in q])
+        if step == 1:
+            # Keep one segment from the preceding step, including its original order.
+            rows[:, :1024] = s.logical_cpu[:, :1024]
+            # The second segment must be ascending and distinct from the first.
+            for row in rows:
+                row[1024:] = torch.arange(96000, 97024)
+        if step == 3:
+            # Model preemption and state reuse for one request, without invalidating its peers.
+            for case in (s, old):
+                case.dgi[0].fill_(-1)
+                case.cached[0].fill_(-1)
+                case.lru[0].copy_(torch.arange(capacity, dtype=torch.int16))
+        s.logical_cpu.copy_(rows)
+        s.logical.copy_(rows)
+        old.logical.copy_(rows)
+        _compare_copy_sfa(s, old, resolver, s.dgi.cpu())
+
+
 @pytest.mark.parametrize(
     ("bs", "q", "length", "misses", "hot_size"),
     [
@@ -2944,41 +3012,7 @@ def test_copy_sfa_resolution(resolver, bs, q, length, misses, hot_size, fast):
     s, old = (_copy_sfa_state(bs, q, length, misses, hot_size, fast) for _ in range(2))
     for step in range(2):
         initial = s.dgi.cpu()
-        if fast:
-            _call_unified(old, seq_lens=old.lengths, slot_mapping=old.writes)
-        else:
-            resolver(
-                old.logical,
-                old.hot_table,
-                old.requests,
-                old.states,
-                old.source,
-                old.resident,
-                old.starts[-1:],
-                old.dgi,
-                old.lru,
-                old.physical,
-                old.resolved,
-                old.errors,
-                old.attention,
-                old.counts,
-                old.sh,
-                old.sd,
-                old.sc,
-                None,
-                old.stats,
-                old.host_rows,
-                old.block,
-                old.block,
-                old.block,
-                0,
-                old.block,
-                hot_size,
-                0,
-            )
-        _copy_sfa_resolve(s)
-        torch.npu.synchronize()
-        _check_copy_sfa_plan(s, initial, old)
+        _compare_copy_sfa(s, old, resolver, initial)
         assert s.copy_counts.cpu().tolist() == ([misses] if step == 0 else [0]) * bs
 
 
