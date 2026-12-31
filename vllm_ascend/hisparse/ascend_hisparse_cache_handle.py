@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Publish an Ascend C8 refill plan over a Core-owned HiSparse cache."""
 
+from functools import lru_cache
+from importlib import import_module
 from operator import attrgetter
 from weakref import proxy
 
@@ -20,16 +22,58 @@ get_host_block_table = attrgetter("host_block_table")
 get_hot_stride = attrgetter("hot_buffer_stride")
 
 
+@lru_cache(maxsize=2)
+def get_copy_sfa(dtype):
+    """Bind the production AOT runner once, before touching residency or capturing a graph."""
+    try:
+        from flashinfer.runtime import current_hardware, get_global_registry
+
+        soc = current_hardware().soc_model
+        if {"Ascend910C": torch.int8, "Ascend950": torch.float8_e4m3fn}.get(soc) != dtype:
+            return None
+        name = "hisparse_fused_scatter_copy_quant_sparse_flash_attention"
+        copy_sfa = getattr(import_module(f"flashinfer.operators.models.glm_v5.{name}.interface"), name)
+        runner = get_global_registry().get(f"ascendc/glm_v5/{name}/native/{soc}").runner
+        runner.resolve_aot_module()
+    except (ImportError, AttributeError, KeyError, OSError, RuntimeError):
+        # FlashInfer-Ascend is optional. Never retry a failed submission after committing a plan.
+        return None
+    return copy_sfa
+
+
+def _copy_workspace(runtime):
+    # The group is consumed on the compute stream before the next leader.
+    # The workspace manager additionally separates ubatches and lanes.
+    device, size = runtime.device, runtime.max_num_reqs
+
+    def allocate():
+        with torch.inference_mode(False):
+            ids = torch.empty((size, 1, 32768), dtype=torch.int32, device=device)
+            counts = torch.empty(size, dtype=torch.int32, device=device)
+            pages = torch.empty(size * 8192, dtype=torch.int32, device=device)  # 1M tokens at page size 128
+            return ids, torch.empty_like(ids), counts, torch.zeros_like(counts), pages
+
+    return current_workspace_manager().get_persistent_resource(("hisparse_copy_sfa", device, size), allocate)
+
+
 class AscendHiSparseCacheHandle:
-    def __init__(self, cache: HiSparseCacheHandle) -> None:
+    def __init__(self, cache: HiSparseCacheHandle, *, overlap=True, copy_sfa=None) -> None:
         self.cache = cache
         runtime = cache.runtime
         # Core sets draft_layer on the handle immediately before binding the
         # runtime. Expose it to the backend without owning the handle.
         runtime._ascend_c8_cache = proxy(cache)
+        group = runtime.index_group
+        self._overlap = overlap
         if runtime.is_group_leader:
-            runtime.index_group.use_c8_overlap = False
-        else:
+            group.use_c8_overlap = False
+            group.use_copy_sfa = False
+            group._copy_sfa = copy_sfa
+            if copy_sfa is not None:
+                group._copy_buffers = _copy_workspace(runtime)
+        elif copy_sfa is None:
+            group._copy_sfa = None
+        if overlap and not runtime.is_group_leader:
             rows, topk = runtime.index_group.shared_topk.physical_topk_indices.shape
             device = runtime.device
 
@@ -48,7 +92,8 @@ class AscendHiSparseCacheHandle:
     def disable_group(cache: HiSparseCacheHandle) -> None:
         """Disable C8 overlap for the entire group before workspace preparation and binding."""
         group = cache.runtime.index_group
-        group.use_c8_overlap = False
+        group.use_c8_overlap = group.use_copy_sfa = False
+        group._copy_sfa = None
         for member in (group.leader, *group.followers):
             member._ascend_c8_cache = None
 
@@ -81,8 +126,126 @@ class AscendHiSparseCacheHandle:
             # vLLM main moved them under the forward view.
             prefetch = cache.prefetch_decode_group if vllm_version_is("0.36.0") else cache.forward.prefetch_decode_group
             active = prefetch or not group.followers
-        group.use_c8_overlap = active
-        return active
+        group.use_copy_sfa = (
+            active
+            and not attn_metadata.num_prefills
+            and getattr(group, "_copy_sfa", None) is not None
+            and self._can_copy(attn_metadata)
+        )
+        group.use_c8_overlap = active and self._overlap and not group.use_copy_sfa
+        return group.use_c8_overlap
+
+    @property
+    def use_copy_sfa(self) -> bool:
+        return getattr(self.cache.runtime.index_group, "use_copy_sfa", False)
+
+    def _can_copy(self, metadata) -> bool:
+        cache = self.cache
+        runtime = cache.runtime
+        group = runtime.index_group
+        forward = getattr(cache, "forward", None)
+        if forward is not None and (forward.request_offset or forward.token_offset):
+            return False
+        b, t = metadata.num_reqs, metadata.num_decode_tokens
+        block = metadata.block_size
+        source = get_host_block_table(cache)
+        states = runtime.request_state_indices
+        return (
+            0 < b <= runtime.max_num_reqs
+            and b <= t <= 16 * b
+            and t <= runtime.max_swap_rows
+            and 0 < block <= 4096
+            and block.bit_count() == 1
+            and cache.view is not None
+            and cache.view.block_size == runtime.hot.block_size == block
+            and runtime.row_width == 656
+            and runtime.host_cache.shape[0] % block == 0
+            and 2048 <= runtime.max_union_rows <= runtime.hot_buffer_stride <= 32768
+            and runtime.cache_ops.urma_group is None
+            and not getattr(group, "_ascend_gather_plan", False)
+            and metadata.query_start_loc is not None
+            and metadata.query_start_loc.numel() == b + 1
+            and metadata.seq_lens is not None
+            and metadata.seq_lens.numel() >= b
+            and cache.slot_mapping is not None
+            and cache.slot_mapping.numel() >= t
+            and states is not None
+            and states.numel() >= b
+            and source is not None
+            and source.shape[0] >= b
+            and cache.block_table is not None
+            and cache.block_table.shape[0] == group.device_global_indices.size(0)
+            and b * cache.block_table.size(1) <= group._copy_buffers[-1].numel()
+            and runtime.hot_block_table.size(0) >= b
+        )
+
+    def copy_attention(self, logical, query, rope, metadata, scale):
+        """Commit once on the leader. Each layer refills its own KV from the same logical plan."""
+        cache = self.cache
+        runtime = cache.runtime
+        group = runtime.index_group
+        ops = runtime.cache_ops
+        shared = group.shared_topk
+        b, t, block = metadata.num_reqs, query.size(0), metadata.block_size
+        starts, lengths = metadata.query_start_loc, metadata.seq_lens[:b]
+        leader = group.leader._ascend_c8_cache
+        resident = leader.block_table
+        source = get_host_block_table(leader)[:b]
+        hot = group.leader.hot_block_table[:b]
+        src, dst, counts, first_fill, pages = group._copy_buffers
+        table = pages[: b * resident.size(1)].view(b, -1)
+        plan = (
+            shared.device_topk_rows[:t].unsqueeze(1),
+            shared.physical_topk_indices[:t].unsqueeze(1),
+            shared.valid_topk_counts[:t],
+            src[:b],
+            dst[:b],
+            counts[:b],
+        )
+        if runtime.is_group_leader:
+            ws = ops.workspace
+            fast = ws.fast_residency_resolver
+            ws.native.hisparse_resolve_residency.copy_sfa(
+                logical,
+                metadata.req_id_per_token[:t],
+                runtime.request_state_indices[:b],
+                source,
+                resident,
+                hot,
+                starts,
+                lengths,
+                cache.slot_mapping[:t],
+                group.device_global_indices,
+                group.lru_slots,
+                group.swap_stats,
+                fast.cached_tokens if fast is not None else None,
+                ws.errors[:t],
+                ws.first_refs[: t * 2048].view(t, 2048),
+                shared.swap_host_physical_rows[:t],
+                shared.swap_device_physical_rows[:t],
+                shared.swap_counts[:t],
+                *plan,
+                table,
+                runtime.host_cache.size(0),
+                runtime.hot.cache.size(0) * block,
+                block,
+                runtime.max_union_rows,
+            )
+        return group._copy_sfa(
+            query,
+            runtime.hot.cache.view(torch.int8).unsqueeze(2),
+            ops.overlap_host_cache.view(torch.int8).view(-1, block, 1, 656),
+            source,
+            table,
+            hot,
+            starts[1:],
+            lengths,
+            first_fill[:b],
+            *plan,
+            scale_value=scale,
+            resident_block_null_value=0,
+            query_rope=rope,
+        )
 
     def enable_gather_plan(self) -> None:
         self.cache.runtime.index_group._ascend_gather_plan = True

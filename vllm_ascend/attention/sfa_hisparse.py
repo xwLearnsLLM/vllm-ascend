@@ -36,6 +36,7 @@ from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.hisparse import cache_ops
 from vllm_ascend.hisparse.ascend_hisparse_cache_handle import (
     AscendHiSparseCacheHandle,
+    get_copy_sfa,
     get_host_block_table,
     get_residency_resolver,
 )
@@ -300,21 +301,38 @@ class AscendHiSparseImpl(AscendSFAImpl):
         if self.topk % 128:
             raise ValueError("Ascend HiSparse SFA requires top-k to be divisible by 128")
         self.ascend_hisparse_cache_handle = None
-        eligible = (
+        profile = get_current_hardware_profile()
+        common = (
             self.enable_sparse_sfa_c8
             and self.qk_rope_head_dim == 64
             and self.vllm_config.parallel_config.prefill_context_parallel_size == 1
+        )
+        overlap = (
+            common
             and self.topk <= 2048
             and self.num_heads <= 64
-            and get_current_hardware_profile().supports(HardwareCapability.HISPARSE_C8_OVERLAP)
+            and profile.supports(HardwareCapability.HISPARSE_C8_OVERLAP)
         )
-        if not eligible:
+        copy_sfa = None
+        if (
+            common
+            and profile.supports(HardwareCapability.HISPARSE_COPY_SFA)
+            and self.topk == 2048
+            and 1 <= self.num_heads <= 128
+            and self.num_heads.bit_count() == 1
+            and not is_urma_prefetch_enabled(self.vllm_config)
+            and not self.vllm_config.parallel_config.enable_dbo
+        ):
+            copy_sfa = get_copy_sfa(self.c8_cache_dtype)
+        if not overlap and copy_sfa is None:
             AscendHiSparseCacheHandle.disable_group(self.hisparse_cache)
         elif (
             self.index_group_index == 0
             or getattr(self.hisparse_cache.runtime.index_group.leader, "_ascend_c8_cache", None) is not None
         ):
-            self.ascend_hisparse_cache_handle = AscendHiSparseCacheHandle(self.hisparse_cache)
+            self.ascend_hisparse_cache_handle = AscendHiSparseCacheHandle(
+                self.hisparse_cache, overlap=overlap, copy_sfa=copy_sfa
+            )
         max_rows = max(
             self.vllm_config.scheduler_config.max_num_batched_tokens,
             self.vllm_config.compilation_config.max_cudagraph_capture_size or 0,
@@ -883,6 +901,13 @@ class AscendHiSparseImpl(AscendSFAImpl):
         num_decode = metadata.num_decode_tokens
         cache = self.hisparse_cache
         overlap = self.ascend_hisparse_cache_handle
+        if overlap is not None and overlap.use_copy_sfa:
+            result = overlap.copy_attention(
+                logical[:num_decode], ql_nope[:num_decode], q_pe[:num_decode], metadata, self.scale
+            )
+            if num_decode < ql_nope.shape[0]:
+                result = torch.cat((result, torch.zeros_like(ql_nope[num_decode:])), dim=0)
+            return result
         if overlap is not None and not overlap.is_active:
             overlap = None
         if overlap is None or metadata.num_prefills:
