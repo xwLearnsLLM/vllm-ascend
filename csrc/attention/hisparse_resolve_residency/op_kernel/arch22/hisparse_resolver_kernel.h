@@ -18,7 +18,8 @@
 struct HiSparseArch22Descriptor {
     uint64_t pointers[25];
     uint64_t geometry[28];
-    int ablate;  // Benchmark only. No state from these probes may be reused.
+    // One 32-byte header (state + 1, zero means no commit) and one bit per Hot slot.
+    uint64_t post;
 };
 
 namespace {
@@ -3789,6 +3790,15 @@ public:
             Sync<HardEvent::S_V>();
         }
 
+        const int64_t postStride = 8 + hot / 32;
+        if (d.post) {
+            for (int i = b; i < int(d.geometry[7]); i += blockDim) Scalar(d.post, i * postStride, 0);
+            if (groupActive) {
+                auto mask = reinterpret_cast<__gm__ int32_t *>(d.post) + request * postStride + 8;
+                ws.bitmapG.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t *>(mask));
+            }
+        }
+
         // STEP 1A: Parallel 512-tile translation across all k cores.
         const bool canWaveCold = (blockDim * 8 <= hot) && (blockDim * 8 <= orderWords);
         GlobalTensor<int32_t> wsWaveColdG;
@@ -3935,8 +3945,7 @@ public:
         SyncAll<true>();
 
         // STEP 3: Leader merges tag hits & extracts misses; workers (1..p3W) partition LRU in parallel.
-        const int mode = d.ablate;
-        const int32_t totalLruChunks = (mode == 7 && hot >= 4096) ? 8 : hot / 512;
+        const int32_t totalLruChunks = hot / 512;
         const int32_t p3W = (k >= 2) ? ((k - 1 < 7) ? (k - 1) : 7) : 0;
         bool lruInUb = false;
         int32_t lruSubHits = 0, lruSubEvict = 0;
@@ -3985,7 +3994,7 @@ public:
             sumEvict += eW;
             sumErr += rW;
         }
-        const bool lruCorrupt = sumErr || sumEvict < misses || (mode != 7 && (sumHits != totalHits || sumEvict != hot - totalHits));
+        const bool lruCorrupt = (sumErr != 0 || sumHits != totalHits || sumEvict != hot - totalHits);
         const bool unionOverflow = (int64_t(totalHits) + int64_t(misses) > int64_t(d.geometry[21]) ||
                                     totalHits + misses > hot);
         if (lruCorrupt || unionOverflow) {
@@ -3999,7 +4008,8 @@ public:
         if (cooperativeCopy && sub == 0) Scalar(d.pointers[22], request, misses);
         const int32_t remaining = hot - totalHits - misses;
         const int32_t groupRows = end - first;
-        if (!(mode & 2) && sub >= 1 && sub <= p3W) {
+        if (d.post && sub == 0) Scalar(d.post, request * postStride, state + 1);
+        if (!d.post && sub >= 1 && sub <= p3W) {
             CoopWriteLruSlice(ws, sub - 1, p3W, totalLruChunks, remaining,
                               lruInUb, lruSubHits, lruSubEvict, p3EvCnt, p3HtCnt);
         }
@@ -4055,7 +4065,7 @@ public:
         if (doesSwapLists) {
             CoopEmitSwapListsVec(ws, doesEmit, p3EvCnt, p3W, totalLruChunks);
         }
-        if (doesUpdateTags && !(mode & 1)) {
+        if (!d.post && doesUpdateTags) {
             CoopUpdateGlobalTags(ws, globalTags, tagRowBase, sub, doesEmit, doesSwapLists,
                                  p3EvCnt, p3W, totalLruChunks);
         }

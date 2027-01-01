@@ -2992,8 +2992,12 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
             "Tensor(f!) work, Tensor(g!) swap_host, Tensor(h!) swap_device, Tensor(i!) swaps, "
             "Tensor(j!) topk_src_ids, Tensor(k!) topk_dst_slots, Tensor(l!) topk_miss_counts, "
             "Tensor(m!) copy_src_ids, Tensor(n!) copy_dst_slots, Tensor(o!) copy_counts, Tensor(p!) batch_resident, "
-            "int host_rows, int hot_rows, int block_size, int union_rows, int resident_null=0) -> ()");
+            "int host_rows, int hot_rows, int block_size, int union_rows, int resident_null=0, "
+            "Tensor(q!)? post_mask=None) -> ()");
     ops.impl("hisparse_resolve_residency.copy_sfa", torch::kPrivateUse1, &vllm_ascend::hisparse::resolve_copy_sfa);
+    ops.def("hisparse_post_resolve(Tensor mask, Tensor src, Tensor dst, Tensor counts, Tensor source, "
+            "Tensor(a!) tags, Tensor(b!) lru) -> ()");
+    ops.impl("hisparse_post_resolve", torch::kPrivateUse1, &vllm_ascend::hisparse::post_resolve);
     const std::string resolver_schema =
             "(Tensor logical, Tensor hot_table, Tensor? requests, Tensor? states, Tensor? source, "
             "Tensor? resident, Tensor? valid_rows, Tensor(a!) dgi, Tensor(a!) lru, Tensor(a!) output, "

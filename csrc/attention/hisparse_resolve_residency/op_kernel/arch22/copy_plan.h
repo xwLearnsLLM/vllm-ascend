@@ -49,6 +49,11 @@ __aicore__ inline void PublishCopyPlan(const HiSparseArch22Descriptor &d, Ascend
         }
     }
     for (int b = GetBlockIdx(); b < int(d.geometry[7]); b += GetBlockNum()) {
+        // The fallback path committed the state inline. Invalidate any previous graph replay.
+        if (d.post) {
+            scalar.SetValue(0, 0);
+            Store(d.post, int64_t(b) * (8 + d.geometry[2] / 32), scalar, 1);
+        }
         int first = Read<int32_t>(d.pointers[24], b);
         int end = Read<int32_t>(d.pointers[24], b + 1);
         int state = Read<int32_t>(d.pointers[2], b);

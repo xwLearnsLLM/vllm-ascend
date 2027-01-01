@@ -183,6 +183,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
         "causal_conv1d_update_packed_qkv_beta"
         "attn_res_fwd_with_expert_add"
         "chunk_fwd_o_vllm"
+        "hisparse_post_resolve"
         "hisparse_resolve_residency"
         "fused_sparse_attention_overlap"
         "fused_lightning_indexer_manage"

@@ -61,7 +61,8 @@ extern "C" __global__ __aicore__ void hisparse_resolve_residency(
     descriptor.pointers[12] = reinterpret_cast<uintptr_t>(swap_host);
     descriptor.pointers[13] = reinterpret_cast<uintptr_t>(swap_device);
     descriptor.pointers[14] = reinterpret_cast<uintptr_t>(swap_counts);
-    descriptor.pointers[15] = reinterpret_cast<uintptr_t>(miss_mask);
+    descriptor.pointers[15] = tilingData.copySfa ? 0 : reinterpret_cast<uintptr_t>(miss_mask);
+    descriptor.post = tilingData.copySfa ? reinterpret_cast<uintptr_t>(miss_mask) : 0;
     descriptor.pointers[16] = reinterpret_cast<uintptr_t>(stats);
     descriptor.pointers[17] = reinterpret_cast<uintptr_t>(errors);
     descriptor.pointers[18] = reinterpret_cast<uintptr_t>(valid_rows);
@@ -101,10 +102,6 @@ extern "C" __global__ __aicore__ void hisparse_resolve_residency(
     descriptor.geometry[25] = tilingData.coopEnabled;
     descriptor.geometry[26] = tilingData.coopGroupStrideBytes;
     descriptor.geometry[27] = tilingData.usedCoreNum;
-    if (tilingData.copySfa && seq_lens != nullptr && tilingData.rows == 60) {
-        const int sentinel = Read<int32_t>(reinterpret_cast<uintptr_t>(seq_lens));
-        descriptor.ablate = (sentinel <= -2000 && sentinel >= -2007) ? -2000 - sentinel : 0;
-    }
     AscendC::TPipe pipe;
     Resolver resolver(descriptor, pipe);
     if (TILING_KEY_IS(1)) {

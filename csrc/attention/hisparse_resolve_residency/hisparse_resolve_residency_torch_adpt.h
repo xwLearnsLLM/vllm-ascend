@@ -238,7 +238,7 @@ inline void resolve_impl(
         hot_block_size == 128 && source_block_size == 128 && resident_block_size == 128 &&
         resolver_coop_topk(topk) && resolver_coop_hot(dgi.size(1)) &&
         source.has_value() && resident.has_value() &&
-        attention.has_value() && swap_host.has_value() && !miss_mask.has_value() &&
+        attention.has_value() && swap_host.has_value() && (!miss_mask || copy_src.defined()) &&
         resident_null_block >= 0 && resident_null_block < 16777216;
     if ((arch22 && (stats_t.defined() || may_alloc_coop_workspace)) || num_requests > 0) {
         // Submit queued side-stream waits before EXEC_NPU_CMD or arch22 stats reduction allocates graph temporaries.
@@ -305,7 +305,8 @@ inline void resolve_copy_sfa(
     const at::Tensor &work, const at::Tensor &swap_host, const at::Tensor &swap_device, const at::Tensor &swaps,
     const at::Tensor &src, const at::Tensor &dst, const at::Tensor &misses, const at::Tensor &copy_src,
     const at::Tensor &copy_dst, const at::Tensor &copies, const at::Tensor &batch_resident,
-    int64_t host_rows, int64_t hot_rows, int64_t block, int64_t union_rows, int64_t resident_null)
+    int64_t host_rows, int64_t hot_rows, int64_t block, int64_t union_rows, int64_t resident_null,
+    const std::optional<at::Tensor> &post_mask)
 {
     const auto device = logical.device();
     auto matrix = [device](const at::Tensor &x) {
@@ -341,11 +342,33 @@ inline void resolve_copy_sfa(
     for (const auto *x : {&copy_src, &copy_dst}) check(*x, {b, 1, 32768});
     check(copies, {b});
     check(batch_resident, {b, resident.size(1)});
+    if (post_mask) {
+        TORCH_CHECK(is_arch22_soc() && !cached_tokens && block == 128 && resolver_coop_hot(dgi.size(1)) &&
+                        resolver_has_marker("aclnnHisparsePostResolve"),
+                    "Deferred Copy-SFA requires an A3 resolver with PostResolve");
+        check(*post_mask, {b, 8 + dgi.size(1) / 32});
+    }
     resolve_impl<false>(logical, hot, requests, states, source, resident, starts.slice(0, b, b + 1),
         dgi, lru, dst.squeeze(1), src.squeeze(1), errors, work, misses, swap_host, swap_device, swaps,
-        std::nullopt, stats, host_rows, block, block, block, resident_null, block, union_rows, 0,
+        post_mask, stats, host_rows, block, block, block, resident_null, block, union_rows, 0,
         cached_tokens, starts, lengths, write_slots, cached_tokens ? b : 0, hot_rows,
         copy_src.squeeze(1), copy_dst.squeeze(1), copies, batch_resident);
+}
+
+inline void post_resolve(const at::Tensor &mask, const at::Tensor &src, const at::Tensor &dst,
+                         const at::Tensor &counts, const at::Tensor &source,
+                         const at::Tensor &tags, const at::Tensor &lru)
+{
+    TORCH_CHECK(tags.dim() == 2 && tags.size(0) > 0 && resolver_coop_hot(tags.size(1)) &&
+                    mask.dim() == 2 && mask.size(0) > 0 && mask.size(1) == 8 + tags.size(1) / 32 &&
+                    lru.sizes() == tags.sizes() && source.dim() == 2 && source.size(0) == mask.size(0),
+                "Invalid A3 post-resolve state");
+    for (const auto *t : {&mask, &src, &dst, &counts, &source, &tags, &lru}) {
+        TORCH_CHECK(t->device() == tags.device() && t->scalar_type() == (t == &lru ? at::kShort : at::kInt) &&
+                        (t == &source || t->is_contiguous()), "Invalid A3 post-resolve tensor");
+    }
+    const auto table = source.contiguous();
+    EXEC_NPU_CMD(aclnnHisparsePostResolve, mask, src, dst, counts, table, tags, lru);
 }
 
 }  // namespace vllm_ascend::hisparse
