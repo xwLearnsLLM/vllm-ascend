@@ -229,7 +229,7 @@ def replay(previous, current, repeats, stack, layers):
                 if mode == "plan":
                     assert mask[:, 0].count_nonzero().item() > 0
                     assert torch.equal(s.dgi.cpu(), initial[0][1].cpu())
-                    assert torch.equal(s.lru.cpu(), expected_state[1])
+                    assert torch.equal(s.lru.cpu(), initial[1][1].cpu())
                 else:
                     for x, y in zip(state, expected_state):
                         torch.testing.assert_close(x, y, rtol=0, atol=0)

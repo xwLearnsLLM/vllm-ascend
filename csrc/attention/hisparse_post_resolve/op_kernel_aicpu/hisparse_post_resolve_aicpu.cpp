@@ -21,23 +21,43 @@ struct Plan {
     int16_t *lru;
     int64_t pool, pages, hot;
 
-    bool Commit(int64_t b) const
+    // Same stable order as the AIV resolver: remaining non-hits, victims, hits.
+    // The mask includes every matching slot even if two tags refer to the same Host row.
+    bool Commit(int64_t b, int16_t *scratch) const
     {
         const int32_t *header = mask + b * (8 + hot / 32);
         if (!header[0]) return true;
         const int64_t state = int64_t(header[0]) - 1;
         const int n = counts[b];
         if (state < 0 || state >= pool || n < 0 || n > hot) return false;
+
+        const auto *bits = reinterpret_cast<const uint32_t *>(header + 8);
+        auto *order = lru + state * hot;
         auto *row = tags + state * hot;
         const auto *slots = dst + b * kWidth;
         const auto *ids = src + b * kWidth;
         const auto *table = source + b * pages;
+        int free = 0, hit = 0;
+        for (int i = 0; i < hot; ++i) {
+            const unsigned slot = static_cast<unsigned>(order[i]);
+            if (slot >= hot) return false;
+            if ((bits[slot >> 5] >> (slot & 31)) & 1U) {
+                scratch[hot - 1 - hit++] = static_cast<int16_t>(slot);
+            } else {
+                scratch[free++] = static_cast<int16_t>(slot);
+            }
+        }
+        if (free < n) return false;
         for (int i = 0; i < n; ++i) {
-            if (unsigned(slots[i]) >= hot || unsigned(ids[i]) / kPage >= pages) return false;
+            if (slots[i] != scratch[i] || ids[i] < 0 || ids[i] / kPage >= pages) return false;
             const int page = table[ids[i] / kPage];
             if (page <= 0 || page > INT32_MAX / kPage) return false;
-            row[slots[i]] = page * kPage + ids[i] % kPage;
         }
+        for (int i = 0; i < n; ++i)
+            row[slots[i]] = table[ids[i] / kPage] * kPage + ids[i] % kPage;
+        std::copy(scratch + n, scratch + free, order);
+        std::copy_n(scratch, n, order + free - n);
+        std::reverse_copy(scratch + free, scratch + hot, order + free);
         return true;
     }
 };
@@ -67,8 +87,9 @@ public:
                         static_cast<int16_t *>(t[6]->GetData()), pool, pages, hot};
         std::atomic<bool> ok{true};
         auto shard = [&](int64_t begin, int64_t end) {
+            std::vector<int16_t> scratch(hot);
             for (int64_t b = begin; b < end; ++b)
-                if (!plan.Commit(b)) ok.store(false, std::memory_order_relaxed);
+                if (!plan.Commit(b, scratch.data())) ok.store(false, std::memory_order_relaxed);
         };
         if (batch == 1) shard(0, 1);
         else if (CpuKernelUtils::ParallelFor(ctx, batch, 1, shard) != KERNEL_STATUS_OK) return KERNEL_STATUS_INNER_ERROR;
