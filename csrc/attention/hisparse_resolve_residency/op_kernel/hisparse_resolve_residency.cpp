@@ -108,11 +108,11 @@ extern "C" __global__ __aicore__ void hisparse_resolve_residency(
     } else if (TILING_KEY_IS(0)) {
         resolver.ProcessLegacyEntry();
     }
-    if (tilingData.copySfa) {
+    if (tilingData.copySfa && !resolver.cooperativeCopy) {
         AscendC::PipeBarrier<PIPE_ALL>();
         if (TILING_KEY_IS(1)) AscendC::SyncAll<true>();
         pipe.Reset();
-        PublishCopyPlan(descriptor, pipe, resolver.cooperativeCopy);
+        PublishCopyPlan(descriptor, pipe);
     }
 }
 

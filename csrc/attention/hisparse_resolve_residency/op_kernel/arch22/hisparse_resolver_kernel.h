@@ -1886,6 +1886,50 @@ public:
         error = err;
     }
 
+    // Step 4 owns whole query rows. Reuse the released ping-pong buffers for
+    // compacted pairs only after the four tiles have contributed their masks.
+    __aicore__ inline int32_t EmitCopyRow(
+        int32_t row, int32_t rank, LocalTensor<uint8_t> owners, LocalTensor<uint8_t> miss,
+        LocalTensor<uint8_t> other, const GatherMaskParams &params)
+    {
+        constexpr int32_t K = 2048;
+        auto src = keys[0], dst = keys[K];
+        auto pair = [&](uint64_t srcAddr, uint64_t dstAddr, int64_t off, uint32_t n) __aicore__ {
+            if (!n) return;
+            GlobalTensor<int32_t> s, t;
+            s.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(srcAddr));
+            t.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(dstAddr));
+            const DataCopyExtParams copy{1, uint32_t(n * sizeof(int32_t)), 0, 0, 0};
+            Sync<HardEvent::V_MTE3>();
+            DataCopyPad(s[off], src, copy);
+            DataCopyPad(t[off], dst, copy);
+            Sync<HardEvent::MTE3_V>();
+        };
+        int32_t pos = 0, prefix = 0;
+        for (int pass = rank >= 0 ? 0 : 1; pass < 3; ++pass) {
+            auto mask = (pass == 0 ? owners : (pass == 1 ? miss : other)).ReinterpretCast<uint32_t>();
+            uint64_t count = 0, nslots = 0;
+            GatherMask(src, extra, mask, true, uint32_t(K), params, count);
+            GatherMask(dst, extra[K], mask, true, uint32_t(K), params, nslots);
+            PipeBarrier<PIPE_V>();
+            if (pass == 0) {
+                // Filtering the ordered hash by Miss preserves first appearance.
+                // Each query thus owns a contiguous slice starting at rank.
+                pair(d.pointers[20], d.pointers[21], int64_t(request) * 32768 + rank, uint32_t(count));
+            } else {
+                pair(d.pointers[10], d.pointers[8], int64_t(row) * K + pos, uint32_t(count));
+                pos += int32_t(count);
+                if (pass == 1) prefix = pos;
+            }
+        }
+        if (pos < K) {
+            Duplicate(src, int32_t(-1), K);
+            Duplicate(dst, int32_t(-1), K);
+            pair(d.pointers[10], d.pointers[8], int64_t(row) * K + pos, K - pos);
+        }
+        return prefix;
+    }
+
     // Emit rows [rowStart..end) strided by rowStep using pre-resolved values[]
     // (where hits hold slot >= 0 and misses hold -(rank + 2)) and evictSlots16.
     // Zero scalar miss loop: 100% PIPE_V for both 0% and 100% miss rates.
@@ -1919,7 +1963,10 @@ public:
         auto vMask5 = keys[13 * eTile].ReinterpretCast<uint8_t>();
         auto vMissMask5 = keys[13 * eTile + 16].ReinterpretCast<uint8_t>();
         auto vCapMask5 = keys[13 * eTile + 32].ReinterpretCast<uint8_t>();
-        auto owner = keys[13 * eTile + 48].ReinterpretCast<uint8_t>();
+        // Three 2048-bit masks fit in the unused end of keys (>=8192 words).
+        auto owners = keys[13 * eTile + 64].ReinterpretCast<uint8_t>();
+        auto miss = keys[13 * eTile + 128].ReinterpretCast<uint8_t>();
+        auto other = keys[13 * eTile + 192].ReinterpretCast<uint8_t>();
         GlobalTensor<int32_t> logicalG;
         if (cooperativeCopy) logicalG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[0]));
 
@@ -1958,7 +2005,13 @@ public:
             bool outBusy[2] = {false, false};
             int32_t compactCount = 0;
 
-            if (cooperativeCopy && groupMisses) {
+            int32_t rank = -1;
+            if (cooperativeCopy) {
+                // extra has at least 4224 words. IDs and slots occupy 2048 each.
+                if (!groupMisses) Duplicate(miss.ReinterpretCast<uint16_t>(), uint16_t(0), 128);
+                if (allResidentFast) Duplicate(extra[2048], int32_t(-1), 2048);
+                PipeBarrier<PIPE_V>();
+                Sync<HardEvent::V_MTE2>();
                 DataCopyPad(extra, logicalG[int64_t(row) * d.geometry[4]],
                             DataCopyExtParams{1, 2048 * sizeof(int32_t), 0, 0, 0},
                             DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
@@ -1979,7 +2032,10 @@ public:
                 const int32_t base = ti * eTile;
 
                 if (ti + 1 < tilesPerRow) {
-                    if (ti >= 1) WaitFlag<HardEvent::MTE3_MTE2>(kOutEv[nxt]);
+                    if (ti >= 1) {
+                        if (cooperativeCopy) WaitFlag<HardEvent::V_MTE2>(kOutEv[nxt]);
+                        else WaitFlag<HardEvent::MTE3_MTE2>(kOutEv[nxt]);
+                    }
                     const int32_t nb = (ti + 1) * eTile;
                     const int32_t nn = topk - nb < eTile ? topk - nb : eTile;
                     if (nn < eTile) {
@@ -2009,8 +2065,7 @@ public:
                     CompareScalar(vMask5, scratch5.ReinterpretCast<float>(), 0.0f, CMPMODE::GE, eTile);
                     Max(coldPos5, curStage, zeros5, eTile);
                     PipeBarrier<PIPE_V>();
-                    int32_t rank = 0;
-                    uint64_t numOwners = 0;
+                    auto owner = owners[base / 8];
                     if (cooperativeCopy) {
                         CompareScalar(owner, scratch5.ReinterpretCast<float>(), float(kRepeat), CMPMODE::LT, eTile);
                         ShiftLeft(coldPos5.ReinterpretCast<uint32_t>(), coldPos5.ReinterpretCast<uint32_t>(),
@@ -2036,18 +2091,21 @@ public:
                         Sub(coldHost5, minusTwo5, coldPos5, eTile);
                         PipeBarrier<PIPE_V>();
                         if (cooperativeCopy) {
-                            auto mask = owner.ReinterpretCast<uint16_t>();
-                            And(mask, mask, vMask5.ReinterpretCast<uint16_t>(), eTile / 16);
+                            auto mask = miss[base / 8].ReinterpretCast<uint16_t>();
+                            And(mask, vMask5.ReinterpretCast<uint16_t>(), vMissMask5.ReinterpretCast<uint16_t>(), eTile / 16);
                             PipeBarrier<PIPE_V>();
-                            And(mask, mask, vMissMask5.ReinterpretCast<uint16_t>(), eTile / 16);
+                            And(owner.ReinterpretCast<uint16_t>(), owner.ReinterpretCast<uint16_t>(), mask, eTile / 16);
                             PipeBarrier<PIPE_V>();
-                            // The ordered hash is built in row/column order. Its
-                            // unique misses in this tile occupy consecutive ranks.
-                            GatherMask(resBufs[0], coldHost5, owner.ReinterpretCast<uint32_t>(),
-                                       true, uint32_t(eTile), params, numOwners);
-                            Sync<HardEvent::V_S>();
-                            if (numOwners) rank = resBufs[0].GetValue(0);
-                            Sync<HardEvent::S_V>();
+                            if (rank < 0) {
+                                uint64_t numOwners = 0;
+                                GatherMask(resBufs[0], coldHost5, owner.ReinterpretCast<uint32_t>(),
+                                           true, uint32_t(eTile), params, numOwners);
+                                if (numOwners) {
+                                    Sync<HardEvent::V_S>();
+                                    rank = resBufs[0].GetValue(0);
+                                    Sync<HardEvent::S_V>();
+                                }
+                            }
                         }
                         Max(coldHost5, coldHost5, zeros5, eTile);
                         PipeBarrier<PIPE_V>();
@@ -2068,18 +2126,11 @@ public:
                     }
                     Max(coldPos5, coldPos5, zeros5, eTile);
                     PipeBarrier<PIPE_V>();
-                    if (d.pointers[20]) {
-                        if (numOwners) {
-                            auto mask = owner.ReinterpretCast<uint32_t>();
-                            uint64_t count = 0;
-                            GatherMask(resBufs[0], extra[base], mask, true, uint32_t(eTile), params, count);
-                            GatherMask(resBufs[1], coldPos5, mask, true, uint32_t(eTile), params, count);
-                            Sync<HardEvent::V_S>();
-                            const int64_t offset = int64_t(request) * 32768 + rank;
-                            Store(d.pointers[20], offset, resBufs[0], numOwners);
-                            Store(d.pointers[21], offset, resBufs[1], numOwners);
-                            Sync<HardEvent::S_V>();
-                        }
+                    if (cooperativeCopy) {
+                        Select(extra[2048 + base].ReinterpretCast<float>(), vMask5, coldPos5.ReinterpretCast<float>(),
+                               minusOne5.ReinterpretCast<float>(), SELMODE::VSEL_TENSOR_TENSOR_MODE, eTile);
+                        PipeBarrier<PIPE_V>();
+                    } else if (d.pointers[20]) {
                         // Leave Resident rows nonnegative and -1 invalid. Encode
                         // each Hot reference before translating its page.
                         if (groupMisses > 0) {
@@ -2110,9 +2161,30 @@ public:
                         Add(scratch5, scratch5, coldPos5, eTile);
                         PipeBarrier<PIPE_V>();
                     }
-                    Select(curDev.ReinterpretCast<float>(), vMask5, scratch5.ReinterpretCast<float>(),
-                           curDev.ReinterpretCast<float>(), SELMODE::VSEL_TENSOR_TENSOR_MODE, eTile);
+                    if (!cooperativeCopy) {
+                        Select(curDev.ReinterpretCast<float>(), vMask5, scratch5.ReinterpretCast<float>(),
+                               curDev.ReinterpretCast<float>(), SELMODE::VSEL_TENSOR_TENSOR_MODE, eTile);
+                        PipeBarrier<PIPE_V>();
+                    }
+                }
+
+                if (cooperativeCopy) {
+                    // A valid selection has either a Resident row or a Hot slot.
+                    auto hit = other[base / 8];
+                    Max(coldHost5, curDev, extra[2048 + base], eTile);
                     PipeBarrier<PIPE_V>();
+                    Cast(scratch5.ReinterpretCast<float>(), coldHost5, RoundMode::CAST_NONE, eTile);
+                    PipeBarrier<PIPE_V>();
+                    CompareScalar(hit, scratch5.ReinterpretCast<float>(), 0.0f, CMPMODE::GE, eTile);
+                    if (groupMisses) {
+                        Not(vMask5.ReinterpretCast<uint16_t>(), miss[base / 8].ReinterpretCast<uint16_t>(), eTile / 16);
+                        PipeBarrier<PIPE_V>();
+                        And(hit.ReinterpretCast<uint16_t>(), hit.ReinterpretCast<uint16_t>(),
+                            vMask5.ReinterpretCast<uint16_t>(), eTile / 16);
+                    }
+                    PipeBarrier<PIPE_V>();
+                    if (ti + 2 < tilesPerRow) SetFlag<HardEvent::V_MTE2>(kOutEv[cur]);
+                    continue;
                 }
 
                 if (outBusy[cur]) {
@@ -2150,6 +2222,9 @@ public:
             }
             if (outBusy[0]) WaitFlag<HardEvent::MTE3_V>(kOutEv[0]);
             if (outBusy[1]) WaitFlag<HardEvent::MTE3_V>(kOutEv[1]);
+            if (cooperativeCopy) {
+                compactCount = EmitCopyRow(row, rank, owners, miss, other, params);
+            }
             Sync<HardEvent::V_S>();
             // Write per-row counts, swap_counts, errors
             auto rowOut = io[0];
@@ -3685,7 +3760,28 @@ public:
 
         if (cooperativeCopy) {
             // The first collective orders these initial values before Step 4.
-            for (int32_t i = b; i < int32_t(d.geometry[7]); i += blockDim) Scalar(d.pointers[22], i, 0);
+            const int32_t width = int32_t(d.geometry[12]);
+            GlobalTensor<int32_t> pages;
+            pages.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[4]));
+            for (int32_t i = b; i < int32_t(d.geometry[7]); i += blockDim) {
+                Scalar(d.pointers[22], i, 0);
+                const int32_t begin = Read<int32_t>(d.pointers[24], i);
+                const int32_t stop = Read<int32_t>(d.pointers[24], i + 1);
+                const int32_t st = Read<int32_t>(d.pointers[2], i);
+                if (begin >= 0 && begin < stop && stop <= rows && uint32_t(st) < d.geometry[11]) {
+                    Sync<HardEvent::S_MTE2>();
+                    DataCopyPad(keys, pages[int64_t(st) * d.geometry[13]],
+                                DataCopyExtParams{1, uint32_t(width * sizeof(int32_t)), 0, 0, 0},
+                                DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+                    Sync<HardEvent::MTE2_S>();
+                } else {
+                    Sync<HardEvent::S_V>();
+                    Duplicate(keys, int32_t(d.geometry[15]), width);
+                    Sync<HardEvent::V_S>();
+                }
+                Store(d.pointers[23], int64_t(i) * width, keys, width);
+            }
+            Sync<HardEvent::S_V>();
         }
 
         // STEP 1A: Parallel 512-tile translation across all k cores.
@@ -5420,7 +5516,7 @@ public:
                                       device);
                         }
                     }
-                    io.SetValue(kTile + i, host);
+                    io.SetValue(kTile + i, cooperativeCopy && error ? -1 : host);
                     if (valid && !error && device < 0 && host >= 0) {
                         int32_t h = Lookup(host);
                         int32_t assigned = h >= 0 ? values.GetValue(h) : -1;
