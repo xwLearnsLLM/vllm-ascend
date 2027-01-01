@@ -607,9 +607,9 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     const bool hasAttention = attention != nullptr && attention->GetOriginShape().GetDimNum() != 0;
     // A3 Copy-SFA may publish a per-request hit bitmap instead of a per-TopK miss mask.
     const bool post = copy && hasTensor(missMask);
-    OP_CHECK_IF(post && (socVersion != platform_ascendc::SocVersion::ASCEND910_93 || !resolver_coop_hot(hot) ||
+    OP_CHECK_IF(post && (!arch22 || !resolver_coop_hot(hot) ||
                          !matchMatrix(missMask, source->GetOriginShape().GetDim(0), 8 + hot / 32)),
-                OP_LOGE(context->GetNodeName(), "Invalid deferred A3 residency mask."), return ge::GRAPH_FAILED);
+                OP_LOGE(context->GetNodeName(), "Invalid deferred A3 mask, arch22=%d hot=%ld rows=%ld cols=%ld rank=%lu.", arch22, hot, source->GetOriginShape().GetDim(0), 8 + hot / 32, missMask->GetOriginShape().GetDimNum()), return ge::GRAPH_FAILED);
     const bool hasMissMask = !copy && hasTensor(missMask);
     OP_CHECK_IF(emitPlan && hasMissMask,
                 OP_LOGE(context->GetNodeName(), "a refill plan cannot be combined with a miss mask."),
