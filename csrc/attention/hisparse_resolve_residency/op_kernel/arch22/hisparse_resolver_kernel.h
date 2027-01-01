@@ -2280,6 +2280,44 @@ public:
         }
     }
 
+    // PostResolve owns the complete permutation. Stop after collecting the requested
+    // number of oldest unprotected slots, including for repeated tags and cold starts.
+    __aicore__ __attribute__((noinline)) void LoadVictimPrefix(
+        LocalTensor<int16_t> &dst, GlobalTensor<int16_t> &masks)
+    {
+        if (misses == 0) return;
+        constexpr int tile = 1024;
+        GlobalTensor<int16_t> lru;
+        lru.SetGlobalBuffer(reinterpret_cast<__gm__ int16_t *>(d.pointers[7]) + int64_t(state) * hot);
+        auto bits = keys.ReinterpretCast<int16_t>();
+        auto input = keys[1024].ReinterpretCast<int16_t>();
+        auto selected = keys[1536].ReinterpretCast<uint16_t>();
+        auto *out = reinterpret_cast<__ubuf__ int16_t *>(dst.GetPhyAddr());
+        auto *slots = reinterpret_cast<const __ubuf__ int16_t *>(selected.GetPhyAddr());
+        GatherMaskParams params;
+        params.repeatTimes = 1;
+        params.src0BlockStride = 1;
+        params.src0RepeatStride = 8;
+        params.src1RepeatStride = 8;
+        Sync<HardEvent::S_MTE2>();
+        DataCopy(bits, masks, hot / 16);
+        int n = 0;
+        for (int pos = 0; pos < hot && n < misses; pos += tile) {
+            const int width = hot - pos < tile ? hot - pos : tile;
+            DataCopy(input, lru[pos], width);
+            Sync<HardEvent::MTE2_V>();
+            uint64_t count = 0;
+            GatherMask(selected, input.ReinterpretCast<uint16_t>(), bits[pos / 16].ReinterpretCast<uint16_t>(),
+                       true, uint32_t(width), params, count);
+            Sync<HardEvent::V_S>();
+            const int take = int(count) < misses - n ? int(count) : misses - n;
+            CopyInt16Fast(out + n, slots, take);
+            n += take;
+            Sync<HardEvent::S_MTE2>();
+        }
+        Sync<HardEvent::S_V>();
+    }
+
     __aicore__ __attribute__((noinline)) void CoopLoadEvictSlices(
         LocalTensor<int16_t> &evDst,
         GlobalTensor<int16_t> &wsP3EvictG,
@@ -3270,15 +3308,21 @@ public:
                 WaitFlag<HardEvent::MTE2_V>(kPingEv[cur]);
                 auto curLru = lruBufs[cur];
                 uint64_t hitCnt = 0, missCnt = 0;
+                // Keep the full bounds and protected-slot checks. For deferred commits, store
+                // only the 512-bit non-hit mask in LRU order until the leader knows the demand.
+                auto victims = d.post ? keys[ci * 16].ReinterpretCast<uint8_t>() : missMask;
                 PartitionLru512Vec(
                     curLru, hitBitmap16, bitLut16, slot32, tmp32, byteOff, slotF,
-                    w16, b16, hitOut16, missOut16, minV, maxV, hitMask, missMask,
+                    w16, b16, hitOut16, missOut16, minV, maxV, hitMask, victims,
                     gParams16, hitCnt, missCnt);
                 if (ci + 2 < myLruChunks) SetFlag<HardEvent::V_MTE2>(kPingEv[cur]);
 
                 const int32_t hc = int32_t(hitCnt);
                 const int32_t mc = int32_t(missCnt);
-                if (fitsFullUb) {
+                if (d.post) {
+                    mSub += mc;
+                    hSub += hc;
+                } else if (fitsFullUb) {
                     Sync<HardEvent::V_S>();
                     if (mc > 0) {
                         CopyInt16Fast(evStagePtr + mSub,
@@ -3329,7 +3373,11 @@ public:
             }
 
             Sync<HardEvent::S_MTE3>();
-            if (fitsFullUb) {
+            if (d.post) {
+                Sync<HardEvent::V_MTE3>();
+                DataCopyPad(ws.p3EvictG[cStart * 32], evStage16,
+                            DataCopyExtParams{1, uint32_t(myLruChunks * 64), 0, 0, 0});
+            } else if (fitsFullUb) {
                 // Write ONLY evStage16 to ws.p3EvictG[wsSliceBase]; htStage16 stays hot in UB!
                 if (mSub > 0) {
                     DataCopyPad(ws.p3EvictG[wsSliceBase], evStage16,
@@ -4059,7 +4107,8 @@ public:
                 Sync<HardEvent::MTE2_S>();
             }
             auto evictSlots16 = order.ReinterpretCast<int16_t>();
-            CoopLoadEvictSlices(evictSlots16, ws.p3EvictG, p3EvCnt, p3W, totalLruChunks);
+            if (d.post) LoadVictimPrefix(evictSlots16, ws.p3EvictG);
+            else CoopLoadEvictSlices(evictSlots16, ws.p3EvictG, p3EvCnt, p3W, totalLruChunks);
             CoopEmitRows(myEmitStart, myEmitStep, first, end, references, misses, false, evictSlots16);
         }
         if (doesSwapLists) {
