@@ -78,6 +78,16 @@ class AscendHiSparseCacheHandle:
             group._copy_sfa = copy_sfa
             if copy_sfa is not None:
                 group._copy_buffers = _copy_workspace(runtime)
+                # Only A3 has an INT8 Copy-SFA runner. The same stream and storage are
+                # reused after the last follower has consumed the group's plan.
+                group._post_mask = None
+                slots = runtime.hot_buffer_stride
+                if runtime.kv_dtype == torch.int8 and slots < 32768 and slots % 512 == 0:
+                    size, device = runtime.max_num_reqs, runtime.device
+                    group._post_mask = current_workspace_manager().get_persistent_resource(
+                        ("hisparse_post_resolve", device, size, slots),
+                        lambda: torch.empty((size, 8 + slots // 32), device=device, dtype=torch.int32),
+                    )
         elif copy_sfa is None:
             group._copy_sfa = None
         if overlap and not runtime.is_group_leader:
@@ -209,7 +219,9 @@ class AscendHiSparseCacheHandle:
             dst[:b],
             counts[:b],
         )
+        deferred = group._post_mask is not None and bool(group.followers) and block == 128
         if runtime.is_group_leader:
+            mask = group._post_mask[:b] if deferred else None
             ws = ops.workspace
             fast = ws.fast_residency_resolver
             _copy_query_ends(starts, runtime.request_state_indices[:b], first_fill[:b], ends[:b])
@@ -238,8 +250,15 @@ class AscendHiSparseCacheHandle:
                 runtime.hot.cache.size(0) * block,
                 block,
                 runtime.max_union_rows,
+                **({"post_mask": mask} if deferred else {}),
             )
-        return group._copy_sfa(
+            if deferred:
+                group.copy_stream.wait_stream(torch.accelerator.current_stream())
+                with group.copy_stream:
+                    ws.native.hisparse_post_resolve(
+                        mask, *plan[3:], source, group.device_global_indices, group.lru_slots
+                    )
+        output = group._copy_sfa(
             query,
             runtime.hot.cache.view(torch.int8).unsqueeze(2),
             ops.overlap_host_cache.view(torch.int8).view(-1, block, 1, 656),
@@ -254,6 +273,9 @@ class AscendHiSparseCacheHandle:
             resident_block_null_value=0,
             query_rope=rope,
         )
+        if deferred and runtime is group.followers[-1]:
+            torch.accelerator.current_stream().wait_stream(group.copy_stream)
+        return output
 
     def enable_gather_plan(self) -> None:
         self.cache.runtime.index_group._ascend_gather_plan = True
