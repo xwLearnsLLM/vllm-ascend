@@ -1906,7 +1906,10 @@ def test_copy_sfa_group_contract(monkeypatch, overlap):
         swap_device_physical_rows=ids.clone(),
         swap_counts=counts.clone(),
     )
+    main, side, post = Mock(), MagicMock(), Mock()
+    monkeypatch.setattr(torch.accelerator, "current_stream", lambda: main)
     group = NS(
+        copy_stream=side,
         shared_topk=shared,
         followers=[],
         device_global_indices=torch.zeros((2, 2048), dtype=i32),
@@ -1915,7 +1918,7 @@ def test_copy_sfa_group_contract(monkeypatch, overlap):
     )
     submit, copy = Mock(), Mock()
     ws = NS(
-        native=NS(hisparse_resolve_residency=NS(copy_sfa=submit)),
+        native=NS(hisparse_resolve_residency=NS(copy_sfa=submit), hisparse_post_resolve=post),
         errors=torch.empty((4, 8), dtype=i32),
         first_refs=ids.clone().flatten(),
         fast_residency_resolver=None,
@@ -1932,6 +1935,7 @@ def test_copy_sfa_group_contract(monkeypatch, overlap):
             max_num_reqs=2,
             max_swap_rows=4,
             row_width=656,
+            kv_dtype=torch.float8_e4m3fn if overlap else torch.int8,
             host_cache=host,
             hot=NS(cache=pages, block_size=128),
             hot_buffer_stride=2048,
@@ -1971,6 +1975,21 @@ def test_copy_sfa_group_contract(monkeypatch, overlap):
     for handle in layers:
         assert handle.use_copy_sfa and not handle.is_active
         handle.copy_attention(*args)
+        if handle is not layers[-1]:
+            main.wait_stream.assert_not_called()
+    if overlap:
+        assert "post_mask" not in submit.call_args.kwargs
+        post.assert_not_called()
+        side.wait_stream.assert_not_called()
+        main.wait_stream.assert_not_called()
+    else:
+        side.wait_stream.assert_called_once_with(main)
+        main.wait_stream.assert_called_once_with(side)
+        post.assert_called_once()
+        assert post.call_args.args[0] is submit.call_args.kwargs["post_mask"]
+        assert post.call_args.args[0].shape == (2, 8 + 2048 // 32)
+        for x, y in zip(post.call_args.args[1:4], submit.call_args.args[21:24]):
+            assert x is y
     submit.assert_called_once()
     assert copy.call_count == 4
     assert len({call.args[1].data_ptr() for call in copy.call_args_list}) == 4
