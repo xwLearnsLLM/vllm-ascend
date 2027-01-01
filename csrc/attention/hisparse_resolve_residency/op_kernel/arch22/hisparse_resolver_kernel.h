@@ -1970,7 +1970,7 @@ public:
         GlobalTensor<int32_t> logicalG;
         if (cooperativeCopy) logicalG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[0]));
 
-        if (!allResidentFast) {
+        if (!allResidentFast && !cooperativeCopy) {
             PreloadHotBlocks(blkTile);
         }
         Duplicate(zeros5, int32_t(0), eTile);
@@ -2391,6 +2391,15 @@ public:
                     DataCopyExtParams{1, uint32_t(p1Cols * sizeof(int32_t)), 0, 0, 0},
                     DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
         Sync<HardEvent::MTE2_V>();
+        // Only the first non-empty tile range owns the batch-ordered row.
+        // Its page load is shared with translation (which reads the same UB).
+        if (cooperativeCopy && tStart == 0) {
+            GlobalTensor<int32_t> batchPages;
+            batchPages.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[23]));
+            Sync<HardEvent::MTE2_MTE3>();
+            DataCopyPad(batchPages[int64_t(request) * p1Cols], resPages,
+                        DataCopyExtParams{1, uint32_t(p1Cols * sizeof(int32_t)), 0, 0, 0});
+        }
 
         GatherMaskParams params;
         params.repeatTimes = 1;
@@ -2494,7 +2503,9 @@ public:
             Sync<HardEvent::V_MTE3>();
             const int64_t rowOff = int64_t(row) * topk + base;
             const uint32_t outBytes = uint32_t(n * sizeof(int32_t));
-            DataCopyPad(hostG[rowOff], curHost, DataCopyExtParams{1, outBytes, 0, 0, 0});
+            if (!cooperativeCopy) {
+                DataCopyPad(hostG[rowOff], curHost, DataCopyExtParams{1, outBytes, 0, 0, 0});
+            }
             DataCopyPad(devG[int64_t(row) * devStride + base], curDev, DataCopyExtParams{1, outBytes, 0, 0, 0});
             DataCopyPad(stageG[rowOff], curStage, DataCopyExtParams{1, outBytes, 0, 0, 0});
             SetFlag<HardEvent::MTE3_V>(kOutEv[cur]);
@@ -3761,25 +3772,18 @@ public:
         if (cooperativeCopy) {
             // The first collective orders these initial values before Step 4.
             const int32_t width = int32_t(d.geometry[12]);
-            GlobalTensor<int32_t> pages;
-            pages.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[4]));
             for (int32_t i = b; i < int32_t(d.geometry[7]); i += blockDim) {
                 Scalar(d.pointers[22], i, 0);
                 const int32_t begin = Read<int32_t>(d.pointers[24], i);
                 const int32_t stop = Read<int32_t>(d.pointers[24], i + 1);
                 const int32_t st = Read<int32_t>(d.pointers[2], i);
-                if (begin >= 0 && begin < stop && stop <= rows && uint32_t(st) < d.geometry[11]) {
-                    Sync<HardEvent::S_MTE2>();
-                    DataCopyPad(keys, pages[int64_t(st) * d.geometry[13]],
-                                DataCopyExtParams{1, uint32_t(width * sizeof(int32_t)), 0, 0, 0},
-                                DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
-                    Sync<HardEvent::MTE2_S>();
-                } else {
+                if (begin < 0 || begin >= stop || stop > rows ||
+                    uint32_t(st) >= d.geometry[11] || uint32_t(st) >= d.geometry[6]) {
                     Sync<HardEvent::S_V>();
                     Duplicate(keys, int32_t(d.geometry[15]), width);
                     Sync<HardEvent::V_S>();
+                    Store(d.pointers[23], int64_t(i) * width, keys, width);
                 }
-                Store(d.pointers[23], int64_t(i) * width, keys, width);
             }
             Sync<HardEvent::S_V>();
         }
@@ -3999,7 +4003,9 @@ public:
         }
 
         const bool hasSwap = (misses > 0);
-        const bool doesSwapLists = (sub == 0 && hasSwap);
+        // The logical plan is complete at row emission. The tag updater
+        // reloads keys itself when this core no longer produces physical swaps.
+        const bool doesSwapLists = (sub == 0 && hasSwap && !cooperativeCopy);
         const int32_t tagCore = (k >= 2 && misses >= 1536) ? 1 : 0;
         const bool doesUpdateTags = (sub == tagCore && hasSwap);
 
