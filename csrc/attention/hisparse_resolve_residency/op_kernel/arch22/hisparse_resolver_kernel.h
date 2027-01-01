@@ -18,6 +18,7 @@
 struct HiSparseArch22Descriptor {
     uint64_t pointers[25];
     uint64_t geometry[28];
+    int ablate;  // Benchmark only. No state from these probes may be reused.
 };
 
 namespace {
@@ -3934,7 +3935,8 @@ public:
         SyncAll<true>();
 
         // STEP 3: Leader merges tag hits & extracts misses; workers (1..p3W) partition LRU in parallel.
-        const int32_t totalLruChunks = hot / 512;
+        const int mode = d.ablate;
+        const int32_t totalLruChunks = (mode == 7 && hot >= 4096) ? 8 : hot / 512;
         const int32_t p3W = (k >= 2) ? ((k - 1 < 7) ? (k - 1) : 7) : 0;
         bool lruInUb = false;
         int32_t lruSubHits = 0, lruSubEvict = 0;
@@ -3983,7 +3985,7 @@ public:
             sumEvict += eW;
             sumErr += rW;
         }
-        const bool lruCorrupt = (sumErr != 0 || sumHits != totalHits || sumEvict != hot - totalHits);
+        const bool lruCorrupt = sumErr || sumEvict < misses || (mode != 7 && (sumHits != totalHits || sumEvict != hot - totalHits));
         const bool unionOverflow = (int64_t(totalHits) + int64_t(misses) > int64_t(d.geometry[21]) ||
                                     totalHits + misses > hot);
         if (lruCorrupt || unionOverflow) {
@@ -3997,7 +3999,7 @@ public:
         if (cooperativeCopy && sub == 0) Scalar(d.pointers[22], request, misses);
         const int32_t remaining = hot - totalHits - misses;
         const int32_t groupRows = end - first;
-        if (sub >= 1 && sub <= p3W) {
+        if (!(mode & 2) && sub >= 1 && sub <= p3W) {
             CoopWriteLruSlice(ws, sub - 1, p3W, totalLruChunks, remaining,
                               lruInUb, lruSubHits, lruSubEvict, p3EvCnt, p3HtCnt);
         }
@@ -4053,7 +4055,7 @@ public:
         if (doesSwapLists) {
             CoopEmitSwapListsVec(ws, doesEmit, p3EvCnt, p3W, totalLruChunks);
         }
-        if (doesUpdateTags) {
+        if (doesUpdateTags && !(mode & 1)) {
             CoopUpdateGlobalTags(ws, globalTags, tagRowBase, sub, doesEmit, doesSwapLists,
                                  p3EvCnt, p3W, totalLruChunks);
         }

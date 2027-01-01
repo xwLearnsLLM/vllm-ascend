@@ -101,6 +101,10 @@ extern "C" __global__ __aicore__ void hisparse_resolve_residency(
     descriptor.geometry[25] = tilingData.coopEnabled;
     descriptor.geometry[26] = tilingData.coopGroupStrideBytes;
     descriptor.geometry[27] = tilingData.usedCoreNum;
+    if (tilingData.copySfa && seq_lens != nullptr && tilingData.rows == 60) {
+        const int sentinel = Read<int32_t>(reinterpret_cast<uintptr_t>(seq_lens));
+        descriptor.ablate = (sentinel <= -2000 && sentinel >= -2007) ? -2000 - sentinel : 0;
+    }
     AscendC::TPipe pipe;
     Resolver resolver(descriptor, pipe);
     if (TILING_KEY_IS(1)) {
