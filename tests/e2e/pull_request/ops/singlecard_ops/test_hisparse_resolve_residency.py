@@ -2845,7 +2845,7 @@ def _copy_sfa_state(bs, q, length, misses, hot_size, fast, block=128):
     return case
 
 
-def _copy_sfa_resolve(s):
+def _copy_sfa_resolve(s, post_mask=None):
     _resolve_op().copy_sfa(
         s.logical,
         s.requests,
@@ -2876,7 +2876,49 @@ def _copy_sfa_resolve(s):
         s.hot_rows,
         s.block,
         s.union_rows,
+        post_mask=post_mask,
     )
+
+
+def _commit_copy_sfa(s, mask):
+    torch.ops._C_ascend.hisparse_post_resolve(mask, s.union_ids, s.union_slots, s.copy_counts, s.source, s.dgi, s.lru)
+
+
+@_arch22_only
+@pytest.mark.parametrize(("bs", "q", "capacity"), [(15, 4, 10240), (2, 6, 14336), (1, 1, 8192), (32, 1, 4096)])
+def test_copy_sfa_deferred_commit(resolver, bs, q, capacity):
+    """Compare committed state across hit-only replay, new misses, padding and row reuse."""
+    if DEVICE_TYPE != AscendDeviceType.A3:
+        pytest.skip("PostResolve is only available on A3")
+    s, old = (_copy_sfa_state(bs, q, 98304, 0, capacity, False) for _ in range(2))
+    mask = torch.full((bs, 8 + capacity // 32), -1, dtype=torch.int32, device="npu")
+    side = torch.npu.Stream()
+    stream = torch.npu.current_stream()
+    gen = torch.Generator().manual_seed(SEED)
+    for step in range(6):
+        if step != 1:
+            rows = torch.randint(0, 95000, size=(bs * q, 2048), generator=gen, dtype=torch.int32)
+            if step == 2:
+                rows.fill_(2048)
+            elif step == 3:
+                rows[:, :1280] = torch.arange(1280)
+            for case in (s, old):
+                case.logical.copy_(rows)
+                case.states[-1:].fill_(-1 if step == 4 else 0)
+                if step == 5:
+                    case.dgi[0].fill_(-1)
+                    case.lru[0].copy_(torch.randperm(capacity, generator=torch.Generator().manual_seed(SEED)).short())
+        _copy_sfa_resolve(old)
+        _copy_sfa_resolve(s, mask)
+        side.wait_stream(stream)
+        with torch.npu.stream(side):
+            _commit_copy_sfa(s, mask)
+        stream.wait_stream(side)
+        for name in ("dgi", "lru", "stats", "errors", "resolved", "physical", "counts", "sc", "copy_counts", "table"):
+            assert torch.equal(getattr(s, name).cpu(), getattr(old, name).cpu()), (step, name)
+        for i, n in enumerate(s.copy_counts.cpu().tolist()):
+            for name in ("union_ids", "union_slots"):
+                assert torch.equal(getattr(s, name)[i, 0, :n].cpu(), getattr(old, name)[i, 0, :n].cpu())
 
 
 def _check_copy_sfa_plan(s, initial, expected):

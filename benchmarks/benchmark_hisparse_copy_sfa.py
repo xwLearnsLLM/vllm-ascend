@@ -86,18 +86,17 @@ def save_step(worker, path: Path, bs: int, q: int, group_number: int = 9):
     torch.save(data, path)
 
 
-def replay(previous, current, repeats, stack):
+def replay(previous, current, repeats, stack, layers):
     """Restore the same state before each graph and alternate the timing order."""
     # Load the Ascend implementation before initializing the device.
     import vllm_ascend.vllm_ascend_C  # noqa: F401
 
     from tests.e2e.pull_request.ops.singlecard_ops.test_hisparse_resolve_residency import (
-        _call_unified,
+        _commit_copy_sfa,
         _copy_sfa_resolve,
         _copy_sfa_state,
     )
     from vllm_ascend.hisparse.ascend_hisparse_cache_handle import get_copy_sfa
-    from vllm_ascend.hisparse.cache_ops import HiSparseNPUOps
     from vllm_ascend.hisparse.host_pool import allocate_mapped_host
 
     b, q, heads = (current[key] for key in ("bs", "q", "heads"))
@@ -110,7 +109,7 @@ def replay(previous, current, repeats, stack):
     copy = get_copy_sfa(dtype)
     if copy is None:
         raise RuntimeError("Install FlashInfer-Ascend and its native Copy-SFA package")
-    block, k = 128, 2048
+    block = 128
     hot = previous["tags"].size(1)
     source = current["source"]
     length = source.size(1) * block
@@ -137,18 +136,15 @@ def replay(previous, current, repeats, stack):
     initial = [(s.dgi, previous["tags"].npu()), (s.lru, previous["lru"].npu())]
     if fast:
         initial.append((s.cached, previous["cached"].npu()))
-    plan = torch.empty((s.rows, k + 8), device="npu", dtype=torch.int32)
-    ordinary = s.resolved
-    all_hit = torch.full_like(plan, -1)
-    all_hit[:, k:] = 0
+    assert not fast
+    mask = torch.full((b, 8 + hot // 32), -1, device="npu", dtype=torch.int32)
+    s.source = s.source.contiguous()
     query = torch.zeros((s.rows, heads, 512), device="npu", dtype=torch.bfloat16)
     rope = torch.zeros((*query.shape[:2], 64), device="npu", dtype=query.dtype)
     zeros = torch.zeros_like(s.states)
-    ends = s.starts[-1:]
-    key_end = torch.full_like(ends, s.hot_rows)
-    hosts, hbm, views, ops = [], [], [], []
+    hosts, hbm, views = [], [], []
     native = torch.ops._C_ascend
-    for layer in range(4):
+    for layer in range(layers):
         host = allocate_mapped_host((s.host_rows, 656), dtype)
         reg = host._hisparse_registration
         stack.callback(reg.close)
@@ -161,96 +157,22 @@ def replay(previous, current, repeats, stack):
         cache.view(torch.uint8).copy_(payload.npu().expand(pages, block, 656))
         hbm.append(cache)
         views.append(native.hisparse_mapped_host_view(host, reg.address_of(host)))
-        ops.append(HiSparseNPUOps(reg))
     stream, side = torch.npu.Stream(), torch.npu.Stream()
-    ready = [torch.npu.Event() for _ in range(4)]
 
     def restore():
         for target, orig in initial:
             target.copy_(orig)
 
-    def baseline():
-        # A5 covers the leader's refill with attention. A3 gathers all four layers.
-        s.resolved = plan if fast else ordinary
-        if fast:
-            _call_unified(s, seq_lens=s.lengths, slot_mapping=s.writes, union_rows=s.union_rows, sync=False)
-        side.wait_stream(stream)
-        with torch.npu.stream(side):
-            if not fast:
-                native.hisparse_resolve_residency(
-                    s.logical,
-                    s.hot_table,
-                    s.requests,
-                    s.states,
-                    s.source,
-                    s.resident,
-                    ends,
-                    s.dgi,
-                    s.lru,
-                    s.physical,
-                    s.resolved,
-                    s.errors,
-                    s.attention,
-                    s.counts,
-                    s.sh,
-                    s.sd,
-                    s.sc,
-                    None,
-                    s.stats,
-                    s.host_rows,
-                    block,
-                    block,
-                    block,
-                    0,
-                    block,
-                    s.union_rows,
-                    s.attn_cap,
-                )
-            for i in range(int(fast), 4):
-                ops[i].hisparse_gather_compact(hosts[i], hbm[i], s.sh, s.sd, s.sc)
-                ready[i].record(side)
-        results = []
-        for i, cache in enumerate(hbm):
-            if i or not fast:
-                stream.wait_event(ready[i])
-            packed = torch.cat((query, rope), dim=-1)
-            kv = cache.view(-1, 1, 656)
-            indices = s.attention.unsqueeze(1)
-            if fast:
-                routes = plan if i == 0 else all_hit
-                out = native.npu_fused_sparse_attention_overlap.c8(
-                    packed, kv, indices, views[i].unsqueeze(1), routes.unsqueeze(1), ends, key_end, 0.125
-                )[0]
-            else:
-                out = native.npu_kv_quant_sparse_flash_attention_vllm(
-                    query=packed,
-                    key=kv,
-                    value=kv,
-                    sparse_indices=indices,
-                    scale_value=0.125,
-                    sparse_block_size=1,
-                    actual_seq_lengths_query=ends,
-                    actual_seq_lengths_kv=key_end,
-                    layout_query="TND",
-                    layout_kv="TND",
-                    sparse_mode=0,
-                    attention_mode=2,
-                    quant_scale_repo_mode=1,
-                    tile_size=128,
-                    key_quant_mode=2,
-                    value_quant_mode=2,
-                    rope_head_dim=64,
-                    return_softmax_lse=False,
-                )
-                if isinstance(out, tuple):
-                    out = out[0]
-            results.append(out)
-        return results
-
-    def fused():
-        s.resolved = ordinary
-        _copy_sfa_resolve(s)
-        return [
+    def run(mode):
+        if mode == "post":
+            _commit_copy_sfa(s, mask)
+            return []
+        _copy_sfa_resolve(s, mask if mode != "inline" else None)
+        if mode == "async":
+            side.wait_stream(stream)
+            with torch.npu.stream(side):
+                _commit_copy_sfa(s, mask)
+        results = [
             copy(
                 query,
                 cache.view(torch.int8).unsqueeze(2),
@@ -274,51 +196,58 @@ def replay(previous, current, repeats, stack):
             for cache, host in zip(hbm, views)
         ]
 
+        if mode == "async":
+            stream.wait_stream(side)
+        return results
+
+    modes = ["inline", "async"] if layers else ["inline", "plan", "post"]
     torch.npu.synchronize()
     with torch.npu.stream(stream):
-        graphs, measurements, outputs = {}, {}, {}
-        for fn in (baseline, fused):
+        graphs = {}
+        measurements = {key: [] for key in modes}
+        for mode in modes:
             for _ in range(3):
                 restore()
-                fn()
+                run(mode)
             torch.npu.synchronize()
             graph = torch.npu.NPUGraph()
             stack.callback(graph.reset)
             restore()
             with torch.npu.graph(graph, stream=stream):
-                result = fn()
+                result = run(mode)
             restore()
             graph.replay()
             torch.npu.synchronize()
-            outputs[fn] = ([value.cpu() for value in result], s.dgi.cpu(), s.lru.cpu(), s.sc.cpu())
-            graphs[fn] = graph
-            measurements[fn] = []
-        expected, actual = outputs[baseline], outputs[fused]
-        for x, y in zip(expected[0], actual[0]):
-            torch.testing.assert_close(x, y, rtol=0.01, atol=0.001)
-        for x, y in zip(expected[1:], actual[1:]):
-            torch.testing.assert_close(x, y, rtol=0, atol=0)
-        union = s.copy_counts.cpu()
-        torch.testing.assert_close(union, actual[-1].view(b, q).sum(1).int())
+            graphs[mode] = graph
+            outputs = [x.cpu() for x in (*result, s.resolved, s.physical, s.sc, s.counts, s.copy_counts)]
+            state = [s.dgi.cpu(), s.lru.cpu()]
+            if mode == "inline":
+                expected, expected_state = outputs, state
+            else:
+                for x, y in zip(outputs, expected):
+                    torch.testing.assert_close(x, y, rtol=0, atol=0)
+                if mode == "plan":
+                    assert mask[:, 0].count_nonzero().item() > 0
+                    assert torch.equal(s.dgi.cpu(), initial[0][1].cpu())
+                    assert torch.equal(s.lru.cpu(), initial[1][1].cpu())
+                else:
+                    for x, y in zip(state, expected_state):
+                        torch.testing.assert_close(x, y, rtol=0, atol=0)
         start, end = torch.npu.Event(enable_timing=True), torch.npu.Event(enable_timing=True)
         for i in range(10 + repeats):
-            for fn in (baseline, fused) if i % 2 == 0 else (fused, baseline):
+            for mode in modes if i % 2 == 0 else reversed(modes):
                 restore()
                 start.record(stream)
-                graphs[fn].replay()
+                graphs[mode].replay()
                 end.record(stream)
                 end.synchronize()
                 if i >= 10:
-                    measurements[fn].append(1000 * start.elapsed_time(end))
+                    measurements[mode].append(1000 * start.elapsed_time(end))
     return dict(
-        bs=b,
-        q=q,
-        heads=heads,
+        layers=layers,
         repeats=repeats,
-        misses=union.tolist(),
-        recorded=current["misses"].tolist(),
-        baseline_us=median(measurements[baseline]),
-        copy_sfa_us=median(measurements[fused]),
+        misses=s.copy_counts.cpu().tolist(),
+        us={key: median(times) for key, times in measurements.items()},
     )
 
 
@@ -327,6 +256,7 @@ if __name__ == "__main__":
     parser.add_argument("previous", type=Path)
     parser.add_argument("current", type=Path)
     parser.add_argument("--repeats", type=int, default=61)
+    parser.add_argument("--layers", type=int, default=0)
     args = parser.parse_args()
     with ExitStack() as resources:
         print(
@@ -336,6 +266,7 @@ if __name__ == "__main__":
                     torch.load(args.current, weights_only=True),
                     args.repeats,
                     resources,
+                    args.layers,
                 )
             )
         )
