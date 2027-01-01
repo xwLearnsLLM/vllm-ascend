@@ -112,7 +112,7 @@ extern "C" __global__ __aicore__ void hisparse_resolve_residency(
         AscendC::PipeBarrier<PIPE_ALL>();
         if (TILING_KEY_IS(1)) AscendC::SyncAll<true>();
         pipe.Reset();
-        PublishCopyPlan(descriptor, pipe);
+        PublishCopyPlan(descriptor, pipe, resolver.cooperativeCopy);
     }
 }
 

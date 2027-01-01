@@ -6,7 +6,7 @@
 namespace {
 // The cooperative phase has released its UB. Use one AIV per request to keep
 // duplicate slots local. Only the compact Miss prefix needs a first-owner test.
-__aicore__ inline void PublishCopyPlan(const HiSparseArch22Descriptor &d, AscendC::TPipe &pipe)
+__aicore__ inline void PublishCopyPlan(const HiSparseArch22Descriptor &d, AscendC::TPipe &pipe, bool unionReady)
 {
     constexpr int K = 2048;
     constexpr int C = 32768;
@@ -80,7 +80,7 @@ __aicore__ inline void PublishCopyPlan(const HiSparseArch22Descriptor &d, Ascend
         }
         int count = 0;
         Sync<HardEvent::S_V>();
-        Duplicate(seen, int32_t(0), C / 32);
+        if (!unionReady) Duplicate(seen, int32_t(0), C / 32);
         Duplicate(zeros, int32_t(-2), K);
         PipeBarrier<PIPE_V>();
         for (int r = first; r < end; ++r) {
@@ -123,6 +123,7 @@ __aicore__ inline void PublishCopyPlan(const HiSparseArch22Descriptor &d, Ascend
                 if (pass == 0) {
                     scalar.SetValue(0, int(n));
                     Store(d.pointers[11], r, scalar, 1);
+                    if (unionReady) continue;
                     int added = 0;
                     for (int j = 0; j < int(n); ++j) {
                         int v = slots.GetValue(j);
@@ -146,6 +147,7 @@ __aicore__ inline void PublishCopyPlan(const HiSparseArch22Descriptor &d, Ascend
                 Store(d.pointers[8], offset + pos, tmp, K - pos);
             }
         }
+        if (unionReady) continue;
         scalar.SetValue(0, count);
         Store(d.pointers[22], b, scalar, 1);
     }

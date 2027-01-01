@@ -1673,6 +1673,12 @@ public:
         blkPage = 0;
     }
 
+    // The cooperative hash fits in 15 bits. Tag repeated probes in the
+    // per-reference stage only. Keys, ordered indices and values remain raw.
+    static constexpr int32_t kRepeat = 1 << 15;
+    bool cooperativeCopy = false;
+
+    template<int32_t Repeat>
     __aicore__ inline int32_t LookupInsertOrderedReg(
         int32_t host, int32_t h,
         __ubuf__ int32_t * __restrict__ keysPtr,
@@ -1681,7 +1687,7 @@ public:
     {
         for (int32_t step = 0; step < hSize; ++step) {
             const int32_t cur = keysPtr[h];
-            if (cur == host) return h;
+            if (cur == host) return h | Repeat;
             if (cur < 0) {
                 keysPtr[h] = host;
                 orderedPtr[uReg++] = int16_t(h);
@@ -1695,6 +1701,7 @@ public:
     // 4x software-pipelined dense insert (outPtr ALREADY initialized with khsPtr[0..n) in PIPE_V!):
     // Hoists isPow2Hash outside the loop and inlines linear probe while issuing 4 independent
     // keysPtr[h0..h3] UB loads back-to-back to hide UB load-to-use latency.
+    template<int32_t Repeat>
     __aicore__ __attribute__((noinline)) void BatchInsertOrderedDenseInPlace(
         const __ubuf__ int32_t * __restrict__ khPtr,
         const __ubuf__ int32_t * __restrict__ khsPtr,
@@ -1711,7 +1718,7 @@ public:
             auto probePow2 = [&](int32_t x, int32_t h) __aicore__ -> int32_t {
                 for (int32_t step = 0; step < hSize; ++step) {
                     const int32_t cur = keysPtr[h];
-                    if (cur == x) return h;
+                    if (cur == x) return h | Repeat;
                     if (cur < 0) {
                         keysPtr[h] = x;
                         orderedPtr[u++] = int16_t(h);
@@ -1736,30 +1743,30 @@ public:
                 }
                 int32_t r0, r1, r2, r3;
                 if (k0 < 0) { keysPtr[h0] = x0; orderedPtr[u++] = int16_t(h0); r0 = h0; }
-                else if (k0 == x0) { r0 = h0; }
+                else if (k0 == x0) { r0 = h0; if (Repeat) outPtr[i] = h0 | Repeat; }
                 else { r0 = probePow2(x0, (h0 + 1) & mask); outPtr[i] = r0; }
 
-                if (h1 != r0) {
+                if (h1 != (r0 & ~Repeat)) {
                     if (k1 < 0) { keysPtr[h1] = x1; orderedPtr[u++] = int16_t(h1); r1 = h1; }
-                    else if (k1 == x1) { r1 = h1; }
+                    else if (k1 == x1) { r1 = h1; if (Repeat) outPtr[i + 1] = h1 | Repeat; }
                     else { r1 = probePow2(x1, (h1 + 1) & mask); outPtr[i + 1] = r1; }
                 } else {
                     r1 = probePow2(x1, h1);
                     if (r1 != h1) outPtr[i + 1] = r1;
                 }
 
-                if (h2 != r0 && h2 != r1) {
+                if (h2 != (r0 & ~Repeat) && h2 != (r1 & ~Repeat)) {
                     if (k2 < 0) { keysPtr[h2] = x2; orderedPtr[u++] = int16_t(h2); r2 = h2; }
-                    else if (k2 == x2) { r2 = h2; }
+                    else if (k2 == x2) { r2 = h2; if (Repeat) outPtr[i + 2] = h2 | Repeat; }
                     else { r2 = probePow2(x2, (h2 + 1) & mask); outPtr[i + 2] = r2; }
                 } else {
                     r2 = probePow2(x2, h2);
                     if (r2 != h2) outPtr[i + 2] = r2;
                 }
 
-                if (h3 != r0 && h3 != r1 && h3 != r2) {
+                if (h3 != (r0 & ~Repeat) && h3 != (r1 & ~Repeat) && h3 != (r2 & ~Repeat)) {
                     if (k3 < 0) { keysPtr[h3] = x3; orderedPtr[u++] = int16_t(h3); r3 = h3; }
-                    else if (k3 == x3) { r3 = h3; }
+                    else if (k3 == x3) { r3 = h3; if (Repeat) outPtr[i + 3] = h3 | Repeat; }
                     else { r3 = probePow2(x3, (h3 + 1) & mask); outPtr[i + 3] = r3; }
                 } else {
                     r3 = probePow2(x3, h3);
@@ -1777,7 +1784,7 @@ public:
         } else {
             for (; i < n; ++i) {
                 const int32_t h0 = khsPtr[i];
-                const int32_t r0 = LookupInsertOrderedReg(khPtr[i], h0, keysPtr, orderedPtr, hSize, u);
+                const int32_t r0 = LookupInsertOrderedReg<Repeat>(khPtr[i], h0, keysPtr, orderedPtr, hSize, u);
                 if (r0 != h0) outPtr[i] = r0;
                 if (r0 < 0) err = -1;
             }
@@ -1787,6 +1794,7 @@ public:
     }
 
     // 4x software-pipelined sparse insert (writes outPtr[kpPtr[i]] = h) with hoisted isPow2Hash.
+    template<int32_t Repeat>
     __aicore__ __attribute__((noinline)) void BatchInsertOrderedSparse(
         const __ubuf__ int32_t * __restrict__ khPtr,
         const __ubuf__ int32_t * __restrict__ kpPtr,
@@ -1804,7 +1812,7 @@ public:
             auto probePow2 = [&](int32_t x, int32_t h) __aicore__ -> int32_t {
                 for (int32_t step = 0; step < hSize; ++step) {
                     const int32_t cur = keysPtr[h];
-                    if (cur == x) return h;
+                    if (cur == x) return h | Repeat;
                     if (cur < 0) {
                         keysPtr[h] = x;
                         orderedPtr[u++] = int16_t(h);
@@ -1831,28 +1839,28 @@ public:
                 }
                 int32_t r0, r1, r2, r3;
                 if (k0 < 0) { keysPtr[h0] = x0; orderedPtr[u++] = int16_t(h0); r0 = h0; }
-                else if (k0 == x0) { r0 = h0; }
+                else if (k0 == x0) { r0 = h0 | Repeat; }
                 else { r0 = probePow2(x0, (h0 + 1) & mask); }
 
-                if (h1 != r0) {
+                if (h1 != (r0 & ~Repeat)) {
                     if (k1 < 0) { keysPtr[h1] = x1; orderedPtr[u++] = int16_t(h1); r1 = h1; }
-                    else if (k1 == x1) { r1 = h1; }
+                    else if (k1 == x1) { r1 = h1 | Repeat; }
                     else { r1 = probePow2(x1, (h1 + 1) & mask); }
                 } else {
                     r1 = probePow2(x1, h1);
                 }
 
-                if (h2 != r0 && h2 != r1) {
+                if (h2 != (r0 & ~Repeat) && h2 != (r1 & ~Repeat)) {
                     if (k2 < 0) { keysPtr[h2] = x2; orderedPtr[u++] = int16_t(h2); r2 = h2; }
-                    else if (k2 == x2) { r2 = h2; }
+                    else if (k2 == x2) { r2 = h2 | Repeat; }
                     else { r2 = probePow2(x2, (h2 + 1) & mask); }
                 } else {
                     r2 = probePow2(x2, h2);
                 }
 
-                if (h3 != r0 && h3 != r1 && h3 != r2) {
+                if (h3 != (r0 & ~Repeat) && h3 != (r1 & ~Repeat) && h3 != (r2 & ~Repeat)) {
                     if (k3 < 0) { keysPtr[h3] = x3; orderedPtr[u++] = int16_t(h3); r3 = h3; }
-                    else if (k3 == x3) { r3 = h3; }
+                    else if (k3 == x3) { r3 = h3 | Repeat; }
                     else { r3 = probePow2(x3, (h3 + 1) & mask); }
                 } else {
                     r3 = probePow2(x3, h3);
@@ -1869,7 +1877,7 @@ public:
             }
         } else {
             for (; i < n; ++i) {
-                const int32_t r0 = LookupInsertOrderedReg(khPtr[i], khsPtr[i], keysPtr, orderedPtr, hSize, u);
+                const int32_t r0 = LookupInsertOrderedReg<Repeat>(khPtr[i], khsPtr[i], keysPtr, orderedPtr, hSize, u);
                 if (r0 < 0) err = -1;
                 outPtr[kpPtr[i]] = r0;
             }
@@ -1911,6 +1919,9 @@ public:
         auto vMask5 = keys[13 * eTile].ReinterpretCast<uint8_t>();
         auto vMissMask5 = keys[13 * eTile + 16].ReinterpretCast<uint8_t>();
         auto vCapMask5 = keys[13 * eTile + 32].ReinterpretCast<uint8_t>();
+        auto owner = keys[13 * eTile + 48].ReinterpretCast<uint8_t>();
+        GlobalTensor<int32_t> logicalG;
+        if (cooperativeCopy) logicalG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[0]));
 
         if (!allResidentFast) {
             PreloadHotBlocks(blkTile);
@@ -1947,6 +1958,11 @@ public:
             bool outBusy[2] = {false, false};
             int32_t compactCount = 0;
 
+            if (cooperativeCopy && groupMisses) {
+                DataCopyPad(extra, logicalG[int64_t(row) * d.geometry[4]],
+                            DataCopyExtParams{1, 2048 * sizeof(int32_t), 0, 0, 0},
+                            DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+            }
             if (!allResidentFast) {
                 DataCopyPad(stageBufs[0], stageG[int64_t(row) * topk],
                             DataCopyExtParams{1, uint32_t(eTile * sizeof(int32_t)), 0, 0, 0},
@@ -1993,8 +2009,19 @@ public:
                     CompareScalar(vMask5, scratch5.ReinterpretCast<float>(), 0.0f, CMPMODE::GE, eTile);
                     Max(coldPos5, curStage, zeros5, eTile);
                     PipeBarrier<PIPE_V>();
-                    ShiftLeft(coldPos5.ReinterpretCast<uint32_t>(), coldPos5.ReinterpretCast<uint32_t>(),
-                              uint32_t(1), eTile);
+                    int32_t rank = 0;
+                    uint64_t numOwners = 0;
+                    if (cooperativeCopy) {
+                        CompareScalar(owner, scratch5.ReinterpretCast<float>(), float(kRepeat), CMPMODE::LT, eTile);
+                        ShiftLeft(coldPos5.ReinterpretCast<uint32_t>(), coldPos5.ReinterpretCast<uint32_t>(),
+                                  uint32_t(17), eTile);
+                        PipeBarrier<PIPE_V>();
+                        ShiftRight(coldPos5.ReinterpretCast<uint32_t>(), coldPos5.ReinterpretCast<uint32_t>(),
+                                   uint32_t(16), eTile);
+                    } else {
+                        ShiftLeft(coldPos5.ReinterpretCast<uint32_t>(), coldPos5.ReinterpretCast<uint32_t>(),
+                                  uint32_t(1), eTile);
+                    }
                     PipeBarrier<PIPE_V>();
                     Gather(coldHost5.ReinterpretCast<uint16_t>(), values.ReinterpretCast<uint16_t>(),
                            coldPos5.ReinterpretCast<uint32_t>(), 0, uint32_t(eTile));
@@ -2008,6 +2035,20 @@ public:
                         CompareScalar(vMissMask5, scratch5.ReinterpretCast<float>(), 0.0f, CMPMODE::LT, eTile);
                         Sub(coldHost5, minusTwo5, coldPos5, eTile);
                         PipeBarrier<PIPE_V>();
+                        if (cooperativeCopy) {
+                            auto mask = owner.ReinterpretCast<uint16_t>();
+                            And(mask, mask, vMask5.ReinterpretCast<uint16_t>(), eTile / 16);
+                            PipeBarrier<PIPE_V>();
+                            And(mask, mask, vMissMask5.ReinterpretCast<uint16_t>(), eTile / 16);
+                            PipeBarrier<PIPE_V>();
+                            // The ordered hash is built in row/column order. Its
+                            // unique misses in this tile occupy consecutive ranks.
+                            GatherMask(resBufs[0], coldHost5, owner.ReinterpretCast<uint32_t>(),
+                                       true, uint32_t(eTile), params, numOwners);
+                            Sync<HardEvent::V_S>();
+                            if (numOwners) rank = resBufs[0].GetValue(0);
+                            Sync<HardEvent::S_V>();
+                        }
                         Max(coldHost5, coldHost5, zeros5, eTile);
                         PipeBarrier<PIPE_V>();
                         ShiftLeft(coldHost5.ReinterpretCast<uint32_t>(), coldHost5.ReinterpretCast<uint32_t>(),
@@ -2028,6 +2069,17 @@ public:
                     Max(coldPos5, coldPos5, zeros5, eTile);
                     PipeBarrier<PIPE_V>();
                     if (d.pointers[20]) {
+                        if (numOwners) {
+                            auto mask = owner.ReinterpretCast<uint32_t>();
+                            uint64_t count = 0;
+                            GatherMask(resBufs[0], extra[base], mask, true, uint32_t(eTile), params, count);
+                            GatherMask(resBufs[1], coldPos5, mask, true, uint32_t(eTile), params, count);
+                            Sync<HardEvent::V_S>();
+                            const int64_t offset = int64_t(request) * 32768 + rank;
+                            Store(d.pointers[20], offset, resBufs[0], numOwners);
+                            Store(d.pointers[21], offset, resBufs[1], numOwners);
+                            Sync<HardEvent::S_V>();
+                        }
                         // Leave Resident rows nonnegative and -1 invalid. Encode
                         // each Hot reference before translating its page.
                         if (groupMisses > 0) {
@@ -2382,6 +2434,7 @@ public:
     // Shared 1024/512-wide double-buffered cold-token union into keys[] + ordered hash indices in values[].
     // Overwrites stageG[first*topk .. end*topk) in-place with resolved hash slots (or -1).
     // Used by both ProcessCooperative (Step 1B) and ProcessSingleGroupVec (Phase 1B).
+    template<int32_t Repeat = 0>
     __aicore__ __attribute__((noinline)) void BuildColdHashTableVec()
     {
         // The cooperative path admits every top-k that is a multiple of 8 (>= 512), not only multiples of
@@ -2495,7 +2548,7 @@ public:
                     auto *khPtr = reinterpret_cast<const __ubuf__ int32_t *>(tSafe.GetPhyAddr());
                     auto *outPtr = reinterpret_cast<__ubuf__ int32_t *>(curOut.GetPhyAddr());
                     const int32_t prevU = uniqueCold;
-                    BatchInsertOrderedDenseInPlace(khPtr, outPtr, outPtr, keysPtr, orderedPtr, chunk, hSize);
+                    BatchInsertOrderedDenseInPlace<Repeat>(khPtr, outPtr, outPtr, keysPtr, orderedPtr, chunk, hSize);
                     if (c >= row0Chunks && (uniqueCold - prevU) < (chunk * 3 / 4)) {
                         skipProbeDense = false;
                     }
@@ -2513,7 +2566,7 @@ public:
                     auto *khsPtr = reinterpret_cast<const __ubuf__ int32_t *>(tB.GetPhyAddr());
                     auto *outPtr = reinterpret_cast<__ubuf__ int32_t *>(curOut.GetPhyAddr());
                     const int32_t prevU = uniqueCold;
-                    BatchInsertOrderedSparse(khPtr, kpPtr, khsPtr, outPtr, keysPtr, orderedPtr, int32_t(coldCnt), hSize);
+                    BatchInsertOrderedSparse<Repeat>(khPtr, kpPtr, khsPtr, outPtr, keysPtr, orderedPtr, int32_t(coldCnt), hSize);
                     if (c >= row0Chunks && (uniqueCold - prevU) < (int32_t(coldCnt) * 3 / 4)) {
                         skipProbeDense = false;
                     }
@@ -2526,7 +2579,14 @@ public:
                 const uint64_t miss0Cnt = VecHash2ProbeCold(
                     tSafe, tA, tB, tH0, tK0, tH1, tTmp1, tTmp2, floats, fSafe,
                     zeros, vCold, vHit0, vMiss0, vTmpM, params, chunk);
-                Select(curOut.ReinterpretCast<float>(), vHit0, tH0.ReinterpretCast<float>(),
+                // Probe hits are repeats. Leave tH0 intact for the sparse inserts below.
+                auto probed = tH0;
+                if (Repeat) {
+                    Adds(tK0, tH0, int32_t(Repeat), chunk);
+                    PipeBarrier<PIPE_V>();
+                    probed = tK0;
+                }
+                Select(curOut.ReinterpretCast<float>(), vHit0, probed.ReinterpretCast<float>(),
                        lower.ReinterpretCast<float>(), SELMODE::VSEL_TENSOR_TENSOR_MODE, chunk);
                 PipeBarrier<PIPE_V>();
                 if (miss0Cnt >= uint64_t(chunk * 3 / 4)) {
@@ -2542,7 +2602,7 @@ public:
                     auto *kpPtr = reinterpret_cast<const __ubuf__ int32_t *>(tA.GetPhyAddr());
                     auto *khsPtr = reinterpret_cast<const __ubuf__ int32_t *>(tB.GetPhyAddr());
                     auto *outPtr = reinterpret_cast<__ubuf__ int32_t *>(curOut.GetPhyAddr());
-                    BatchInsertOrderedSparse(khPtr, kpPtr, khsPtr, outPtr, keysPtr, orderedPtr, int32_t(miss0Cnt), hSize);
+                    BatchInsertOrderedSparse<Repeat>(khPtr, kpPtr, khsPtr, outPtr, keysPtr, orderedPtr, int32_t(miss0Cnt), hSize);
                     Sync<HardEvent::S_V>();
                 }
             }
@@ -3623,6 +3683,11 @@ public:
             }
         }
 
+        if (cooperativeCopy) {
+            // The first collective orders these initial values before Step 4.
+            for (int32_t i = b; i < int32_t(d.geometry[7]); i += blockDim) Scalar(d.pointers[22], i, 0);
+        }
+
         // STEP 1A: Parallel 512-tile translation across all k cores.
         const bool canWaveCold = (blockDim * 8 <= hot) && (blockDim * 8 <= orderWords);
         GlobalTensor<int32_t> wsWaveColdG;
@@ -3712,7 +3777,8 @@ public:
                 DataCopyPad(ws.metaG[0], mBuf, DataCopyExtParams{1, uint32_t(8 * sizeof(int32_t)), 0, 0, 0});
                 Sync<HardEvent::MTE3_S>();
             } else {
-                BuildColdHashTableVec();
+                if (cooperativeCopy) BuildColdHashTableVec<kRepeat>();
+                else BuildColdHashTableVec();
                 if (!error && uniqueCold > hot) {
                     error = uniqueCold;
                 }
@@ -3828,6 +3894,7 @@ public:
             return;
         }
 
+        if (cooperativeCopy && sub == 0) Scalar(d.pointers[22], request, misses);
         const int32_t remaining = hot - totalHits - misses;
         const int32_t groupRows = end - first;
         if (sub >= 1 && sub <= p3W) {
@@ -4515,6 +4582,7 @@ public:
             // spreads each request group across multiple AIV cores.
             constexpr int32_t kMinCoopCores = 2;
             if (G * kMinCoopCores <= blockDim) {
+                cooperativeCopy = d.pointers[20] != 0;
                 ProcessCooperative(validRows, G, blockDim, p1Cols);
                 return;
             }
