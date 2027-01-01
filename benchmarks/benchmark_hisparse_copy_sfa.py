@@ -92,7 +92,6 @@ def replay(previous, current, repeats, stack, layers):
     import vllm_ascend.vllm_ascend_C  # noqa: F401
 
     from tests.e2e.pull_request.ops.singlecard_ops.test_hisparse_resolve_residency import (
-        _commit_copy_sfa,
         _copy_sfa_resolve,
         _copy_sfa_state,
     )
@@ -157,21 +156,14 @@ def replay(previous, current, repeats, stack, layers):
         cache.view(torch.uint8).copy_(payload.npu().expand(pages, block, 656))
         hbm.append(cache)
         views.append(native.hisparse_mapped_host_view(host, reg.address_of(host)))
-    stream, side = torch.npu.Stream(), torch.npu.Stream()
+    stream = torch.npu.Stream()
 
     def restore():
         for target, orig in initial:
             target.copy_(orig)
 
     def run(mode):
-        if mode == "post":
-            _commit_copy_sfa(s, mask)
-            return []
-        _copy_sfa_resolve(s, mask if mode != "inline" else None)
-        if mode == "async":
-            side.wait_stream(stream)
-            with torch.npu.stream(side):
-                _commit_copy_sfa(s, mask)
+        _copy_sfa_resolve(s, mask if mode == "slice" else None)
         results = [
             copy(
                 query,
@@ -196,11 +188,9 @@ def replay(previous, current, repeats, stack, layers):
             for cache, host in zip(hbm, views)
         ]
 
-        if mode == "async":
-            stream.wait_stream(side)
         return results
 
-    modes = ["inline", "async"] if layers else ["inline", "plan", "post"]
+    modes = ["inline", "slice"]
     torch.npu.synchronize()
     with torch.npu.stream(stream):
         graphs = {}
@@ -226,13 +216,9 @@ def replay(previous, current, repeats, stack, layers):
             else:
                 for x, y in zip(outputs, expected):
                     torch.testing.assert_close(x, y, rtol=0, atol=0)
-                if mode == "plan":
-                    assert mask[:, 0].count_nonzero().item() > 0
-                    assert torch.equal(s.dgi.cpu(), initial[0][1].cpu())
-                    assert torch.equal(s.lru.cpu(), initial[1][1].cpu())
-                else:
-                    for x, y in zip(state, expected_state):
-                        torch.testing.assert_close(x, y, rtol=0, atol=0)
+                assert not mask[:, 0].count_nonzero().item()
+                for x, y in zip(state, expected_state):
+                    torch.testing.assert_close(x, y, rtol=0, atol=0)
         start, end = torch.npu.Event(enable_timing=True), torch.npu.Event(enable_timing=True)
         for i in range(10 + repeats):
             for mode in modes if i % 2 == 0 else reversed(modes):
