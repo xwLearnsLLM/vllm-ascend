@@ -18,7 +18,7 @@
 struct HiSparseArch22Descriptor {
     uint64_t pointers[25];
     uint64_t geometry[28];
-    // Trial only. Select the vector slice with the optional probe buffer.
+    // One 32-byte header (state + 1, zero means no commit) and one bit per Hot slot.
     uint64_t post;
 };
 
@@ -3252,33 +3252,33 @@ public:
             gParams16.src0RepeatStride = 8;
             gParams16.src1RepeatStride = 8;
 
-            static constexpr event_t kPingEv[2] = {EVENT_ID4, EVENT_ID5};
-            // Copy-SFA: when the worker's LRU slice fits twice in keys, keep its input
-            // behind the victim output. Compact both stable partitions once per worker.
-            const bool compactSlice = d.post && cooperativeCopy && fitsFullUb && myMaxSlots <= hashSize;
-            auto input = evStage16[compactSlice ? myMaxSlots : 0];
-            auto protectedBits = order[4160].ReinterpretCast<uint8_t>();
-            auto victimBits = protectedBits[myMaxSlots / 8];
-            if (compactSlice) {
+            if (d.post && fitsFullUb) {
+                // The auxiliary stream maintains the full permutation. Only compact non-hits here.
+                // Preserve slot order and use one GatherMask per contiguous worker slice.
+                auto bits = order[4112].ReinterpretCast<uint8_t>();
                 Sync<HardEvent::V_MTE2>();
-                DataCopy(input, globalLru[lruRowBase + wsSliceBase], myMaxSlots);
+                DataCopy(htStage16, globalLru[lruRowBase + wsSliceBase], myMaxSlots);
                 Sync<HardEvent::MTE2_V>();
+                uint64_t hc = 0, mc = 0;
+                for (int32_t ci = 0; ci < myLruChunks; ++ci) {
+                    PartitionLru512Vec<true>(
+                        htStage16[ci * p3Chunk], hitBitmap16, bitLut16, slot32, tmp32, byteOff, slotF,
+                        w16, b16, hitOut16, missOut16, minV, maxV, hitMask, bits[ci * 64],
+                        gParams16, hc, mc);
+                }
+                GatherMask(evStage16.ReinterpretCast<uint16_t>(), htStage16.ReinterpretCast<uint16_t>(),
+                           bits.ReinterpretCast<uint16_t>(), true, uint32_t(myMaxSlots), gParams16, mc);
+                PipeBarrier<PIPE_V>();
+                mSub = int32_t(mc);
+                hSub = myMaxSlots - mSub;
             } else {
-                DataCopyPad(lruBufs[0], globalLru[lruRowBase + wsSliceBase],
-                            DataCopyExtParams{1, uint32_t(p3Chunk * sizeof(int16_t)), 0, 0, 0},
-                            DataCopyPadExtParams<int16_t>{false, 0, 0, 0});
-                SetFlag<HardEvent::MTE2_V>(kPingEv[0]);
-            }
+            static constexpr event_t kPingEv[2] = {EVENT_ID4, EVENT_ID5};
+            DataCopyPad(lruBufs[0], globalLru[lruRowBase + wsSliceBase],
+                        DataCopyExtParams{1, uint32_t(p3Chunk * sizeof(int16_t)), 0, 0, 0},
+                        DataCopyPadExtParams<int16_t>{false, 0, 0, 0});
+            SetFlag<HardEvent::MTE2_V>(kPingEv[0]);
 
             for (int32_t ci = 0; ci < myLruChunks; ++ci) {
-                if (compactSlice) {
-                    uint64_t hc = 0, mc = 0;
-                    PartitionLru512Vec<true>(
-                        input[ci * p3Chunk], hitBitmap16, bitLut16, slot32, tmp32, byteOff, slotF,
-                        w16, b16, hitOut16, missOut16, minV, maxV, protectedBits[ci * 64], victimBits[ci * 64],
-                        gParams16, hc, mc);
-                    continue;
-                }
                 const int32_t cur = ci & 1;
                 const int32_t nxt = cur ^ 1;
                 const int32_t base = (cStart + ci) * p3Chunk;
@@ -3345,16 +3345,6 @@ public:
                 }
             }
 
-            if (compactSlice) {
-                auto raw = input.ReinterpretCast<uint16_t>();
-                uint64_t hc = 0, mc = 0;
-                GatherMask(evStage16.ReinterpretCast<uint16_t>(), raw, victimBits.ReinterpretCast<uint16_t>(),
-                           true, uint32_t(myMaxSlots), gParams16, mc);
-                GatherMask(htStage16.ReinterpretCast<uint16_t>(), raw, protectedBits.ReinterpretCast<uint16_t>(),
-                           true, uint32_t(myMaxSlots), gParams16, hc);
-                PipeBarrier<PIPE_V>();
-                mSub = int32_t(mc);
-                hSub = int32_t(hc);
             }
 
             // Validate slot bounds [0, hot - 1] via PIPE_V Cast+ReduceMin/Max (fp32 exact for int16)
@@ -3810,7 +3800,6 @@ public:
             const int32_t width = int32_t(d.geometry[12]);
             for (int32_t i = b; i < int32_t(d.geometry[7]); i += blockDim) {
                 Scalar(d.pointers[22], i, 0);
-                if (d.post) Scalar(d.post, int64_t(i) * (8 + hot / 32), 0);
                 const int32_t begin = Read<int32_t>(d.pointers[24], i);
                 const int32_t stop = Read<int32_t>(d.pointers[24], i + 1);
                 const int32_t st = Read<int32_t>(d.pointers[2], i);
@@ -3823,6 +3812,15 @@ public:
                 }
             }
             Sync<HardEvent::S_V>();
+        }
+
+        const int64_t postStride = 8 + hot / 32;
+        if (d.post) {
+            for (int i = b; i < int(d.geometry[7]); i += blockDim) Scalar(d.post, i * postStride, 0);
+            if (groupActive) {
+                auto mask = reinterpret_cast<__gm__ int32_t *>(d.post) + request * postStride + 8;
+                ws.bitmapG.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t *>(mask));
+            }
         }
 
         // STEP 1A: Parallel 512-tile translation across all k cores.
@@ -4034,7 +4032,8 @@ public:
         if (cooperativeCopy && sub == 0) Scalar(d.pointers[22], request, misses);
         const int32_t remaining = hot - totalHits - misses;
         const int32_t groupRows = end - first;
-        if (sub >= 1 && sub <= p3W) {
+        if (d.post && sub == 0) Scalar(d.post, request * postStride, state + 1);
+        if (!d.post && sub >= 1 && sub <= p3W) {
             CoopWriteLruSlice(ws, sub - 1, p3W, totalLruChunks, remaining,
                               lruInUb, lruSubHits, lruSubEvict, p3EvCnt, p3HtCnt);
         }
@@ -4048,7 +4047,12 @@ public:
 
         bool doesEmit = false;
         int32_t myEmitStart = end, myEmitStep = k;
-        if (hasSwap && tagCore == 1 && k >= groupRows + 2) {
+        if (d.post) {
+            // The leader already has the value table in UB and no longer writes tags.
+            // Let it take the extra row when the group does not divide evenly.
+            doesEmit = sub < groupRows;
+            myEmitStart = first + sub;
+        } else if (hasSwap && tagCore == 1 && k >= groupRows + 2) {
             if (sub >= 2 && sub < 2 + groupRows) {
                 doesEmit = true;
                 myEmitStart = first + (sub - 2);
@@ -4090,7 +4094,7 @@ public:
         if (doesSwapLists) {
             CoopEmitSwapListsVec(ws, doesEmit, p3EvCnt, p3W, totalLruChunks);
         }
-        if (doesUpdateTags) {
+        if (!d.post && doesUpdateTags) {
             CoopUpdateGlobalTags(ws, globalTags, tagRowBase, sub, doesEmit, doesSwapLists,
                                  p3EvCnt, p3W, totalLruChunks);
         }
