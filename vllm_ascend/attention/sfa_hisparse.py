@@ -316,7 +316,6 @@ class AscendHiSparseImpl(AscendSFAImpl):
         copy_sfa = None
         if (
             common
-            and profile.supports(HardwareCapability.HISPARSE_COPY_SFA)
             and self.topk == 2048
             and 1 <= self.num_heads <= 128
             and self.num_heads.bit_count() == 1

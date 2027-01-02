@@ -13,6 +13,7 @@ from vllm.forward_context import get_forward_context
 from vllm.v1.hisparse.runtime import HiSparseCacheHandle
 from vllm.v1.worker.workspace import current_workspace_manager
 
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.hisparse.cache_ops import HOST_PLAN_BITMAP_WORDS
 from vllm_ascend.utils import vllm_version_is
 
@@ -25,12 +26,17 @@ get_hot_stride = attrgetter("hot_buffer_stride")
 @lru_cache(maxsize=2)
 def get_copy_sfa(dtype):
     """Bind the production AOT runner once, before touching residency or capturing a graph."""
+    profile = get_current_hardware_profile()
+    if not profile.supports(HardwareCapability.HISPARSE_COPY_SFA):
+        return None
+    expected_dtype = torch.float8_e4m3fn if profile.supports(HardwareCapability.FP8_ATTENTION) else torch.int8
+    if dtype != expected_dtype:
+        return None
+
     try:
         from flashinfer.runtime import current_hardware, get_global_registry
 
         soc = current_hardware().soc_model
-        if {"Ascend910C": torch.int8, "Ascend950": torch.float8_e4m3fn}.get(soc) != dtype:
-            return None
         name = "hisparse_fused_scatter_copy_quant_sparse_flash_attention"
         copy_sfa = getattr(import_module(f"flashinfer.operators.models.glm_v5.{name}.interface"), name)
         runner = get_global_registry().get(f"ascendc/glm_v5/{name}/native/{soc}").runner
